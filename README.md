@@ -22,15 +22,15 @@
 - **Work with group-level outcomes and individual fixed effects.** For example,
   use `group(patent_id) individual(inventor_id)` to fit patent-level outcomes
   with inventor effects. `reghdfe` also supports this group-outcome/individual-FE
-  design. The tagged Stata help for Liu's `fereg` and `reghdfejl` lists it as
-  unsupported. In Stata `xhdfe`, `savefe` and `savefes()` are unavailable when
-  `group()` and `individual()` are specified together.
-  [xhdfe help](stata/xhdfe.sthlp) · [reghdfe help](https://scorreia.com/help/reghdfe.html#opt_group_fes) · [Liu 0.5.1 help](https://github.com/leoliu0/fereg/blob/v0.5.1/stata/fereg.sthlp) · [reghdfejl 1.1.9 help](https://github.com/droodman/reghdfejl/blob/v1.1.9/reghdfejl.sthlp)
+  design. The Stata help of Liu's `fixreg` 0.5.1 and the tagged help of
+  `reghdfejl` list it as unsupported. In Stata `xhdfe`, `savefe` and `savefes()`
+  are unavailable when `group()` and `individual()` are specified together.
+  [xhdfe help](stata/xhdfe.sthlp) · [reghdfe help](https://scorreia.com/help/reghdfe.html#opt_group_fes) · [fixreg 0.5.1 help](https://github.com/leoliu0/fixreg/blob/0a69299fbd14381980a8d64889798312fda2f7e0/stata/fixreg.sthlp) · [reghdfejl 1.1.9 help](https://github.com/droodman/reghdfejl/blob/v1.1.9/reghdfejl.sthlp)
 - **Prepare a worker–firm sample and compute leave-out variance components.**
   In Stata, use `xhdfeconnected` to construct the leave-one-out sample, then
   `xhdfeakm` for AKM plug-in, AGSU and KSS decompositions and inference for
   supported components. KSS variance decomposition extends beyond the
-  estimation and FE recovery documented for the two Stata `fereg` distributions.
+  estimation and FE recovery documented for Schmieder's `fereg` and Liu's `fixreg`.
   Saggio's `LeaveOutTwoWay` also implements the KSS estimator.
   [AKM and KSS walkthrough](docs/akm-kss.md) · [Inference scope](docs/akm-projection-inference.md) · [LeaveOutTwoWay](https://github.com/rsaggio87/LeaveOutTwoWay)
 - **Explain several coefficient movements in one Gelbach decomposition.** For
@@ -50,7 +50,7 @@ other estimators, inference or execution workflows.
 | --- | --- | --- |
 | `reghdfe` 6.14.1 and the Stata ecosystem | `reghdfe, parallel(#)` runs separate Stata processes using `parallel`. `ivreghdfe` 1.1.4 provides LIML and two-step GMM with absorbed effects. `ppmlhdfe` provides Poisson PML with separation checks. | [reghdfe help](https://scorreia.com/help/reghdfe.html) · [ivreghdfe](https://github.com/sergiocorreia/ivreghdfe#comparison-with-other-commands) · [ppmlhdfe help](https://scorreia.com/help/ppmlhdfe.html) |
 | Johannes F. Schmieder's `fereg` 0.6.8 (Stata) | `feppml` for Poisson PML, `memory(low)` and `poolsize(#)` for low-memory work blocks, and explicit combinatorial multigrid (CMG) preconditioning. `solver(cg, reduce(eliminate) precondition(cmg))` is an experimental route for two categorical intercept effects. | [Tagged README](https://github.com/johannes-schmieder/fereg/blob/v0.6.8/README.md) |
-| Leo Liu's `fereg` 0.5.1 (Stata, Python and R) | One Rust core with Poisson PML and fixed-effects logit. The Stata `felogit` provides incidental-parameter bias corrections and average partial effects. The linear estimator offers Conley spatial standard errors. | [Tagged README](https://github.com/leoliu0/fereg/blob/v0.5.1/README.md) |
+| Leo Liu's `fixreg` 0.5.1 (Stata, Python and R; named `fereg` until 4 December 2026) | One Rust core with Poisson PML and fixed-effects logit. The Stata `fixlogit` provides incidental-parameter bias corrections and average partial effects. The linear estimator offers Conley spatial standard errors. | [README at the tested commit](https://github.com/leoliu0/fixreg/blob/0a69299fbd14381980a8d64889798312fda2f7e0/README.md) |
 | `fixest` 0.14.2 (R) | Fixed-effects GLMs via `feglm()`, cohort-specific staggered DiD with `sunab()` and spatial inference with Conley covariance. | [GLMs](https://lrberge.github.io/fixest/reference/feglm.html) · [Staggered DiD](https://lrberge.github.io/fixest/reference/sunab.html) · [Conley covariance](https://lrberge.github.io/fixest/reference/vcov_conley.html) |
 | PyFixest 0.70.0 (Python) | Dedicated difference-in-differences estimators such as `did2s()`, fixed-effects GLMs and wild cluster bootstrap tests for eligible OLS fits. | [0.70.0 documentation](https://pyfixest.org/changelog.html) · [Estimation methods](https://pyfixest.org/reference/) |
 | `FixedEffectModels.jl` 2.2.1 (Julia) and `reghdfejl` 1.1.9 (Stata) | Julia-native model fitting and experimental Apple Metal demeaning in single precision. The Stata wrapper calls Julia and offers parallel pairs-bootstrap standard errors through `vce(bootstrap, ...)`. | [GPU methods in 2.2.1](https://github.com/FixedEffects/FixedEffectModels.jl/blob/v2.2.1/README.md#gpus) · [reghdfejl 1.1.9 help](https://github.com/droodman/reghdfejl/blob/v1.1.9/reghdfejl.sthlp) |
@@ -74,6 +74,10 @@ models. [PyFixest backends](https://pyfixest.org/changelog.html) · [Julia GPU m
 - **Optional GPU** — An unfulfilled explicit CUDA request raises an error by
   default in Stata, Python and R. Check `e(gpu_used)`, `gpu_used_` or `gpu_used`
   to confirm GPU execution. [Supported paths and diagnostics](docs/gpu.md)
+- **Repeated CUDA regressions on one captured frame** — `xhdfeupload` in
+  Stata, experimental, for Linux with an `sm_90` device. Its CUDA library is
+  built from source. See
+  [the Stata section](#optional-frame-upload-for-repeated-cuda-regressions).
 - **AKM / worker-firm post-estimation** — plug-in, AGSU, and KSS leave-out
   variance decompositions; exact or Johnson-Lindenstrauss leverages; component
   inference; and leave-one-out connected-set preparation. See
@@ -110,7 +114,7 @@ The installed commands are:
 | Command | What it does |
 | --- | --- |
 | `xhdfe` | HDFE linear regression — the estimator (`help xhdfe`). |
-| `xfepout` | Partials out / residualizes variables against the fixed effects, no regression (`help xfepout`). |
+| `xfepout` | Partials out / residualises variables against the fixed effects, no regression (`help xfepout`). |
 | `xhdfeakm` | Worker-firm (AKM) leave-out (KSS) variance decomposition (`help xhdfeakm`). |
 | `xhdfeconnected` | Largest leave-one-out connected set — KSS sample prep (`help xhdfeconnected`). |
 | `xhdfegelbach` | Gelbach (2016) decomposition of coefficient movements (`help xhdfegelbach`). |
@@ -118,8 +122,9 @@ The installed commands are:
 | `xhdfegelbachetable` | Publication-oriented Gelbach tables (`help xhdfegelbachetable`). |
 | `xhdfegelbachcoefplot` | Identity-preserving Gelbach waterfall plot (`help xhdfegelbachcoefplot`). |
 | `xhdfegpu` | Builds hybrid CPU/CUDA plugins on Linux and reports their build targets (`help xhdfegpu`). |
+| `xhdfeupload` | Captures columns of the current frame in CUDA memory for repeated regressions. Experimental; Linux with an `sm_90` device, and its CUDA library is built from source (`help xhdfeupload`). |
 
-To install only the standalone partial-out tool after publication:
+To install only the standalone partial-out tool:
 
 ```stata
 net install xfepout, from("https://raw.githubusercontent.com/reisportela/xhdfe-xfe/gh-pages/stata") replace
@@ -143,26 +148,32 @@ webuse nlswork, clear
 xhdfe ln_wage grade age ttl_exp tenure not_smsa south, absorb(idcode year occ_code)
 ```
 
-#### Optional frame upload in the private Stata package
+#### Optional frame upload for repeated CUDA regressions
 
 After preparing the active frame, pass its model, fixed-effect and cluster
 columns to `xhdfeupload` and run `xhdfe` as usual. Eligible regressions reuse
-the FP64 copy in CUDA VRAM and post `e(sample)` by default. The resident
-backend requires Linux x86-64 with CUDA SM90 and a working Stata Python
-environment with NumPy and CuPy. Without that environment, the upload reports
-CPU and the do-file continues with ordinary estimation.
+the FP64 copy in CUDA VRAM and post `e(sample)` by default. This resident
+route is experimental. It requires Linux x86-64 with a CUDA `sm_90` device and
+a working Stata Python environment with NumPy and CuPy. Its CUDA library,
+`xhdfe_rgpu_absorb_sm90_v2.so`, is not among the release binaries: build it
+from the source archive with `stata/tools/build-rgpu-absorb.sh` and place it
+beside the installed `xhdfeupload.ado`. Without that environment or that
+library, the upload reports CPU with the reason and the do-file continues
+with ordinary estimation.
 
-From the root of a local checkout of the private `reisportela/xhdfe` repository,
-open a fresh Stata session and run:
+The package carries an example, which `net get` copies to the working
+directory. In a fresh Stata session, run:
 
 ```stata
-adopath ++ "`c(pwd)'/stata"
-do stata/xhdfe_example_upload.do
+net get xhdfe, from("https://raw.githubusercontent.com/reisportela/xhdfe-xfe/gh-pages/stata")
+do xhdfe_example_upload.do
 ```
 
-With the private package already on the ado-path, run the example obtained
-from the same package directory. [Example](stata/xhdfe_example_upload.do) ·
-[Help](stata/xhdfeupload.sthlp) · [Build instructions](stata/README.md)
+From a clone with the plugins built, add its `stata/` folder to the ado-path
+and run `do stata/xhdfe_example_upload.do` from the root of the clone.
+
+[Example](stata/xhdfe_example_upload.do) · [Help](stata/xhdfeupload.sthlp) ·
+[Resident route](stata/xhdfe_rgpu.sthlp) · [Build instructions](stata/README.md)
 
 #### Optional CUDA build
 
@@ -471,7 +482,7 @@ Run `help xhdfeakm`, `help xhdfegelbach`, `python -m xhdfe gelbach`, or
 - **Release workflow:** [`docs/release-workflow.md`](docs/release-workflow.md).
 - **Release history and certification:** [`docs/releases/`](docs/releases/),
   [`docs/certification/`](docs/certification/).
-- **Stata:** `help xhdfe`, `help xfepout`.
+- **Stata:** `help xhdfe`, `help xfepout`, `help xhdfegpu`, `help xhdfeupload`.
 - **R:** `?xhdfe`, `?fixef.xhdfe`, `?predict.xhdfe`; public examples in `?xhdfe_examples` and a feature tour in `r/examples/`.
 - **Python:** `python -m xhdfe` or `xhdfe-help` at the shell, or `xhdfe.help_text()` inside Python.
 
@@ -488,6 +499,10 @@ native threads where supported. Stata's native `reghdfe` used its 16 licensed
 processors. Direct Julia CPU used 24 Julia threads and 24 BLAS threads. The
 observer recorded CPU work on up to 48 tasks within a sampling interval
 across the two pools. The xhdfe runs used `reghdfe-comparable` mode.
+
+The current release is 2.41.0, and this snapshot has not been repeated for it.
+Liu's package appears below under the name it had at the time, `fereg`; it is
+now `fixreg`.
 
 Times are in seconds. The clock starts with the input in memory and after any
 instrumented start-up or synthetic warm-up. It covers the estimation command
@@ -599,12 +614,17 @@ median uses three completed clocks.
 
 The default `reghdfe-comparable` mode is evaluated against independent
 finite-sample oracles and `reghdfe` on the designs covered by the validation
-suite. The 25 November 2026 validation covers the new slope solver, savefe cache and CPU block controls and records an inherited CUDA covariance limit.
+suite. The validation of 2.41.0 (December 2026) covers the single rank
+decision per level for slopes with an intercept and the priced gate of the
+joint factor, and records the checks on the distributed binaries.
+[2.41.0 validation](docs/releases/VALIDATION_2.41.0.20261208.md)
+
+The 25 November 2026 validation covers the new slope solver, savefe cache and CPU block controls and records an inherited CUDA covariance limit.
 [2.35.0 validation](docs/releases/VALIDATION_2.35.0.20261125.md)
 
 The 22 November 2026 validation documents the earlier 2.34.2 and 2.34.1
-comparison. The current release's measurement snapshot is in the
-[benchmarks](#benchmarks) above.
+comparison. The measurement snapshot in the [benchmarks](#benchmarks) above
+refers to 2.35.0.
 [2.34.2 validation](docs/releases/VALIDATION_2.34.2.20261122.md) ·
 [Certification scope](docs/certification/) · [Disclaimer](DISCLAIMER.md)
 
@@ -633,12 +653,14 @@ software. The roles of the principal packages were distinct:
 | [`FixedEffectModels.jl`](https://github.com/FixedEffects/FixedEffectModels.jl), by Matthieu Gomez and contributors | Reference for diagonally preconditioned LSMR and for cross-language numerical and performance comparisons. |
 | [`within`](https://github.com/py-econometrics/within), by Alexander Fischer and Kristof Schröder | Direct algorithmic starting point for `xhdfe`'s graph-preconditioned MLSMR/additive-Schwarz route. |
 | [`fereg`](https://github.com/johannes-schmieder/fereg), by Johannes F. Schmieder | Design followed by the reduced-system route (`reduced-pcg`) of version 2.32, as implemented in `fereg` 0.6.0 and described in Schmieder (2026) ([author's copy](https://johannes-schmieder.com/papers/fereg.pdf), [CEPR DP22170](https://cepr.org/publications/dp22170)); benchmark that led to two changes of version 2.31.0 and reference of the performance work of November 2026. |
-| [`fereg`](https://github.com/leoliu0/fereg), by Leo Liu | A different package with the same name, for Stata, Python and R on one Rust core. The November 2026 comparison informed the CPU operator and parallel fit changes in xhdfe 2.34.2. |
+| [`fixreg`](https://github.com/leoliu0/fixreg), by Leo Liu | A different package, for Stata, Python and R on one Rust core, named `fereg` until 4 December 2026. The November 2026 comparison informed the CPU operator and parallel fit changes in xhdfe 2.34.2. The joint factor of the reduced-system tier follows its idea of a factor decided by an early probe, with the probe's iterations and its hard budgets. |
 | [`reghdfejl`](https://github.com/droodman/reghdfejl), by David Roodman | Stata front end to `FixedEffectModels.jl` through his [`julia`](https://github.com/droodman/julia.ado) package; comparison engine in the Stata benchmarks. `julia` is the precedent that `fereg` credits for copying Stata data in parallel, which `xhdfe` adopted in version 2.31.0. |
 
 The November 2026 Stata comparisons used `reghdfejl` 1.1.9. The local
 22 November comparison used the Stata distributions of Schmieder's `fereg`
-0.6.8 and Liu's `fereg` 0.5.0.
+0.6.8 and Liu's `fereg` 0.5.0. The December 2026 comparisons used Schmieder's
+`fereg` 0.6.8 and Liu's package under its new name, `fixreg` 0.5.1, built from
+its commit of 4 December 2026.
 
 Fischer and Schröder's public `within` materials and their 2026 mimeo,
 *Graph Preconditioning for High-Dimensional Fixed Effects Regression*, were the
@@ -685,13 +707,17 @@ Stata to David Roodman's `julia` package (Roodman 2025).
 The performance work of November 2026 (versions 2.32 to 2.34) was measured
 against successive releases of Schmieder's `fereg`, from 0.6.0 to 0.6.7, on
 public benchmark datasets and on large linked panels. In the same month we
-studied [`fereg`](https://github.com/leoliu0/fereg) by Leo Liu, whose solver, in
+studied Leo Liu's package, then named `fereg` and now
+[`fixreg`](https://github.com/leoliu0/fixreg), whose solver, in
 its author's words, "eliminates the largest fixed effect exactly and solves the
 remaining system with a preconditioned conjugate-gradient method on
 cell-compressed sufficient statistics". We compared it with `xhdfe`'s
 reduced-system route on a large panel. The comparison informed the CPU
 operator prefetch and the work on Stata input, fit statistics and sample
-marking in version 2.34.2. These changes were implemented in xhdfe.
+marking in version 2.34.2. These changes were implemented in xhdfe. The joint
+factor that the reduced-system tier builds on slow iterations, in the versions
+after 2.35.1, follows the same package in the idea of a factor decided by an
+early probe, in the probe's iterations and in its hard budgets.
 
 The numerical methods that `xhdfe` exposes are established ones and are cited
 as such in the [References](#references): partialling out by the
@@ -759,7 +785,7 @@ research environment in which he worked on `xhdfe`.
 `reghdfe` estimator, defaults, and reporting conventions remain its reference.
 The roles of the prior HDFE packages, the direct Fischer–Schröder algorithmic
 credit, the `fereg` credit for the reduced-system route, and the distinct `xhdfe`
-contribution are summarized in
+contribution are summarised in
 [Validation, development provenance, and contributions](#validation-development-provenance-and-contributions).
 
 The AKM layer builds on the worker-firm literature and on
@@ -843,8 +869,9 @@ High-dimensional fixed effects — the `reghdfe` universe `xhdfe` replicates:
   package. https://github.com/FixedEffects/FixedEffectModels.jl
 - Roodman, D. `reghdfejl`: High-dimensional fixed-effect estimation in Stata
   using Julia. https://github.com/droodman/reghdfejl
-- Liu, L. `fereg`: Fast high-dimensional fixed-effects regressions for Stata,
-  Python and R, on one Rust core. https://github.com/leoliu0/fereg
+- Liu, L. `fixreg` (named `fereg` until December 2026): Fast high-dimensional
+  fixed-effects regressions for Stata, Python and R, on one Rust core.
+  https://github.com/leoliu0/fixreg
 - Fischer, A., and K. Schröder. 2026. *Graph Preconditioning for
   High-Dimensional Fixed Effects Regression*. Mimeo, draft of June 2026.
   https://github.com/py-econometrics/within-paper
