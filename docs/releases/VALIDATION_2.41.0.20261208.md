@@ -161,10 +161,35 @@ gate is evaluated and the factor is built as before.
 
 ## CI and published artifacts
 
-Record the preflight and version-tag workflow IDs, exact asset digests, the
-licensed Linux Stata/MP runtime checks against 2.35.1 on the distributed
-binaries and installation from the published snapshot here once those checks
-finish. Licensed Stata/MP checks on Windows, native macOS arm64 and native
-macOS x86_64 remain **NOT_RUN**.
+The public release is pinned to `2908a75bb59a2d1d1a7a0dc99da51ae6e1943a49`: the
+release commit and a second one with text only (the citation in `help xhdfe`,
+the stored results of the resident route in `help xhdfe_rgpu` and the release
+links of the README). The 14 published assets match the reviewed version-tag
+draft, and read-back matched all 72 files of the Stata site. A fresh Linux
+installation from the published site verified 60 installed and ancillary
+files, including both generic plugin aliases, the two installer helpers and
+the three example do-files. The release was published on 9 December 2026 at
+14:43 UTC; its version keeps the date of the release commit.
+[Release](https://github.com/reisportela/xhdfe-xfe/releases/tag/v2.41.0.20261208)
+
+[Rehearsal 48254794876](https://github.com/reisportela/xhdfe-xfe/actions/runs/48254794876) · [Rehearsal on the final commit 48287300491](https://github.com/reisportela/xhdfe-xfe/actions/runs/48287300491) · [Version tag 48309694146](https://github.com/reisportela/xhdfe-xfe/actions/runs/48309694146) · [Publication 48327289880](https://github.com/reisportela/xhdfe-xfe/actions/runs/48327289880) · [Build and tests of `main` 48309754897](https://github.com/reisportela/xhdfe-xfe/actions/runs/48309754897)
+
+The checks below ran on the assets of the version-tag draft, and the last one
+on the release commit; those that run Stata used licensed Stata/MP on Linux.
+The rehearsal on the final commit had passed the same checks of its assets.
+
+| Check | Result | What it covered |
+| --- | --- | --- |
+| Assets | PASS | The 14 assets against the digests of the workflow and of `SHA256SUMS.txt`; the package descriptors of the flat SSC archive (70 members) against the site; the build receipts carried in the release, which state OpenMP, the portable CPU target and the expected CUDA architectures for the exact Linux and Windows plugins, and the eight macOS receipts with their serial controls. |
+| Installations in isolated folders | PASS | Five cases: the flat SSC archive and the net-install site, each clean and over an installation of the published 2.35.1, and `xfepout` alone. 60 files compared with the source in each full installation and 3 for `xfepout` alone; the three example do-files run in a fresh session. |
+| `xhdfeupload` after a public installation | PASS | The public site does not carry the CUDA library of the resident route. In four environments (no visible device; a Python without NumPy; NumPy without CuPy; CuPy and the H100 without that library) the command stays on the CPU and names the reason, and its example gives the slope of `areg`. |
+| Distributed plugins | PASS | CPU and H100 (compute capability 9.0) with four workers: OpenMP linked, build information and versions; a closed-form fit in both tolerance modes, with the same coefficients on both devices and real CUDA use; a slope fit through the Schur solver; the absorption-cache contract of `xfepout`. |
+| Fast mode against 2.35.1 | PASS | The four `xhdfe-fast` fits write the same bytes with the distributed CPU plugin of 2.41.0 and with that of the published 2.35.1. |
+| Build and tests of `main` | PASS | The workflow of `main` on the release commit, through a pull request: the build, the C++ and numerical contracts, the Python formula and fast validations, the Stata plugin and the R package with its tests. |
+
+The Python wheel and the R package were built and tested by the workflows
+only; they were not exercised on the reference host for this release.
+Licensed Stata/MP checks on Windows, native macOS arm64 and native macOS
+x86_64 remain **NOT_RUN**.
 
 [OpenMP release checklist](../../.github/RELEASE_OPENMP_CHECKLIST.md)

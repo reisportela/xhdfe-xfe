@@ -1,5 +1,26 @@
 # OpenMP release checklist
 
+## 2.41.0.20261208 gates
+
+- [x] Fresh Linux installations from the flat SSC archive and from the staged
+  site, each clean and over the published 2.35.1, verified the two installer
+  helper files, both generic plugin aliases and the three example do-files.
+- [x] The build receipts carried in the version-tag release state OpenMP, the
+  portable CPU target and the expected CUDA architectures for the exact Linux
+  and Windows plugins. The eight macOS receipts include the serial controls.
+- [x] Licensed Linux Stata/MP checked the exact CPU and CUDA binaries with four
+  workers, numerical agreement between the devices and real H100 execution.
+- [ ] Licensed Stata/MP on macOS arm64, macOS x86_64 and Windows is **NOT_RUN**.
+  Native plugin-interface and worker probes are recorded in the workflow runs.
+- [ ] The Python wheel and the R package were built and tested by the workflows
+  only; they were not exercised on the reference host.
+- [x] Final asset digests, Stata site bytes, a fresh Linux installation from
+  the published site and the flat SSC package matched the reviewed draft.
+
+[Rehearsal 48254794876](https://github.com/reisportela/xhdfe-xfe/actions/runs/48254794876) · [Rehearsal on the final commit 48287300491](https://github.com/reisportela/xhdfe-xfe/actions/runs/48287300491) · [Version tag 48309694146](https://github.com/reisportela/xhdfe-xfe/actions/runs/48309694146) · [Publication 48327289880](https://github.com/reisportela/xhdfe-xfe/actions/runs/48327289880)
+
+[Validation and scope](../docs/releases/VALIDATION_2.41.0.20261208.md)
+
 ## 2.35.1.20261125 gates
 
 - [x] Installer and fresh Linux site tests verified the two required helper files.

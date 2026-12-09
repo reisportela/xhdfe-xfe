@@ -1,6 +1,27 @@
 # Pastas locais ativas do xhdfe
 
-## Release ativa 2.35.1.20261125
+## Release ativa 2.41.0.20261208
+
+Publicada a 9 de dezembro de 2026 às 14h43 UTC; a versão conserva a data do
+commit da release. O tag público aponta para
+`2908a75bb59a2d1d1a7a0dc99da51ae6e1943a49`. Os 14
+ativos correspondem ao rascunho autenticado e os 72 ficheiros do
+site Stata foram conferidos depois da publicação. A instalação Linux do site
+confirmou os aliases, os auxiliares do instalador e os três exemplos.
+[Release](https://github.com/reisportela/xhdfe-xfe/releases/tag/v2.41.0.20261208) · [Validação](docs/releases/VALIDATION_2.41.0.20261208.md)
+
+Os binários distribuídos para Linux foram verificados em Stata/MP licenciado,
+em CPU e na H100, com quatro trabalhadores e uso efetivo da GPU. O modo
+rápido escreve os mesmos bytes que a 2.35.1 publicada. A roda Python e o
+pacote R foram compilados e testados só pelos fluxos da release.
+
+Stata/MP licenciado em macOS arm64, macOS x86_64 e Windows fica em **NOT_RUN**.
+Os testes nativos da interface dos plugins e de trabalhadores OpenMP nesses
+destinos constam das execuções da release.
+
+[Ensaio 48254794876](https://github.com/reisportela/xhdfe-xfe/actions/runs/48254794876) · [Ensaio no commit final 48287300491](https://github.com/reisportela/xhdfe-xfe/actions/runs/48287300491) · [Version tag 48309694146](https://github.com/reisportela/xhdfe-xfe/actions/runs/48309694146) · [Publication 48327289880](https://github.com/reisportela/xhdfe-xfe/actions/runs/48327289880)
+
+## Release 2.35.1.20261125
 
 O tag público aponta para `043d322cd43a064972e5c6f29bf74a8590cd3493`. Os 14
 ativos correspondem ao rascunho autenticado e os 54 ficheiros do
