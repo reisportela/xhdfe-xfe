@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 2.35.1 25nov2026}{...}
+{* *! version 2.41.0 08dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xfepout" "help xfepout"}{...}
 {title:xhdfe examples with public data}
@@ -17,6 +17,11 @@ install the package first and use {cmd:net get} to download the examples.{p_end}
 {pstd}From an extracted release or SSC ZIP, give its package directory
 to {cmd:net install xhdfe, from()} and {cmd:net get xhdfe, from()}.
 Use the directory that contains {cmd:xhdfe.pkg}.{p_end}
+
+{pstd}The private development package also includes
+{cmd:xhdfe_example_upload.do}. Run it after adding that package's
+{cmd:stata/} directory to the ado-path or obtaining the example from
+the same package directory with {cmd:net get}. See {help xhdfeupload}.{p_end}
 
 {pstd}The clustered example requests the Comparable reduced-system
 route and automatic finer blocks when the fit is eligible. The

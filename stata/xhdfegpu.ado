@@ -1,4 +1,4 @@
-*! version 2.35.1  25nov2026
+*! version 2.41.0  08dec2026
 *! Build and install the CUDA plugins, or report the build metadata.
 program define xhdfegpu, rclass
     version 14.0

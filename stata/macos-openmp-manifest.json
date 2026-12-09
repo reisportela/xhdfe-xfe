@@ -2,8 +2,8 @@
   "schema": "xhdfe-macos-openmp-v1",
   "status": "NATIVE_VALIDATED",
   "files": {
-    "xhdfe.plugin": "7450f7e5914b539ce84d5095a3188da77f88ce6ca1cb5550bceba25387d13011",
-    "xfepout.plugin": "ee74a75b0d60593242f69b886aedf95bb3861232c5a98c1605bd613a7fbca88c",
+    "xhdfe.plugin": "e0c05ab4f3008a23c3c7f4734a4bca61f6817c58b15228545db5fcb467fd0ac0",
+    "xfepout.plugin": "5f3fddcbc67ff2c0a6cdc5806089e0ff1788ce3195f40ba76b4f324063c29d81",
     "xhdfe_libomp.dylib": "6e81244ddbd219378fedefc12b8e0f1f817b8f38222597e8487d1283fd5fe6eb",
     "LLVM-OpenMP-LICENSE.txt": "fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4"
   },
@@ -133,7 +133,7 @@
       "status": "PASS",
       "plugin_kind": "xhdfe",
       "plugin_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/installed/x/xhdfe.plugin",
-      "plugin_sha256": "7450f7e5914b539ce84d5095a3188da77f88ce6ca1cb5550bceba25387d13011",
+      "plugin_sha256": "e0c05ab4f3008a23c3c7f4734a4bca61f6817c58b15228545db5fcb467fd0ac0",
       "probe_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/plugin_openmp_probe",
       "probe_sha256": "8b67332beb8df37cfdb21f9ccd1e7c250280012a881c3e4d6d2a7a78ec798de3",
       "expected_arch": "arm64",
@@ -152,7 +152,7 @@
         "role": "xhdfe",
         "cpu": "portable",
         "sms": "none",
-        "version": "2.35.1.20261125",
+        "version": "2.41.0.20261208",
         "cuda": "0",
         "openmp": "1"
       },
@@ -164,7 +164,7 @@
         "--expect-buildinfo",
         "portable",
         "none",
-        "2.35.1.20261125"
+        "2.41.0.20261208"
       ],
       "returncode": 0,
       "native": {
@@ -259,7 +259,7 @@
           "protocol": "1",
           "role": "xhdfe",
           "sms": "none",
-          "version": "2.35.1.20261125"
+          "version": "2.41.0.20261208"
         },
         "scope": "Native SPI and estimator work only; not the Stata ado layer or full feature/performance certification"
       },
@@ -275,7 +275,7 @@
       "status": "EXPECTED_SERIAL_REJECTION",
       "plugin_kind": "xhdfe",
       "plugin_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/stata/xhdfe.plugin",
-      "plugin_sha256": "a54d94f3527e4ffdefbd9b5948e774af0a7bafb17706d7beba08dff38490b323",
+      "plugin_sha256": "cf7446277b7bd88b7166d5f538d863ebeb433e207b6e93dfa652816912e6e20b",
       "probe_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/plugin_openmp_probe",
       "probe_sha256": "8b67332beb8df37cfdb21f9ccd1e7c250280012a881c3e4d6d2a7a78ec798de3",
       "expected_arch": "arm64",
@@ -294,7 +294,7 @@
         "role": "xhdfe",
         "cpu": "portable",
         "sms": "none",
-        "version": "2.35.1.20261125",
+        "version": "2.41.0.20261208",
         "cuda": "0",
         "openmp": "0"
       },
@@ -307,7 +307,7 @@
         "--expect-buildinfo",
         "portable",
         "none",
-        "2.35.1.20261125"
+        "2.41.0.20261208"
       ],
       "returncode": 0,
       "native": {
@@ -385,7 +385,7 @@
           "protocol": "1",
           "role": "xhdfe",
           "sms": "none",
-          "version": "2.35.1.20261125"
+          "version": "2.41.0.20261208"
         },
         "scope": "Native SPI and estimator work only; not the Stata ado layer or full feature/performance certification"
       },
@@ -398,7 +398,7 @@
       "status": "PASS",
       "plugin_kind": "xfepout",
       "plugin_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/installed/x/xfepout.plugin",
-      "plugin_sha256": "ee74a75b0d60593242f69b886aedf95bb3861232c5a98c1605bd613a7fbca88c",
+      "plugin_sha256": "5f3fddcbc67ff2c0a6cdc5806089e0ff1788ce3195f40ba76b4f324063c29d81",
       "probe_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/plugin_openmp_probe",
       "probe_sha256": "8b67332beb8df37cfdb21f9ccd1e7c250280012a881c3e4d6d2a7a78ec798de3",
       "expected_arch": "arm64",
@@ -417,7 +417,7 @@
         "role": "xfepout",
         "cpu": "portable",
         "sms": "none",
-        "version": "2.35.1.20261125",
+        "version": "2.41.0.20261208",
         "cuda": "0",
         "openmp": "1"
       },
@@ -429,7 +429,7 @@
         "--expect-buildinfo",
         "portable",
         "none",
-        "2.35.1.20261125"
+        "2.41.0.20261208"
       ],
       "returncode": 0,
       "native": {
@@ -518,7 +518,7 @@
           "protocol": "1",
           "role": "xfepout",
           "sms": "none",
-          "version": "2.35.1.20261125"
+          "version": "2.41.0.20261208"
         },
         "scope": "Native SPI and estimator work only; not the Stata ado layer or full feature/performance certification"
       },
@@ -534,7 +534,7 @@
       "status": "EXPECTED_SERIAL_REJECTION",
       "plugin_kind": "xfepout",
       "plugin_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/stata/xfepout.plugin",
-      "plugin_sha256": "aaba51526601ce91c0ad59ac0bcfd67d367f664a4e51487c867ef72c171dea1a",
+      "plugin_sha256": "6e1b0df987a9fa0027fee92e7eb2b4b3384b7cc489b59f19bfebecc148d94c3a",
       "probe_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/plugin_openmp_probe",
       "probe_sha256": "8b67332beb8df37cfdb21f9ccd1e7c250280012a881c3e4d6d2a7a78ec798de3",
       "expected_arch": "arm64",
@@ -553,7 +553,7 @@
         "role": "xfepout",
         "cpu": "portable",
         "sms": "none",
-        "version": "2.35.1.20261125",
+        "version": "2.41.0.20261208",
         "cuda": "0",
         "openmp": "0"
       },
@@ -566,7 +566,7 @@
         "--expect-buildinfo",
         "portable",
         "none",
-        "2.35.1.20261125"
+        "2.41.0.20261208"
       ],
       "returncode": 0,
       "native": {
@@ -641,7 +641,7 @@
           "protocol": "1",
           "role": "xfepout",
           "sms": "none",
-          "version": "2.35.1.20261125"
+          "version": "2.41.0.20261208"
         },
         "scope": "Native SPI and estimator work only; not the Stata ado layer or full feature/performance certification"
       },
@@ -654,7 +654,7 @@
       "status": "PASS",
       "plugin_kind": "xhdfe",
       "plugin_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/installed/x/xhdfe.plugin",
-      "plugin_sha256": "7450f7e5914b539ce84d5095a3188da77f88ce6ca1cb5550bceba25387d13011",
+      "plugin_sha256": "e0c05ab4f3008a23c3c7f4734a4bca61f6817c58b15228545db5fcb467fd0ac0",
       "probe_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/plugin_openmp_probe",
       "probe_sha256": "5f5ffaaa61b7210fe428b355f23c205862655813f08443b33fe02dec23fea2b3",
       "expected_arch": "x86_64",
@@ -673,7 +673,7 @@
         "role": "xhdfe",
         "cpu": "portable",
         "sms": "none",
-        "version": "2.35.1.20261125",
+        "version": "2.41.0.20261208",
         "cuda": "0",
         "openmp": "1"
       },
@@ -685,7 +685,7 @@
         "--expect-buildinfo",
         "portable",
         "none",
-        "2.35.1.20261125"
+        "2.41.0.20261208"
       ],
       "returncode": 0,
       "native": {
@@ -780,7 +780,7 @@
           "protocol": "1",
           "role": "xhdfe",
           "sms": "none",
-          "version": "2.35.1.20261125"
+          "version": "2.41.0.20261208"
         },
         "scope": "Native SPI and estimator work only; not the Stata ado layer or full feature/performance certification"
       },
@@ -796,7 +796,7 @@
       "status": "EXPECTED_SERIAL_REJECTION",
       "plugin_kind": "xhdfe",
       "plugin_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/stata/xhdfe.plugin",
-      "plugin_sha256": "cf705ca5c0e3fbbae4e9ea1227ed6ab561ec161422cf66e0f6157f0d1237d557",
+      "plugin_sha256": "349cf24a374f417abac5b2c489a19fa0dcb5eb88a84d478a6969ae4bb244d34e",
       "probe_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/plugin_openmp_probe",
       "probe_sha256": "5f5ffaaa61b7210fe428b355f23c205862655813f08443b33fe02dec23fea2b3",
       "expected_arch": "x86_64",
@@ -815,7 +815,7 @@
         "role": "xhdfe",
         "cpu": "portable",
         "sms": "none",
-        "version": "2.35.1.20261125",
+        "version": "2.41.0.20261208",
         "cuda": "0",
         "openmp": "0"
       },
@@ -828,7 +828,7 @@
         "--expect-buildinfo",
         "portable",
         "none",
-        "2.35.1.20261125"
+        "2.41.0.20261208"
       ],
       "returncode": 0,
       "native": {
@@ -906,7 +906,7 @@
           "protocol": "1",
           "role": "xhdfe",
           "sms": "none",
-          "version": "2.35.1.20261125"
+          "version": "2.41.0.20261208"
         },
         "scope": "Native SPI and estimator work only; not the Stata ado layer or full feature/performance certification"
       },
@@ -919,7 +919,7 @@
       "status": "PASS",
       "plugin_kind": "xfepout",
       "plugin_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/installed/x/xfepout.plugin",
-      "plugin_sha256": "ee74a75b0d60593242f69b886aedf95bb3861232c5a98c1605bd613a7fbca88c",
+      "plugin_sha256": "5f3fddcbc67ff2c0a6cdc5806089e0ff1788ce3195f40ba76b4f324063c29d81",
       "probe_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/plugin_openmp_probe",
       "probe_sha256": "5f5ffaaa61b7210fe428b355f23c205862655813f08443b33fe02dec23fea2b3",
       "expected_arch": "x86_64",
@@ -938,7 +938,7 @@
         "role": "xfepout",
         "cpu": "portable",
         "sms": "none",
-        "version": "2.35.1.20261125",
+        "version": "2.41.0.20261208",
         "cuda": "0",
         "openmp": "1"
       },
@@ -950,7 +950,7 @@
         "--expect-buildinfo",
         "portable",
         "none",
-        "2.35.1.20261125"
+        "2.41.0.20261208"
       ],
       "returncode": 0,
       "native": {
@@ -1039,7 +1039,7 @@
           "protocol": "1",
           "role": "xfepout",
           "sms": "none",
-          "version": "2.35.1.20261125"
+          "version": "2.41.0.20261208"
         },
         "scope": "Native SPI and estimator work only; not the Stata ado layer or full feature/performance certification"
       },
@@ -1055,7 +1055,7 @@
       "status": "EXPECTED_SERIAL_REJECTION",
       "plugin_kind": "xfepout",
       "plugin_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/stata/xfepout.plugin",
-      "plugin_sha256": "f784ef6dc1ef064df519927669990bb2e77f3b79112e3085e278d3041ea83fac",
+      "plugin_sha256": "2c0a3a995897a57e5c106588e7e7802ac5f5f584f1de4fa7e383be2a5601d833",
       "probe_path": "/Users/runner/work/xhdfe-xfe/xhdfe-xfe/plugin_openmp_probe",
       "probe_sha256": "5f5ffaaa61b7210fe428b355f23c205862655813f08443b33fe02dec23fea2b3",
       "expected_arch": "x86_64",
@@ -1074,7 +1074,7 @@
         "role": "xfepout",
         "cpu": "portable",
         "sms": "none",
-        "version": "2.35.1.20261125",
+        "version": "2.41.0.20261208",
         "cuda": "0",
         "openmp": "0"
       },
@@ -1087,7 +1087,7 @@
         "--expect-buildinfo",
         "portable",
         "none",
-        "2.35.1.20261125"
+        "2.41.0.20261208"
       ],
       "returncode": 0,
       "native": {
@@ -1162,7 +1162,7 @@
           "protocol": "1",
           "role": "xfepout",
           "sms": "none",
-          "version": "2.35.1.20261125"
+          "version": "2.41.0.20261208"
         },
         "scope": "Native SPI and estimator work only; not the Stata ado layer or full feature/performance certification"
       },

@@ -1,0 +1,204 @@
+"""Private, transactional Stata frame snapshots for xhdfeupload."""
+
+from dataclasses import dataclass
+from time import perf_counter
+
+import numpy as np
+from sfi import BreakError, Data, Macro
+
+from xhdfe_rgpu_bridge import ModelError, Snapshot, _CHUNK, _frame_identity, _sibling
+
+
+_ACTIVE = "XHDFE_UPLOAD_ACTIVE"
+
+
+@dataclass(frozen=True)
+class _Upload:
+    snapshot: Snapshot
+    frame: tuple
+    device_name: str
+    reader: str
+    capture_threads: int
+    capture_seconds: float
+    transfer_seconds: float
+
+
+_session = None
+# Keep the buffers and pool alive until the transfer stream confirms completion.
+_pending_transfer = None
+
+
+def current():
+    """Return the owned snapshot for the active Stata interpreter."""
+    return None if _session is None else _session.snapshot
+
+
+def origin():
+    """Return the name and Stata identifier of the capture frame."""
+    return None if _session is None else _session.frame
+
+
+def clear():
+    """Drop the owned arrays, pool and geometry cache."""
+    _publish(None)
+
+
+def _publish(upload):
+    global _session
+    Macro.setGlobal(_ACTIVE, "" if upload is None else "1")
+    _session = upload
+
+
+def _capture(cp, names, device_name, program, n):
+    global _pending_transfer
+    if _pending_transfer is not None:
+        _pending_transfer[0].synchronize()
+        _pending_transfer = None
+
+    frame = _frame_identity()
+    start = perf_counter()
+    host = np.empty((len(names), n), dtype=np.float64)
+    binding = _sibling("xhdfe_rgpu_binding")
+    requested = int(Macro.getLocal("upload_parallel_threads") or "1")
+    parallel = getattr(binding, "capture_frame_parallel", None)
+    if requested > 1 and callable(parallel):
+        workers, retried = parallel(names, host, program, requested)
+        if retried:
+            print("xhdfeupload | Native capture completed with a serial retry.")
+    else:
+        workers = int(binding.capture_frame(names, host, program))
+    if workers:
+        reader = "native"
+    else:
+        reader = "sfi"
+        workers = 1
+        for first in range(0, n, _CHUNK):
+            stop = min(n, first + _CHUNK)
+            values = Data.get(names, obs=range(first, stop), missingval=np.nan)
+            host[:, first:stop] = np.asarray(values, dtype=np.float64).T
+    host.setflags(write=False)
+    capture_seconds = perf_counter() - start
+
+    pool = cp.cuda.MemoryPool()
+    start = perf_counter()
+    with cp.cuda.using_allocator(pool.malloc):
+        stream = cp.cuda.get_current_stream()
+        resident = cp.empty(host.shape, dtype=host.dtype, order="C")
+        _pending_transfer = (stream, host, resident, pool)
+        try:
+            resident.set(host, stream=stream)
+            stream.synchronize()
+        except BaseException:
+            # Either call may be interrupted while DMA can still use the buffers.
+            try:
+                stream.synchronize()
+            except BaseException:
+                # Retain the attempt for the next capture and report the original error.
+                pass
+            else:
+                _pending_transfer = None
+            raise
+        _pending_transfer = None
+    transfer_seconds = perf_counter() - start
+    if _frame_identity() != frame or Data.getObsTotal() != n:
+        raise ModelError(459, "The active Stata frame changed during capture.")
+
+    snapshot = Snapshot(names, host, resident, pool, {})
+    return _Upload(snapshot, frame, device_name, reader, workers, capture_seconds, transfer_seconds)
+
+
+def _unavailable(reason, message):
+    Macro.setLocal("upload_reason", reason)
+    print(f"xhdfeupload | {message}")
+    return None
+
+
+def _readiness():
+    try:
+        import cupy as cp
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        return _unavailable("cupy-unavailable", f"CuPy could not be loaded ({exc}).")
+
+    try:
+        if cp.cuda.runtime.getDeviceCount() == 0:
+            return _unavailable("cuda-device-unavailable", "CUDA reports no accessible devices.")
+        device = cp.cuda.Device()
+        # Exercise the runtime on the current device before allocating the snapshot.
+        cp.cuda.runtime.memGetInfo()
+        name = cp.cuda.runtime.getDeviceProperties(device.id)["name"]
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError) as exc:
+        return _unavailable("cuda-device-unavailable", f"CUDA device initialisation failed ({exc}).")
+
+    try:
+        from cupy_backends.cuda.libs import nvrtc
+
+        _sibling("xhdfe_rgpu_absorb").preload()
+        _sibling("xhdfe_rgpu_inference")
+        nvrtc.getVersion()
+        cp.cuda.device.get_cublas_handle()
+        cp.cuda.device.get_cusolver_handle()
+    except (ModelError, ImportError, OSError, RuntimeError, ValueError, AttributeError) as exc:
+        return _unavailable("resident-cuda-unavailable", f"Resident CUDA initialisation failed ({exc}).")
+
+    return cp, name.decode() if isinstance(name, bytes) else str(name)
+
+
+def _return_ready(upload):
+    snapshot = upload.snapshot
+    for key, value in {
+        "N": snapshot.host.shape[1],
+        "columns": len(snapshot.names),
+        "names": " ".join(snapshot.names),
+        "frame": upload.frame[0],
+        "device": upload.device_name,
+        "host_bytes": snapshot.host.nbytes,
+        "gpu_bytes": snapshot.values.nbytes,
+        "gpu_ready": 1,
+        "capture_threads": upload.capture_threads,
+        "capture_seconds": upload.capture_seconds,
+        "transfer_seconds": upload.transfer_seconds,
+        "reader": upload.reader,
+        "backend": "cuda",
+        "status": "ready",
+        "reason": "",
+    }.items():
+        Macro.setLocal("upload_" + key, str(value))
+
+
+def manage():
+    """Entry point for the r-class Stata command."""
+    names = tuple(Macro.getLocal("varlist").split())
+    if not names:
+        if Macro.getLocal("clear"):
+            clear()
+            Macro.setLocal("upload_status", "cleared")
+            Macro.setLocal("upload_reason", "")
+        elif _session is not None:
+            _return_ready(_session)
+        else:
+            clear()
+        return
+
+    n = Data.getObsTotal()
+    if n >= np.iinfo(np.int32).max:
+        Macro.setLocal("upload_reason", "resident-row-limit")
+        return
+    runtime = _readiness()
+    if runtime is None:
+        return
+    cp, device_name = runtime
+    try:
+        upload = _capture(cp, names, device_name, Macro.getLocal("upload_program"), n)
+        _return_ready(upload)
+        _publish(upload)
+    except (BreakError, KeyboardInterrupt):
+        Macro.setLocal("upload_rc", "1")
+    except MemoryError as exc:
+        print(f"xhdfeupload | {exc}")
+        Macro.setLocal("upload_rc", "909")
+    except ModelError as exc:
+        print(f"xhdfeupload | {exc}")
+        Macro.setLocal("upload_rc", str(exc.code))
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        print(f"xhdfeupload | capture failed ({exc})")
+        Macro.setLocal("upload_rc", "498")
