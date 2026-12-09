@@ -1788,6 +1788,7 @@ slope as collinear; rescale the dependent variable and/or regressors before fitt
 {synopt:{cmd:e(predict)}}program used to implement {cmd:predict}{p_end}
 {synopt:{cmd:e(footnote)}}program used to print the absorbed-DoF footnote{p_end}
 {synopt:{cmd:e(estat_cmd)}}program used to implement supported {cmd:estat} subcommands{p_end}
+{synopt:{cmd:e(properties)}}{cmd:b V}{p_end}
 {synopt:{cmd:e(model)}}model label currently posted by xhdfe{p_end}
 {synopt:{cmd:e(version)}}xhdfe version string{p_end}
 {synopt:{cmd:e(tolerance_mode)}}absorber tolerance mode used by the command{p_end}
@@ -1989,7 +1990,7 @@ Selected references for high-dimensional fixed effects and related software incl
 
 {phang}
 Portela, Miguel, and Tiago Tavares. 2026. "{cmd:xhdfe}: High-dimensional fixed effects
-regression via a C++ backend." Version 2.35.1.
+regression via a C++ backend." Version 2.41.0.
 {browse "https://github.com/reisportela/xhdfe-xfe":https://github.com/reisportela/xhdfe-xfe}.{p_end}
 
 {phang}

@@ -7,9 +7,8 @@
 [Installation and examples](#choose-your-language) ·
 [Benchmarks](#benchmarks) ·
 [Working paper](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7271338) ·
-[Release notes](docs/releases/RELEASE_NOTES_2.35.1.20261125.md) ·
-[2.35.1 validation](docs/releases/VALIDATION_2.35.1.20261125.md) ·
-[2.35.0 validation](docs/releases/VALIDATION_2.35.0.20261125.md)
+[Release notes](docs/releases/RELEASE_NOTES_2.41.0.20261208.md) ·
+[2.41.0 validation](docs/releases/VALIDATION_2.41.0.20261208.md)
 
 ## When to use xhdfe
 
@@ -47,7 +46,7 @@
 `xhdfe` focuses on linear OLS and 2SLS. These packages provide options for
 other estimators, inference or execution workflows.
 
-| Package | Capabilities outside xhdfe 2.35.1 | Documentation |
+| Package | Capabilities outside xhdfe 2.41.0 | Documentation |
 | --- | --- | --- |
 | `reghdfe` 6.14.1 and the Stata ecosystem | `reghdfe, parallel(#)` runs separate Stata processes using `parallel`. `ivreghdfe` 1.1.4 provides LIML and two-step GMM with absorbed effects. `ppmlhdfe` provides Poisson PML with separation checks. | [reghdfe help](https://scorreia.com/help/reghdfe.html) · [ivreghdfe](https://github.com/sergiocorreia/ivreghdfe#comparison-with-other-commands) · [ppmlhdfe help](https://scorreia.com/help/ppmlhdfe.html) |
 | Johannes F. Schmieder's `fereg` 0.6.8 (Stata) | `feppml` for Poisson PML, `memory(low)` and `poolsize(#)` for low-memory work blocks, and explicit combinatorial multigrid (CMG) preconditioning. `solver(cg, reduce(eliminate) precondition(cmg))` is an experimental route for two categorical intercept effects. | [Tagged README](https://github.com/johannes-schmieder/fereg/blob/v0.6.8/README.md) |

@@ -89,3 +89,24 @@ the fit. Capture and upload are separate operations. A single geometry slot
 belongs to the upload and is reused only for the same model
 columns and exact selection. {cmd:e(rgpu_geometry_cache_hit)} reports reuse.
 A new capture or {cmd:xhdfeupload, clear} discards the slot.{p_end}
+
+{pstd}{cmd:e(rgpu)} is 1 after a fit from a resident snapshot and
+{cmd:e(rgpu_device_id)} is the CUDA ordinal of the device that holds it.
+The certificate of the absorption is reported by its largest value over the
+model columns. {cmd:e(abs_residual_rel)} is the relative residual of the
+absorption, as in {help xhdfe}. {cmd:e(fe_moments_rel)} is the largest
+fixed-effect moment of a partialled-out column, relative to the norm of the
+original column. {cmd:e(schur_residual_rel)} is the relative residual of the
+reduced system, and 0 with a single fixed effect, where none is solved.
+A fit is accepted only when the three meet their limits: 8*min(tol,1e-9)
+for the residual and min(tol,1e-9) for the moments, neither below 64 machine
+epsilons, and min(tol,1e-11) for the reduced system.
+{cmd:e(fe_moments_within_rel)} gives the same moment relative to the
+partialled-out column, with 0 for a column that the fixed effects annihilate;
+it is a diagnostic without a limit. {cmd:e(refinements)} is 1 when the solver
+ran a second round of iterations after its first measurement, and 0 otherwise.
+{cmd:e(normal_defect_rel)} is the relative defect of the normal equations
+solved for the coefficients. With automatic dispatch from an active upload,
+{cmd:e(rgpu_qualifier_seconds)} is the time taken to evaluate {cmd:if} and
+{cmd:in} on the Stata data, and {cmd:e(rgpu_qualifier_upload_bytes)} the size
+of the selection sent to the device, 0 without qualifiers.{p_end}
