@@ -97,39 +97,37 @@ copy_optional_pair() {
   return 1
 }
 
-shared=(
-  LICENSE
-  NOTICE
-  stata/xhdfe.ado
-  stata/xhdfe_p.ado
-  stata/xhdfe_estat.ado
-  stata/xhdfe.sthlp
-  stata/xhdfe_examples.sthlp
-  stata/xhdfe_example_cluster.do
-  stata/xhdfe_example_partial_out.do
-  stata/xhdfeakm.ado
-  stata/xhdfeakm.sthlp
-  stata/xhdfeconnected.ado
-  stata/xhdfeconnected.sthlp
-  stata/xhdfegelbach.ado
-  stata/xhdfegelbach.sthlp
-  stata/xhdfegelbachbootstrap.ado
-  stata/xhdfegelbachbootstrap.sthlp
-  stata/xhdfegelbachetable.ado
-  stata/xhdfegelbachetable.sthlp
-  stata/xhdfegelbachcoefplot.ado
-  stata/xhdfegelbachcoefplot.sthlp
-  stata/xhdfegpu.ado
-  stata/xhdfegpu.sthlp
-  stata/xhdfegpu-install.sh
-  stata/xhdfegpu-smoke.do
-  stata/xfepout.ado
-  stata/xfepout.sthlp
-)
+# Keep the staged payload and directives together. The two conventional
+# plug-ins are staged and mapped to their platform names below.
+stage_package_payload() {
+  local package="$1" rows directive name
+  rows="$(awk '
+    $1 == "f" || $1 == "F" {
+      if (NF != 2 || $2 !~ /^[[:alnum:]_.+-]+$/ || $2 == "." || $2 == "..") {
+        print "Invalid package file directive: " $0 > "/dev/stderr"
+        exit 1
+      }
+      if ($2 != "xhdfe.plugin" && $2 != "xfepout.plugin") print $1, $2
+    }
+  ' "$repo_root/stata/$package.pkg")" || return 1
+  while read -r directive name; do
+    [[ -n "$name" ]] || continue
+    case "$name" in
+      xhdfe_rgpu_*.plugin|xhdfe_rgpu_*.so)
+        [[ -n "$linux_xhdfe" ]] || continue
+        if [[ ! -f "$repo_root/stata/$name" ]]; then
+          echo "Optional Linux resident binary unavailable: $name" >&2
+          continue
+        fi
+        ;;
+    esac
+    copy_required "$repo_root/stata/$name" "$outdir/$name" || return 1
+    printf '%s %s\n' "$directive" "$name"
+  done <<< "$rows"
+}
 
-for rel in "${shared[@]}"; do
-  copy_required "$repo_root/$rel" "$outdir/$(basename "$rel")"
-done
+xhdfe_payload="$(stage_package_payload xhdfe)"
+xfepout_payload="$(stage_package_payload xfepout)"
 
 runtime_licenses=(
   third_party/licenses/GCC-13.2.0-COPYING3
@@ -397,43 +395,12 @@ d The installed runtime plugin is always named $cmd.plugin.
 EOF
 
   if [[ "$cmd" == "xhdfe" ]]; then
-    cat >> "$pkg" <<'EOF'
-d Use net get xhdfe to copy the two example do-files to your working directory.
-f xhdfe.ado
-f xhdfe_p.ado
-f xhdfe_estat.ado
-f xhdfe.sthlp
-f xhdfe_examples.sthlp
-f xhdfe_example_cluster.do
-f xhdfe_example_partial_out.do
-f xhdfeakm.ado
-f xhdfeakm.sthlp
-f xhdfeconnected.ado
-f xhdfeconnected.sthlp
-f xhdfegelbach.ado
-f xhdfegelbach.sthlp
-f xhdfegelbachbootstrap.ado
-f xhdfegelbachbootstrap.sthlp
-f xhdfegelbachetable.ado
-f xhdfegelbachetable.sthlp
-f xhdfegelbachcoefplot.ado
-f xhdfegelbachcoefplot.sthlp
-f xhdfegpu.ado
-f xhdfegpu.sthlp
-F xhdfegpu-install.sh
-F xhdfegpu-smoke.do
-f xfepout.ado
-f xfepout.sthlp
-f LICENSE
-f NOTICE
-EOF
+    printf '%s\n' \
+      'd Use net get xhdfe to copy the example do-files to your working directory.' \
+      'd Optional Stata frame upload uses CUDA SM90 on Linux x86-64.' \
+      "$xhdfe_payload" >> "$pkg"
   else
-    cat >> "$pkg" <<'EOF'
-f xfepout.ado
-f xfepout.sthlp
-f LICENSE
-f NOTICE
-EOF
+    printf '%s\n' "$xfepout_payload" >> "$pkg"
   fi
 
   cat >> "$pkg" <<'EOF'

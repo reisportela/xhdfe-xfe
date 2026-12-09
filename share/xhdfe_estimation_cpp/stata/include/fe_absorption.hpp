@@ -184,6 +184,10 @@ struct AbsorptionResult {
     bool weighted_gs_moments_met = true;
     bool cuda_projection_moments_met = true;
     bool cuda_projection_repaired = false;
+    // 2.38.1: why the CUDA block CG stage stopped unconverged: 0 it converged (or never ran), 1 the slow-mode stall
+    // rule (the only exit whose iterate the heterogeneous-slope continuation may certify and accept, see
+    // HdfeOptions::slope_stage_accept), 2 any other breakdown or the budget.
+    int cuda_cg_breakdown_reason = 0;
 };
 
 struct HeterogeneousSlopeTerm {
@@ -252,11 +256,10 @@ struct TierFeCodes {
 };
 
 // certify_absorption_result(y, X, fes, nullptr, options, {}, result) for the
-// tier's attempt, with its codes (one entry per effect of fes, in order). For
-// every effect whose indexer would number the identifiers by the same ranks
-// (sparse_rank::indexer_numbers_by_rank()) the certificate takes the codes vector
-// over instead of numbering the identifiers again; the other effects are numbered
-// as before and their vectors are left alone. The result is the same.
+// tier's attempt, with its codes (one entry per effect of fes, in order). The
+// certificate takes over each usable vector. It keeps matching ranks and
+// rewrites the storage when the reference numbering keeps holes. The resulting
+// indexers are the same as those built directly from the effect identifiers.
 void certify_tier_absorption(
     const Eigen::Ref<const Eigen::VectorXd>& y,
     const Eigen::Ref<const Eigen::MatrixXd>& X,

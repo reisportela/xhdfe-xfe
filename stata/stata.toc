@@ -1,4 +1,5 @@
 v 3
-d xhdfe 2.35.1 / xfepout 1.14.7: high-dimensional fixed effects via C++
-p xhdfe xhdfe 2.35.1: high-dimensional fixed effects regression via a C++ plugin
-p xfepout xfepout 1.14.7: partial-out variables with multiple fixed effects via a C++ plugin
+d xhdfe 2.41.0 / xfepout 1.14.9: high-dimensional fixed effects via C++
+d Optional Stata frame upload on Linux x86-64 with CUDA SM90
+p xhdfe xhdfe 2.41.0: high-dimensional fixed effects regression via a C++ plugin
+p xfepout xfepout 1.14.9: partial-out variables with multiple fixed effects via a C++ plugin

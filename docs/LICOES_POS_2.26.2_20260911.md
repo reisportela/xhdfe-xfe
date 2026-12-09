@@ -1,5 +1,7 @@
 # Lições do trabalho posterior à 2.26.2 — 11 de setembro de 2026
 
+[Lições do estudo de desempenho de 22 de novembro de 2026](LICOES_DESEMPENHO_20261122.md)
+
 Este documento regista aprendizagens e evidência. A orientação de execução é
 o prompt de reorientação do utilizador de11set2026, reproduzido operacionalmente
 no [STATE.md](../STATE.md). Substitui, para decisões futuras, as orientações
@@ -835,3 +837,28 @@ Reprodutores permanentes: `tests/reduced_cuda_memory_index_contract.cpp`,
 O oráculo racional independente e os recibos estão em
 `Verifications/reduced_cuda_comparable_20261115_01/`. A validação dirigida não
 constitui promoção por omissão nem certificação da matriz completa.
+
+## 24nov2026 — identidade dos efeitos publicados na cache de absorção
+
+**Erro demonstrado do estimador.** O escritor de um ajuste com efeitos
+guardados conservava os resíduos da projeção E1. O leitor da mesma entrada
+refazia a recuperação e publicava outro resíduo e outros efeitos. A ausência
+de uma marca explícita permitia também que um ajuste ordinário reutilizasse
+um transformado de um escritor com captura. No desenho sintético de baixa
+mobilidade, a chave v5 era a mesma para um ajuste ordinário de 32 iterações
+e um ajuste com captura de 103.
+
+A versão 6 separa as duas proveniências. O registo de captura transporta os
+efeitos finais, a constante, os resíduos e os diagnósticos. O leitor confirma
+os coeficientes, a ordem das colunas e a assinatura do vetor de resíduos OLS
+anterior à recuperação. A comparação só dos coeficientes era insuficiente
+com uma VCE diferente. Uma diferença em qualquer das duas entradas leva
+ao ajuste fresco completo. A VCE é calculada para o pedido do leitor.
+
+Os testes permanentes `tests/savefe_cache_publication_contract.py` e
+`tests/absorption_cache_migration_contract.py` verificam a publicação por
+bytes, as escritas abandonadas, o limite de memória e a migração nos
+consumidores de ajuste, transformação e perfil implícito. O ensaio
+`tests/analytic_precision/cpu_projection_contract.py` verifica a exceção
+de proveniência v5 por refinamento CPU. Os recibos e patches estão em
+`Verifications/plano_perf_pos_2342_20261122/pacote_g/`.

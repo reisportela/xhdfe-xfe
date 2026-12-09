@@ -108,8 +108,8 @@ build_opts <- function(se_type, tol, maxiter, check_interval, convergence,
   if (weighted_cpu_route) opts$weighted_cpu_route <- TRUE
   if (!is.null(slope_solver)) {
     if (!is.character(slope_solver) || length(slope_solver) != 1L || !is.null(dim(slope_solver)) ||
-        is.na(slope_solver) || !(slope_solver %in% c("off", "schur", "network", "direct"))) {
-      stop("slope_solver must be NULL, 'off', 'schur', 'network' or 'direct'", call. = FALSE)
+        is.na(slope_solver) || !(slope_solver %in% c("off", "schur", "network", "direct", "auto"))) {
+      stop("slope_solver must be NULL, 'off', 'schur', 'network', 'direct' or 'auto'", call. = FALSE)
     }
     opts$slope_solver <- slope_solver
   }
@@ -469,6 +469,11 @@ finalize_xhdfe <- function(res, coef_names, n_input, rows_used, call, level,
     slope_solver_discarded_iters = res$slope_solver_discarded_iters,
     slope_solver_scores_used = res$slope_solver_scores_used,
     slope_solver_csr_owner_used = res$slope_solver_csr_owner_used,
+    slope_solver_tried = res$slope_solver_tried,
+    slope_solver_network_iters = res$slope_solver_network_iters,
+    slope_solver_trigger_phase = res$slope_solver_trigger_phase,
+    slope_solver_trigger_iter = res$slope_solver_trigger_iter,
+    slope_solver_trigger_phase_iter = res$slope_solver_trigger_phase_iter,
     reduced_pcg_fine_used = res$reduced_pcg_fine_used,
     reduced_pcg_fine_parts = res$reduced_pcg_fine_parts,
     reduced_pcg_hinted_applies = res$reduced_pcg_hinted_applies,

@@ -1,9 +1,12 @@
 // This experimental translation unit shares the production level coding and team.
 #include "mixed_network.hpp"
 #include "network_device.hpp"
+#include "slope_auto.hpp"
 #include <Eigen/SparseCholesky>
 #include <Eigen/Cholesky>
 #include <array>
+#include <atomic>
+#include <exception>
 #include <map>
 #include <new>
 #include <numeric>
@@ -17,8 +20,35 @@ using ColSparse = Eigen::SparseMatrix<double>;
 using RowSparse = Eigen::SparseMatrix<double, Eigen::RowMajor>;
 using Block = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>;
 using Vec = Eigen::Vector3d;
-using Team = hdfe::reduced_pcg::internal::Team;
 using Clock = std::chrono::steady_clock;
+
+// The production team with one difference: an exception thrown by a worker (std::bad_alloc above all) no longer
+// reaches the end of the parallel region, where it would terminate the process. The first one is kept, the units not
+// yet started are skipped, and it is rethrown once the team has ended, so that the attempt's caller sees it and the
+// attempt declines (slopesolver(auto) needs a recoverable decline). Every unit that runs makes the same calls as on
+// the plain team. compact_codes() receives the plain team (its allocations precede its parallel regions).
+class Team : public hdfe::reduced_pcg::internal::Team {
+public:
+    using hdfe::reduced_pcg::internal::Team::Team;
+
+    template <class Body>
+    void run(int units, Body &&body) const {
+        std::exception_ptr failure;
+        std::atomic<bool> failed{false};
+        hdfe::reduced_pcg::internal::Team::run(units, [&](int unit) {
+            if (failed.load(std::memory_order_relaxed))
+                return;
+            try {
+                body(unit);
+            } catch (...) {
+                if (!failed.exchange(true))
+                    failure = std::current_exception();
+            }
+        });
+        if (failure)
+            std::rethrow_exception(failure);
+    }
+};
 
 struct Edge {
     int next;
@@ -63,13 +93,50 @@ std::vector<int> offsets(const std::vector<int> &keys, int levels) {
     return p;
 }
 
+// The single-slope form (three effects, one slope with its intercept) is
+// projected by the CPU sweeps with their own rank decision for each firm:
+// rank two only when sw*szz - sz*sz > 1e-12*sw*szz, with sw, the sum of z and
+// the sum of z*z taken over the firm's rows in ascending row order
+// (prepare_slope_workspace() and slope_project_inplace() in fe_absorption.cpp,
+// unit weights). Assembly gives the centred slope a coordinate wherever z
+// varies within the firm. Where the two decisions differ the routes project
+// onto different spaces, so decline before assembly and leave the fit to the
+// sweeps. The operations and their order are those of the sweeps; no
+// threshold of its own.
+void require_sweep_slope_rank(const Data &d) {
+    std::vector<double> sw(d.nf, 0.), sz(d.nf, 0.), szz(d.nf, 0.);
+    std::vector<unsigned char> varies(d.nf, 0);
+    for (int i = 0; i < d.n; ++i) {
+        const int f = d.f[i];
+        const double zi = d.s[i];
+        sw[f] += 1.;
+        sz[f] += zi;
+        szz[f] += zi * zi;
+        varies[f] |= zi != d.origins[f][1];
+    }
+    const double det_tol_base = 1e-12;
+    for (int f = 0; f < d.nf; ++f) {
+        bool full_rank = false;
+        if (sw[f] > 0.0) {
+            const double det = sw[f] * szz[f] - sz[f] * sz[f];
+            const double scale = sw[f] * szz[f];
+            full_rank = det > det_tol_base * scale;
+        }
+        if (full_rank != (varies[f] != 0))
+            throw MixedNetworkDecline("single_slope_rank_mismatch");
+    }
+}
+
 Data prepare(const Eigen::Ref<const Eigen::VectorXd> &y, const Eigen::Ref<const Eigen::MatrixXd> &X,
              const std::vector<Eigen::VectorXi> &fes,
              const std::vector<HeterogeneousSlopeTerm> &slopes, const Team &team, int blocks,
              std::vector<int> &levels) {
-    const int i0 = slopes[0].fe_index, i1 = slopes[1].fe_index;
+    // The single-slope form gives the firm's second slope place to its one
+    // slope; assembly then finds the duplicate and keeps one coordinate.
+    const bool single = mixed_network_single_slope(fes, slopes);
+    const int i0 = slopes[0].fe_index, i1 = single ? i0 : slopes[1].fe_index;
     std::vector<int> plain;
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < static_cast<int>(fes.size()); ++i)
         if (i != i0 && i != i1)
             plain.push_back(i);
     auto first = compact_codes(fes[plain[0]], team, blocks),
@@ -79,7 +146,7 @@ Data prepare(const Eigen::Ref<const Eigen::VectorXd> &y, const Eigen::Ref<const 
         std::swap(first, second);
         std::swap(plain[0], plain[1]);
     }
-    Data d{y, X, slopes[0].values, slopes[1].values};
+    Data d{y, X, slopes[0].values, slopes[single ? 0 : 1].values};
     d.n = y.size();
     d.k = X.cols() + 1;
     d.nw = first.levels;
@@ -87,7 +154,8 @@ Data prepare(const Eigen::Ref<const Eigen::VectorXd> &y, const Eigen::Ref<const 
     d.nt = second.levels;
     if (d.nt > 128 || d.nt < 2 || d.nf < 1 || d.nw < 1 || d.k > 64)
         throw MixedNetworkDecline("geometry");
-    levels.assign(4, 0);
+    // One count per public effect, in the caller's order.
+    levels.assign(fes.size(), 0);
     levels[i0] = levels[i1] = d.nf;
     levels[plain[0]] = d.nw;
     levels[plain[1]] = d.nt;
@@ -102,6 +170,8 @@ Data prepare(const Eigen::Ref<const Eigen::VectorXd> &y, const Eigen::Ref<const 
     d.origins.assign(d.nf, Vec::Zero());
     for (int i = d.n - 1; i >= 0; --i)
         d.origins[d.f[i]] = Vec(1., d.s[i], d.h[i]);
+    if (single)
+        require_sweep_slope_rank(d);
     d.matches.assign(d.nw + 1, 0);
     team.run(d.nw, [&](int w) {
         auto begin = d.rows.begin() + d.workers[w], end = d.rows.begin() + d.workers[w + 1];
@@ -532,6 +602,10 @@ System assemble(const Data &d, const Team &team, int blocks, bool forest,
     std::vector<unsigned char> weak_slopes(d.nf);
     std::vector<Vec> moment_scale(d.nf);
     team.run(d.nf, [&](int f) {
+#if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
+        if (slope_auto_test_hooks().decline_stage == 4 && f == d.nf / 2)
+            throw std::bad_alloc();  // a worker's allocation fails (test builds only)
+#endif
         auto kt = cross.middleRows(3 * f, 3);
         auto rhs = brhs.middleRows(3 * f, 3);
         kt.setZero();
@@ -1278,15 +1352,26 @@ SlopeSolverDiagnostics resolve_slope_solver(const HdfeOptions& options, bool& sc
     scores = false;
     csr_owner = false;
     if (resolved.request != SlopeSolverRequest::Off) {
-        scores = options.slope_scores.value_or(explicit_request || mixed_network::enabled("XHDFE_EXPERIMENT_NETWORK_SCORES"));
-        csr_owner = options.slope_csr_owner.value_or(explicit_request || mixed_network::enabled("XHDFE_EXPERIMENT_NETWORK_CSR_OWNER"));
+        // A request by option or global, and auto however it is reached, turn both helpers on by default; only a mode
+        // that the environment switches chose reads them from the environment.
+        const bool by_default = explicit_request || resolved.request == SlopeSolverRequest::Auto;
+        scores = options.slope_scores.value_or(by_default || mixed_network::enabled("XHDFE_EXPERIMENT_NETWORK_SCORES"));
+        csr_owner = options.slope_csr_owner.value_or(by_default || mixed_network::enabled("XHDFE_EXPERIMENT_NETWORK_CSR_OWNER"));
     }
     resolved.reset_outcome();
     return resolved;
 }
 
+bool mixed_network_single_slope(const std::vector<Eigen::VectorXi> &fes,
+                                const std::vector<HeterogeneousSlopeTerm> &slopes) {
+    return fes.size() == 3 && slopes.size() == 1 && slopes[0].include_intercept &&
+           slopes[0].fe_index >= 0 && slopes[0].fe_index < 3;
+}
+
 bool mixed_network_shape(const std::vector<Eigen::VectorXi> &fes,
                          const std::vector<HeterogeneousSlopeTerm> &slopes) {
+    if (mixed_network_single_slope(fes, slopes))
+        return true;
     if (fes.size() != 4 || slopes.size() != 2 ||
         !(slopes[0].include_intercept || slopes[1].include_intercept))
         return false;
@@ -1318,12 +1403,22 @@ AbsorptionResult absorb_mixed_network(const Eigen::Ref<const Eigen::VectorXd> &y
     std::vector<int> levels;
     const bool trace = mixed_network_trace_enabled();
     Data data = prepare(y, X, fes, slopes, team, blocks, levels);
+#if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
+    if (slope_auto_test_hooks().decline_stage == 1)
+        throw MixedNetworkDecline("test_before_assembly");
+    if (slope_auto_test_hooks().decline_stage == 5)
+        throw std::logic_error("test network error");  // neither a decline nor memory
+#endif
     const auto coded = Clock::now();
     System g = assemble(data, team, blocks, mode == MixedNetworkMode::Forest,
                         csr_owner_requested, csr_owner_used);
     const auto assembled = Clock::now();
     if (g.dim == 0)
         throw MixedNetworkDecline("no_firm_contrasts");
+#if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
+    if (slope_auto_test_hooks().decline_stage == 2)
+        throw MixedNetworkDecline("test_after_assembly");
+#endif
     Preconditioner pc(mode);
     pc.prepare(g, team, blocks);
     const auto built = Clock::now();
@@ -1431,8 +1526,16 @@ AbsorptionResult absorb_mixed_network(const Eigen::Ref<const Eigen::VectorXd> &y
     Eigen::RowVectorXd rho = dots(r, z, team, blocks);
     std::vector<unsigned char> live(data.k, 1);
     int spent = 0;
+    // Inside a slopesolver(auto) attempt, the iterations begun, for a decline by memory (slope_auto.hpp).
+    SlopeAutoHandover *const auto_handover = slope_auto_handover_current();
     for (int it = 1; it <= budget; ++it) {
         spent = it;
+        if (auto_handover != nullptr)
+            auto_handover->network_iterations = it;
+#if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
+        if (slope_auto_test_hooks().decline_stage == 3 && it > slope_auto_test_hooks().decline_iterations)
+            throw MixedNetworkDecline("test_after_iterations", it - 1);
+#endif
         multiply(g, p, q, team, blocks);
         auto denom = dots(p, q, team, blocks);
         Eigen::RowVectorXd alpha = Eigen::RowVectorXd::Zero(data.k);
@@ -1479,5 +1582,166 @@ AbsorptionResult absorb_mixed_network(const Eigen::Ref<const Eigen::VectorXd> &y
         rho = next;
     }
     throw MixedNetworkDecline("original_certificate", spent);
+}
+
+// slopesolver(auto) (slope_auto.hpp): the hand-over's definitions, kept here, out of the sweeps' unit
+// (fe_absorption.cpp), which holds only the calls.
+namespace {
+
+thread_local SlopeAutoHandover *tls_slope_auto_handover = nullptr;
+
+// The calling thread's OpenMP settings, restored at the end of the scope: the network's certificate sets them, and a
+// declined attempt must leave the sweeps exactly where they were.
+class ScopedOmpThreadSettings {
+public:
+    ScopedOmpThreadSettings() noexcept {
+#if defined(_OPENMP)
+        dynamic_ = omp_get_dynamic();
+        threads_ = omp_get_max_threads();
+#endif
+    }
+    ~ScopedOmpThreadSettings() {
+#if defined(_OPENMP)
+        omp_set_dynamic(dynamic_);
+        omp_set_num_threads(threads_);
+#endif
+    }
+    ScopedOmpThreadSettings(const ScopedOmpThreadSettings &) = delete;
+    ScopedOmpThreadSettings &operator=(const ScopedOmpThreadSettings &) = delete;
+
+private:
+    int dynamic_ = 0;
+    int threads_ = 1;
+};
+
+// The fit's one attempt (SlopeAutoAttempt, mixed_network.hpp). Any std::exception that is neither a decline nor
+// memory declines as network_error: auto is never worse than off; what() goes to the trace.
+bool slope_auto_network_attempt(SlopeAutoAttempt &a, const SlopeAutoHandover &handover, int remaining) {
+    HdfeOptions options = *a.options;
+    options.max_iter = remaining;
+    if (mixed_network_trace_enabled()) {
+        std::fprintf(stderr, "mixed_network_auto attempt phase=%d phase_iteration=%d iteration=%d remaining=%d\n",
+                     handover.fire_phase, handover.fire_phase_iteration, handover.fire_iteration, remaining);
+    }
+    try {
+        a.network->emplace(absorb_mixed_network(*a.y, *a.X, *a.fes, *a.slopes, options, MixedNetworkMode::Diagonal,
+                                                false, a.clusters, a.capture, a.csr_owner_requested,
+                                                *a.csr_owner_used));
+        return true;
+    } catch (const MixedNetworkDecline &decline) {
+        a.reason = decline.reason;
+        a.spent = decline.iterations;
+    } catch (const std::bad_alloc &) {
+        a.reason = "memory";
+        a.spent = handover.network_iterations;
+    } catch (const std::length_error &) {
+        a.reason = "memory";
+        a.spent = handover.network_iterations;
+    } catch (const std::exception &error) {
+        a.reason = "network_error";
+        a.spent = handover.network_iterations;
+        if (mixed_network_trace_enabled()) {
+            std::fprintf(stderr, "mixed_network_auto network_error what=%s\n", error.what());
+        }
+    }
+    if (a.scores != nullptr) {
+        a.scores->reset();
+    }
+    if (mixed_network_trace_enabled()) {
+        std::fprintf(stderr, "mixed_network_decline reason=%s spent=%d\n", a.reason, a.spent);
+    }
+    return false;
+}
+
+} // namespace
+
+ScopedSlopeAutoHandover::ScopedSlopeAutoHandover(SlopeAutoHandover *handover) noexcept
+    : previous_(tls_slope_auto_handover) {
+    tls_slope_auto_handover = handover;
+}
+
+ScopedSlopeAutoHandover::~ScopedSlopeAutoHandover() noexcept {
+    tls_slope_auto_handover = previous_;
+}
+
+SlopeAutoHandover *slope_auto_handover_current() noexcept {
+    return tls_slope_auto_handover;
+}
+
+#if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
+SlopeAutoTestHooks &slope_auto_test_hooks() noexcept {
+    static SlopeAutoTestHooks hooks;
+    return hooks;
+}
+
+std::vector<SlopeAutoTestReading> &slope_auto_test_readings() noexcept {
+    static std::vector<SlopeAutoTestReading> readings;
+    return readings;
+}
+
+void slope_auto_test_record(const SlopeAutoHandover &handover, int iter, bool accelerated, bool suspended, double u,
+                            double defect, double curr_norm) {
+    if (slope_auto_test_hooks().record == 0)
+        return;
+    slope_auto_test_readings().push_back(SlopeAutoTestReading{handover.phases, iter, accelerated ? 1 : 0,
+                                                              suspended ? 1 : 0, u, defect, curr_norm});
+}
+#endif
+
+bool slope_auto_open_phase(SlopeAutoHandover &handover, int max_iter, double tol, int check_interval,
+                           bool eligible) noexcept {
+    handover.open = false;
+    handover.pending = false;
+    handover.suspended = false;
+    bool open = !handover.fired && eligible;
+#if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
+    open = open && handover.phases >= slope_auto_test_hooks().first_phase;
+#endif
+    if (!open)
+        return false;
+    handover.trigger = SlopeTrigger(check_interval);
+    handover.phase_max_iter = max_iter;
+    handover.phase_tol = tol;
+    handover.open = true;
+    return true;
+}
+
+bool slope_auto_observe(SlopeAutoHandover &handover, int iter, double update_error, bool suspended) noexcept {
+    if (!handover.open)
+        return false;
+    if (suspended && !handover.suspended)
+        handover.trigger.restart();
+    handover.suspended = suspended;
+    if (!handover.trigger.is_reading(iter))
+        return false;
+    const int remaining = handover.phase_max_iter - (iter + 1);
+    const SlopeTriggerEvaluation evaluation = handover.trigger.add(iter, update_error / handover.phase_tol, remaining);
+    bool fire = evaluation.decision == SlopeTriggerDecision::Fire;
+#if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
+    const int fire_at = slope_auto_test_hooks().fire_at;
+    if (fire_at > 0)
+        fire = iter + 1 >= fire_at && remaining >= 16;
+#endif
+    handover.pending = fire;
+    return fire;
+}
+
+bool slope_auto_take(SlopeAutoHandover &handover, int iter) {
+    if (!handover.pending)
+        return false;
+    handover.pending = false;
+    handover.open = false;
+    const int remaining = handover.phase_max_iter - (iter + 1);
+    handover.fired = true;
+    handover.fire_phase = handover.phases;
+    handover.fire_phase_iteration = iter + 1;
+    handover.fire_iteration = handover.max_iter - remaining;
+    bool accepted = false;
+    {
+        const ScopedOmpThreadSettings omp_settings;
+        accepted = handover.attempt != nullptr && slope_auto_network_attempt(*handover.attempt, handover, remaining);
+    }
+    handover.accepted = accepted;
+    return accepted;
 }
 } // namespace hdfe::detail

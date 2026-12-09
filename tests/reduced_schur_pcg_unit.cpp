@@ -5,7 +5,7 @@
 //     -ffast-math -fno-finite-math-only -funroll-loops -ftree-vectorize
 //     -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math -fassociative-math
 //     -freciprocal-math -fopenmp -I src -isystem r/xhdfe/src/eigen
-//     tests/reduced_schur_pcg_unit.cpp -o build_r1_unit/reduced_schur_pcg_unit
+//     tests/reduced_schur_pcg_unit.cpp src/reduced_schur_joint.cpp -o build_r1_unit/reduced_schur_pcg_unit
 // Run: OMP_WAIT_POLICY=passive build_r1_unit/reduced_schur_pcg_unit
 
 #include "reduced_schur_pcg.hpp"
@@ -644,7 +644,171 @@ static Metered metered_solve(const Design& d, const rp::Config& cfg) {
     return m;
 }
 
-int main() {
+
+// Enough linked worker-years for the cost rule and the transposed effect.
+// An extra-long worker exercises the sorting scratch and repeated short codes.
+static Design split_panel(bool wide) {
+    constexpr int workers = 240, firms = 48, years = 14;
+    Design d;
+    d.codes.resize(3);
+    d.levels = {workers, firms, years};
+    d.cols.resize(3);
+    std::mt19937_64 rng(20261202);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    for (int w = 0; w < workers; ++w) {
+        const int rows = wide && w == 0 ? 81 : years;
+        const int home = w % firms;
+        const int away = (home + 1 + w / firms) % firms;
+        for (int r = 0; r < rows; ++r) {
+            const int f = r < rows / 2 ? home : away;
+            const int year = (r + w) % years;
+            d.codes[0].push_back(w);
+            d.codes[1].push_back(f);
+            d.codes[2].push_back(year);
+            d.cols[0].push_back(0.4 * w + 0.3 * f + year + normal(rng));
+            d.cols[1].push_back(0.5 * year + normal(rng));
+            d.cols[2].push_back(normal(rng));
+        }
+    }
+    d.n = static_cast<int>(d.codes[0].size());
+    if (wide) {
+        std::swap(d.codes[1], d.codes[2]);
+        std::swap(d.levels[1], d.levels[2]);
+        shuffle_rows(d, 52);
+    }
+    return d;
+}
+
+static bool split_same_bits(const Run& a, const Run& b) {
+    if (!a.rep.solved || !b.rep.solved || a.rep.iterations != b.rep.iterations ||
+        a.res.size() != b.res.size()) return false;
+    for (std::size_t c = 0; c < a.res.size(); ++c) {
+        const auto& x = a.rep.columns[c];
+        const auto& y = b.rep.columns[c];
+        if (x.stop != y.stop || x.iterations != y.iterations || x.first_tau_pass != y.first_tau_pass ||
+            x.formed_checks != y.formed_checks || !same_bits(x.tau, y.tau) || !same_bits(x.chat, y.chat) ||
+            !same_bits(x.s_rel, y.s_rel) || a.res[c].size() != b.res[c].size() ||
+            std::memcmp(a.res[c].data(), b.res[c].data(), a.res[c].size() * sizeof(double)) != 0)
+            return false;
+    }
+    return true;
+}
+
+// The instrument accepts or refuses the joint build at the existing probe.
+// An accepted build is interrupted at its original forced-restart test hook.
+class SplitJointProbe final : public rp::Escalation {
+public:
+    bool accept = false;
+    int builds = 0;
+    int levels = 0;
+
+    bool build(const rp::internal::Geometry& g, const rp::EscalationRequest&) noexcept override {
+        ++builds;
+        levels = g.m;
+        return accept;
+    }
+    void apply(const double* r, double* z, int lanes, const bool* active, const rp::EscalationOperator&) noexcept override {
+        for (int i = 0; i < levels; ++i)
+            for (int w = 0; w < lanes; ++w) z[i * lanes + w] = active[w] ? r[i * lanes + w] : 0.0;
+    }
+    double delta() const noexcept override { return 0.0; }
+    int ceiling() const noexcept override { return 2; }
+    bool debit_step() noexcept override { return true; }
+};
+
+static void split_unit_cases() {
+    rp::Config off = base_config(1);
+    off.blocks = 8;
+    off.chat_stop = 1.0e-12;
+    off.force_merge = 0;
+    rp::Config on = off;
+    on.split_short = true;
+    const Design sorted = split_panel(false);
+    const Design wide = split_panel(true);
+    for (const Design* d : {&sorted, &wide}) {
+        const char* label = d == &sorted ? "split sorted" : "split unsorted, short first, repeated years";
+        const Oracle oracle(*d);
+        const Run control = run_kernel(*d, off);
+        const Run split = run_kernel(*d, on);
+        CHECK(control.rep.split_reason == rp::kSplitOff, "%s: off route", label);
+        CHECK(split.rep.split_reason == rp::kSplitUsed && split.rep.split_cells == 480 &&
+              split.rep.split_applies == split.rep.iterations && split.rep.split_applies > 0,
+              "%s: split=%s cells=%lld applies=%lld iterations=%d", label,
+              rp::split_reason_name(split.rep.split_reason), split.rep.split_cells, split.rep.split_applies,
+              split.rep.iterations);
+        check_oracle(*d, control, oracle, label);
+        check_oracle(*d, split, oracle, label);
+        rp::Config threaded = on;
+        threaded.threads = 8;
+        CHECK(split_same_bits(split, run_kernel(*d, threaded)), "%s: determinism at 8 threads", label);
+    }
+
+    auto check_refusal = [&](const Design& d, rp::Config cfg, rp::SplitReason reason, const char* label) {
+        const Run control = run_kernel(d, cfg);
+        cfg.split_short = true;
+        const Run candidate = run_kernel(d, cfg);
+        CHECK(candidate.rep.split_reason == reason && candidate.rep.split_applies == 0,
+              "%s: split=%s, expected=%s", label, rp::split_reason_name(candidate.rep.split_reason),
+              rp::split_reason_name(reason));
+        CHECK(split_same_bits(control, candidate), "%s: refusal changed the result", label);
+    };
+    {
+        Design d = sorted;
+        for (int i = 0; i < d.n; ++i) d.codes[1][i] = (d.codes[0][i] + i % 14) % 48;
+        check_refusal(d, off, rp::kSplitCost, "cost refusal");
+        rp::Config merged = off;
+        merged.force_merge = 1;
+        check_refusal(sorted, merged, rp::kSplitShape, "merged geometry");
+        rp::Config old_stop = off;
+        old_stop.chat_stop = 0.0;
+        check_refusal(sorted, old_stop, rp::kSplitStop, "D10 off");
+        rp::Config memory = off;
+        memory.memory_budget = run_kernel(sorted, off).rep.bytes;
+        check_refusal(sorted, memory, rp::kSplitMemory, "split beyond memory budget");
+        rp::Config alloc = off;
+        alloc.test_fail_split_alloc = true;
+        check_refusal(sorted, alloc, rp::kSplitAlloc, "split allocation fails");
+    }
+
+    SplitJointProbe probe;
+    rp::Config joint = off;
+    joint.escalation = &probe;
+    joint.escalation_tol = 1.0e-8;
+    joint.test_joint_force = true;
+    TauRecorder before;
+    joint.iteration_context = &before;
+    joint.on_iteration = &TauRecorder::record;
+    const Run control = run_kernel(sorted, joint);
+    TauRecorder after;
+    joint.iteration_context = &after;
+    joint.split_short = true;
+    const Run declined_joint = run_kernel(sorted, joint);
+    CHECK(probe.builds == 2 && declined_joint.rep.escalation.closed && !declined_joint.rep.escalation.built &&
+          declined_joint.rep.escalation.probe_iteration == 6 && declined_joint.rep.split_reason == rp::kSplitUsed &&
+          declined_joint.rep.split_applies == declined_joint.rep.iterations - 6,
+          "joint refusal: split must start at iteration 7 (builds=%d, split=%s, applies=%lld, iterations=%d)",
+          probe.builds, rp::split_reason_name(declined_joint.rep.split_reason),
+          declined_joint.rep.split_applies, declined_joint.rep.iterations);
+    CHECK(before.tau.size() >= 6 && after.tau.size() >= 6 &&
+          std::memcmp(before.tau.data(), after.tau.data(), 6 * sizeof(double)) == 0 &&
+          same_bits(control.rep.escalation.probe_rate, declined_joint.rep.escalation.probe_rate) &&
+          same_bits(control.rep.escalation.probe_remaining, declined_joint.rep.escalation.probe_remaining),
+          "joint probe and its prefix must match bit for bit");
+    check_oracle(sorted, declined_joint, Oracle(sorted), "split after joint refusal");
+
+    probe.accept = true;
+    joint.test_joint_fail = static_cast<int>(rp::EscalationStep::Restart);
+    const Run built = run_kernel(sorted, joint);
+    CHECK(built.rep.escalation.built && built.rep.split_applies == 0 && built.rep.split_reason == rp::kSplitUnused,
+          "joint hand-off must keep the original operator, split=%s", rp::split_reason_name(built.rep.split_reason));
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--split-only") == 0) {
+        split_unit_cases();
+        std::printf("Split unit: %d checks, %d failures\n", g_checks, g_failures);
+        return g_failures == 0 ? 0 : 1;
+    }
     std::printf("R1 kernel unit tests\n");
 
     // 2 to 5 effects, sorted rows, automatic classes.
@@ -1123,6 +1287,326 @@ int main() {
                     std::printf("  kernel not used (%s) threads=%d: n=%d iterations=%d merged=%d\n", repeated ? "repeated cells" : "small rows", t,
                                 shape->n, off.rep.iterations, off.rep.merged ? 1 : 0);
                 }
+            }
+        }
+        // Config::apply_fine (package A, item A1, 22nov2026): the kernel over finer
+        // blocks. The means by segment do not depend on the blocks; the sums of the
+        // small effects are grouped by block, so the last bits move and nothing
+        // else: the same stop, residuals within 1e-9 of the column's scale, and the
+        // same bits at every team size. The factor follows the private blocks of
+        // the small effects (internal::kFinePrivateBytes): 8 with 20 small levels,
+        // 4 with 600, 1 with 1500. Admission: with the budget at the bound of
+        // memory_bound() the finer blocks are refused and the attempt is solved
+        // with the coarse blocks and the bits of factor 1; one byte less than the
+        // bound declines the attempt as before. Where the kernel does not run the
+        // factor changes nothing. Corrections of 23nov2026: a factor above 8 is no
+        // factor (M8); the factor's own admission boundary, the bound plus the
+        // bytes the finer blocks need at their peak as the test computes them from
+        // the design, minus one byte and exactly, on this design and on one with no
+        // small level (M7, Q1); the same checks under the production stopping rule,
+        // D10's chat_stop as the adapter sets it (M7); the switch's parser (M7).
+        // Kept out of the digest, like the kernel.
+        {
+            const bool kernel = rp::internal::kHintedSegmentKernel;
+            rp::Config coarse = base_config(16);
+            const Run c16 = run_kernel(big, coarse);
+            rp::Config fine = base_config(16);
+            fine.apply_fine = 8;
+            const Run f16 = run_kernel(big, fine);
+            CHECK(c16.rep.apply_parts == 48 && f16.rep.apply_parts == (kernel ? 8 * 48 : 48) && f16.rep.bytes == c16.rep.bytes,
+                  "fine blocks: %d and %d blocks, bounds %zu and %zu bytes", c16.rep.apply_parts, f16.rep.apply_parts,
+                  c16.rep.bytes, f16.rep.bytes);
+            CHECK(f16.rep.solved && c16.rep.solved && std::abs(f16.rep.iterations - c16.rep.iterations) <= 2 &&
+                      (!kernel || f16.rep.hinted_applies >= f16.rep.iterations),
+                  "fine blocks: solved %d/%d iterations %d/%d applies %lld", f16.rep.solved ? 1 : 0, c16.rep.solved ? 1 : 0,
+                  f16.rep.iterations, c16.rep.iterations, f16.rep.hinted_applies);
+            double worst = 0.0;
+            for (std::size_t c = 0; c < big.cols.size(); ++c) {
+                double scale = 0.0, gap = 0.0;
+                for (int i = 0; i < big.n; ++i) {
+                    scale = std::max(scale, std::fabs(big.cols[c][static_cast<std::size_t>(i)]));
+                    gap = std::max(gap, std::fabs(f16.res[c][static_cast<std::size_t>(i)] - c16.res[c][static_cast<std::size_t>(i)]));
+                }
+                worst = std::max(worst, scale > 0.0 ? gap / scale : gap);
+            }
+            CHECK(worst <= 1.0e-9, "fine blocks: residuals %.3e of the column scale away from the coarse blocks", worst);
+            for (const int t : {1, 2, 4, 8, 24, 48}) {
+                fine.threads = t;
+                CHECK(same_run(f16, run_kernel(big, fine)), "fine blocks: %d threads differ from 16", t);
+            }
+            fine.threads = 16;
+            std::printf("  fine blocks: %d blocks, iterations %d (coarse %d), residuals within %.3e of the column scale, "
+                        "1/2/4/8/16/24/48 threads equal\n",
+                        f16.rep.apply_parts, f16.rep.iterations, c16.rep.iterations, worst);
+            for (const int small : {600, 1500}) {
+                const Design d = random_panel(41 + static_cast<unsigned>(small), 300000, 8, {90000, small}, 2);
+                rp::Config cfg = base_config(16);
+                cfg.apply_fine = 8;
+                const Run run = run_kernel(d, cfg);
+                const int expected = !kernel ? 48 : small == 600 ? 4 * 48 : 48;
+                CHECK(run.rep.solved && run.rep.lanes == 4 && run.rep.large_effects == 1 && run.rep.apply_parts == expected,
+                      "fine blocks with %d small levels: solved=%d lanes=%d large=%d blocks=%d (expected %d)", small,
+                      run.rep.solved ? 1 : 0, run.rep.lanes, run.rep.large_effects, run.rep.apply_parts, expected);
+                std::printf("  fine blocks with %d small levels: %d blocks\n", small, run.rep.apply_parts);
+            }
+            // Admission: the budget at the bound leaves no room for the extra bytes.
+            rp::Config tight = fine;
+            tight.memory_budget = f16.rep.bytes;
+            const Run at_bound = run_kernel(big, tight);
+            CHECK(at_bound.rep.bytes == c16.rep.bytes && at_bound.rep.solved && at_bound.rep.decline == rp::Decline::None &&
+                      at_bound.rep.apply_parts == 48 && same_run(c16, at_bound),
+                  "fine blocks at the bound: bytes %zu/%zu solved=%d decline=%s blocks=%d, coarse bits %d",
+                  at_bound.rep.bytes, c16.rep.bytes, at_bound.rep.solved ? 1 : 0, rp::decline_name(at_bound.rep.decline),
+                  at_bound.rep.apply_parts, same_run(c16, at_bound) ? 1 : 0);
+            tight.memory_budget = f16.rep.bytes - 1U;
+            const Run below = run_kernel(big, tight);
+            CHECK(!below.rep.solved && below.rep.decline == rp::Decline::Memory,
+                  "fine blocks one byte below the bound: solved=%d decline=%s", below.rep.solved ? 1 : 0,
+                  rp::decline_name(below.rep.decline));
+            std::printf("  fine blocks admission: bound %zu bytes (the same with factor 1 and 8); at the bound: coarse blocks, "
+                        "factor-1 bits; one byte below: declined (memory)\n", f16.rep.bytes);
+            // The finer bounds are placed by reading the cells on the fly
+            // (internal::operator_cell_bounds): the bounds of balanced_bounds() over
+            // the prefix of the operator segments, the coarse ones included.
+            {
+                const int k = static_cast<int>(big.codes.size());
+                std::vector<const int*> codes(static_cast<std::size_t>(k));
+                for (int b = 0; b < k; ++b) codes[static_cast<std::size_t>(b)] = big.codes[static_cast<std::size_t>(b)].data();
+                rp::Problem p;
+                p.n = big.n;
+                p.k = k;
+                p.codes = codes.data();
+                p.levels = big.levels.data();
+                p.eliminated = big.eliminated;
+                p.cols = static_cast<int>(big.cols.size());
+                const rp::Config cfg = base_config(16);
+                const rp::internal::Team team(16, cfg.hooks, 8 * 48);
+                rp::internal::Geometry g;
+                std::size_t bytes = 0;
+                const rp::Decline dec = rp::internal::build_geometry(p, cfg, team, rp::internal::lanes_for(p.cols), g, &bytes);
+                std::vector<int> prefix(static_cast<std::size_t>(g.L_op) + 1U, 0);
+                for (int t = 0; t < g.L_op; ++t) {
+                    const int l = g.op_seg[static_cast<std::size_t>(t)];
+                    prefix[static_cast<std::size_t>(t) + 1U] = prefix[static_cast<std::size_t>(t)] + (g.cell_ptr[l + 1] - g.cell_ptr[l]);
+                }
+                bool same = dec == rp::Decline::None && rp::internal::operator_cell_bounds(g, 48) == g.op_bounds;
+                for (const int parts : {7, 48, 96, 384, 3072})
+                    same = same && rp::internal::operator_cell_bounds(g, parts) == rp::internal::balanced_bounds(prefix.data(), g.L_op, parts);
+                CHECK(same, "fine blocks: the bounds read on the fly differ from balanced_bounds() over the prefix");
+            }
+            // Where the kernel does not run (prefetch 0), the factor changes nothing.
+            rp::Config loop = fine;
+            loop.prefetch_cells = 0;
+            rp::Config loop1 = loop;
+            loop1.apply_fine = 1;
+            const Run l8 = run_kernel(big, loop);
+            CHECK(l8.rep.apply_parts == 48 && l8.rep.hinted_applies == 0 && same_run(run_kernel(big, loop1), l8),
+                  "fine blocks with the loop: %d blocks, %lld kernel applies", l8.rep.apply_parts, l8.rep.hinted_applies);
+            // M8: above 8 the factor is 1 (the coarse blocks and the bits of factor 1).
+            for (const int asked : {9, 64}) {
+                rp::Config over = fine;
+                over.apply_fine = asked;
+                const Run o = run_kernel(big, over);
+                CHECK(o.rep.apply_parts == 48 && o.rep.apply_fine_used == 1 && o.rep.apply_extra == 0 && same_run(c16, o),
+                      "fine blocks at factor %d: %d blocks, factor %d in force, bits of factor 1 %d", asked,
+                      o.rep.apply_parts, o.rep.apply_fine_used, same_run(c16, o) ? 1 : 0);
+            }
+            // Package D (23nov2026): the automatic request (rp::kApplyFineAuto). The
+            // rule's arithmetic at its boundary, kAutoApplyFineMinCells cells of the
+            // operator per finer block; then on this design the factor the rule
+            // chose from the geometry, the bits of the explicit request of that
+            // factor, and the same bits at 1 and 48 threads (a rule of the data only).
+            {
+                const long long t = rp::internal::kAutoApplyFineMinCells;
+                const auto rule = [](long long cells, int blocks) { return rp::internal::automatic_apply_fine(cells, blocks); };
+                CHECK(rule(t * 48 * 8, 48) == 8 && rule(t * 48 * 8 - 1, 48) == 4 && rule(t * 48 * 4, 48) == 4 &&
+                          rule(t * 48 * 4 - 1, 48) == 2 && rule(t * 48 * 2, 48) == 2 && rule(t * 48 * 2 - 1, 48) == 1 &&
+                          rule(t * 48 * 8, 0) == 1 && rule(0, 48) == 1 && rule(t * 384 * 8, 384) == 8 &&
+                          rule(t * 384 * 8 - 1, 384) == 4,
+                      "automatic rule at its boundary");
+                const int k = static_cast<int>(big.codes.size());
+                std::vector<const int*> codes(static_cast<std::size_t>(k));
+                for (int b = 0; b < k; ++b) codes[static_cast<std::size_t>(b)] = big.codes[static_cast<std::size_t>(b)].data();
+                rp::Problem p;
+                p.n = big.n;
+                p.k = k;
+                p.codes = codes.data();
+                p.levels = big.levels.data();
+                p.eliminated = big.eliminated;
+                p.cols = static_cast<int>(big.cols.size());
+                const rp::Config gcfg = base_config(16);
+                const rp::internal::Team team(16, gcfg.hooks, 8 * 48);
+                rp::internal::Geometry g;
+                std::size_t bytes = 0;
+                const rp::Decline dec = rp::internal::build_geometry(p, gcfg, team, rp::internal::lanes_for(p.cols), g, &bytes);
+                const int expected_rule = rule(g.C_op, static_cast<int>(g.op_bounds.size()) - 1);
+                rp::Config autoc = base_config(16);
+                autoc.apply_fine = rp::kApplyFineAuto;
+                const Run a16 = run_kernel(big, autoc);
+                rp::Config explicit_cfg = base_config(16);
+                explicit_cfg.apply_fine = expected_rule;
+                const Run e16 = run_kernel(big, explicit_cfg);
+                CHECK(dec == rp::Decline::None && a16.rep.solved && a16.rep.apply_fine_rule == expected_rule &&
+                          a16.rep.apply_fine_used == e16.rep.apply_fine_used && a16.rep.apply_parts == e16.rep.apply_parts &&
+                          e16.rep.apply_fine_rule == 0 && same_run(e16, a16),
+                      "automatic request: rule %d (expected %d from %lld cells over %d blocks), factor %d/%d, blocks %d/%d, "
+                      "bits of the explicit factor %d",
+                      a16.rep.apply_fine_rule, expected_rule, g.C_op, static_cast<int>(g.op_bounds.size()) - 1,
+                      a16.rep.apply_fine_used, e16.rep.apply_fine_used, a16.rep.apply_parts, e16.rep.apply_parts,
+                      same_run(e16, a16) ? 1 : 0);
+                for (const int threads : {1, 48}) {
+                    autoc.threads = threads;
+                    CHECK(same_run(a16, run_kernel(big, autoc)), "automatic request: %d threads differ from 16", threads);
+                }
+                std::printf("  automatic request: %lld operator cells over %d blocks, rule %d, factor %d, %d blocks, bits of the "
+                            "explicit factor, 1/16/48 threads equal\n",
+                            g.C_op, static_cast<int>(g.op_bounds.size()) - 1, a16.rep.apply_fine_rule,
+                            a16.rep.apply_fine_used, a16.rep.apply_parts);
+            }
+            // M7 and Q1: the factor's own admission boundary, with the bytes the test
+            // computes from the design. At their peak the finer blocks need, beside
+            // memory_bound(), their private blocks (factor x blocks x small levels x
+            // lanes doubles, at least one, as Buffer reserves them) and their bounds
+            // (factor x blocks + 1 ints). One byte less than bound + expected gives
+            // the coarse blocks and the bits of factor 1; exactly that gives the
+            // finer blocks and their bits; Report::apply_extra is the expected bytes.
+            // On this design (20 small levels, 3 columns in 4 lanes, 48 blocks)
+            // 384 x 20 x 4 x 8 + 385 x 4 = 247 300; on one whose only remaining
+            // effect is large, 8 + 385 x 4 = 1 548.
+            const auto expected_extra = [](int parts, int small_levels, int lanes) {
+                return std::max<std::size_t>(1U, static_cast<std::size_t>(parts) * static_cast<std::size_t>(small_levels) *
+                                                     static_cast<std::size_t>(lanes)) * sizeof(double) +
+                       sizeof(int) * (static_cast<std::size_t>(parts) + 1U);
+            };
+            const auto boundary = [&](const Design& d, const Run& coarse_run, const Run& fine_run, const rp::Config& cfg,
+                                      std::size_t expected, const char* name) {
+                CHECK(fine_run.rep.apply_extra == expected, "fine blocks %s: Report::apply_extra %zu, expected %zu", name,
+                      fine_run.rep.apply_extra, expected);
+                rp::Config edge = cfg;
+                edge.memory_budget = fine_run.rep.bytes + expected - 1U;
+                const Run below_edge = run_kernel(d, edge);
+                edge.memory_budget = fine_run.rep.bytes + expected;
+                const Run at_edge = run_kernel(d, edge);
+                CHECK(below_edge.rep.solved && below_edge.rep.apply_parts == coarse_run.rep.apply_parts &&
+                          same_run(coarse_run, below_edge),
+                      "fine blocks %s, one byte below bound + expected: solved=%d blocks=%d, bits of factor 1 %d", name,
+                      below_edge.rep.solved ? 1 : 0, below_edge.rep.apply_parts, same_run(coarse_run, below_edge) ? 1 : 0);
+                CHECK(at_edge.rep.solved && at_edge.rep.apply_parts == fine_run.rep.apply_parts && same_run(fine_run, at_edge),
+                      "fine blocks %s, at bound + expected: solved=%d blocks=%d, bits of factor 8 %d", name,
+                      at_edge.rep.solved ? 1 : 0, at_edge.rep.apply_parts, same_run(fine_run, at_edge) ? 1 : 0);
+                std::printf("  fine blocks admission of the factor, %s: bound %zu + expected %zu bytes (Report %zu); one "
+                            "byte less: coarse blocks, factor-1 bits; exactly: %d blocks\n",
+                            name, fine_run.rep.bytes, expected, fine_run.rep.apply_extra, at_edge.rep.apply_parts);
+            };
+            CHECK(c16.rep.apply_fine_used == 1 && c16.rep.apply_extra == 0 && f16.rep.apply_fine_used == (kernel ? 8 : 1),
+                  "fine blocks: factor in force %d and %d", c16.rep.apply_fine_used, f16.rep.apply_fine_used);
+            if (kernel) {
+                boundary(big, c16, f16, fine, expected_extra(8 * 48, 20, 4), "with 20 small levels");
+                Design q;
+                q.name = "quarters";
+                q.n = 524288;
+                q.codes.assign(2, std::vector<int>(static_cast<std::size_t>(q.n)));
+                q.levels = {q.n / 4, 65536};
+                q.eliminated = 0;
+                std::mt19937_64 rng(20261123);
+                std::normal_distribution<double> normal(0.0, 1.0);
+                std::vector<double> ea(static_cast<std::size_t>(q.n / 4)), eb(65536);
+                for (double& v : ea) v = normal(rng);
+                for (double& v : eb) v = normal(rng);
+                std::vector<double> y(static_cast<std::size_t>(q.n)), x1(static_cast<std::size_t>(q.n)),
+                    x2(static_cast<std::size_t>(q.n));
+                for (int i = 0; i < q.n; ++i) {
+                    q.codes[0][static_cast<std::size_t>(i)] = i / 4;
+                    q.codes[1][static_cast<std::size_t>(i)] = i % 65536;
+                    x1[static_cast<std::size_t>(i)] = normal(rng);
+                    x2[static_cast<std::size_t>(i)] = 1.0e3 + normal(rng);
+                    y[static_cast<std::size_t>(i)] = ea[static_cast<std::size_t>(i / 4)] + eb[static_cast<std::size_t>(i % 65536)] +
+                                                     0.5 * x1[static_cast<std::size_t>(i)] + 0.3 * normal(rng);
+                }
+                q.cols = {y, x1, x2};
+                rp::Config qcfg = base_config(16);
+                const Run q1 = run_kernel(q, qcfg);
+                qcfg.apply_fine = 8;
+                const Run q8 = run_kernel(q, qcfg);
+                CHECK(q1.rep.solved && q8.rep.solved && q1.rep.apply_parts == 48 && q8.rep.apply_parts == 8 * 48 &&
+                          q8.rep.large_effects == 1 && q8.rep.lanes == 4 && q8.rep.hinted_applies > 0,
+                      "fine blocks with no small level: solved %d/%d, blocks %d/%d, large %d, lanes %d, applies %lld",
+                      q1.rep.solved ? 1 : 0, q8.rep.solved ? 1 : 0, q1.rep.apply_parts, q8.rep.apply_parts, q8.rep.large_effects,
+                      q8.rep.lanes, q8.rep.hinted_applies);
+                boundary(q, q1, q8, qcfg, expected_extra(8 * 48, 0, 4), "with no small level");
+                // Package D: 524 288 operator cells over 48 blocks are below the
+                // automatic rule's 16 384 cells per block at factor 2: the automatic
+                // request keeps the coarse blocks and the bits of factor 1.
+                rp::Config qauto = base_config(16);
+                qauto.apply_fine = rp::kApplyFineAuto;
+                const Run qa = run_kernel(q, qauto);
+                CHECK(qa.rep.solved && qa.rep.apply_fine_rule == 1 && qa.rep.apply_fine_used == 1 && qa.rep.apply_parts == 48 &&
+                          same_run(q1, qa),
+                      "automatic request with no small level: rule %d, factor %d, blocks %d, bits of factor 1 %d",
+                      qa.rep.apply_fine_rule, qa.rep.apply_fine_used, qa.rep.apply_parts, same_run(q1, qa) ? 1 : 0);
+            }
+            // M7: the same checks under the production stopping rule: D10's target,
+            // chat_stop = 0.1 * trigger, as the adapter sets it in
+            // reghdfe-comparable (src/reduced_schur_pcg.cpp), atol = btol = trigger =
+            // 1e-11 as there with tol 1e-8.
+            {
+                rp::Config coarse_d10 = base_config(16);
+                coarse_d10.chat_stop = 0.1 * coarse_d10.trigger;
+                const Run cd = run_kernel(big, coarse_d10);
+                rp::Config fine_d10 = coarse_d10;
+                fine_d10.apply_fine = 8;
+                const Run fd = run_kernel(big, fine_d10);
+                bool same_stops = cd.rep.columns.size() == fd.rep.columns.size();
+                for (std::size_t c = 0; same_stops && c < cd.rep.columns.size(); ++c)
+                    same_stops = cd.rep.columns[c].stop == fd.rep.columns[c].stop;
+                CHECK(cd.rep.apply_parts == 48 && fd.rep.apply_parts == (kernel ? 8 * 48 : 48) && fd.rep.bytes == cd.rep.bytes,
+                      "fine blocks under D10: %d and %d blocks, bounds %zu and %zu bytes", cd.rep.apply_parts,
+                      fd.rep.apply_parts, cd.rep.bytes, fd.rep.bytes);
+                CHECK(fd.rep.solved && cd.rep.solved && same_stops && std::abs(fd.rep.iterations - cd.rep.iterations) <= 2 &&
+                          (!kernel || fd.rep.hinted_applies >= fd.rep.iterations),
+                      "fine blocks under D10: solved %d/%d, same stops %d, iterations %d/%d, applies %lld", fd.rep.solved ? 1 : 0,
+                      cd.rep.solved ? 1 : 0, same_stops ? 1 : 0, fd.rep.iterations, cd.rep.iterations, fd.rep.hinted_applies);
+                double worst_d10 = 0.0;
+                for (std::size_t c = 0; c < big.cols.size(); ++c) {
+                    double scale = 0.0, gap = 0.0;
+                    for (int i = 0; i < big.n; ++i) {
+                        scale = std::max(scale, std::fabs(big.cols[c][static_cast<std::size_t>(i)]));
+                        gap = std::max(gap, std::fabs(fd.res[c][static_cast<std::size_t>(i)] - cd.res[c][static_cast<std::size_t>(i)]));
+                    }
+                    worst_d10 = std::max(worst_d10, scale > 0.0 ? gap / scale : gap);
+                }
+                CHECK(worst_d10 <= 1.0e-9, "fine blocks under D10: residuals %.3e of the column scale away from the coarse blocks",
+                      worst_d10);
+                for (const int t : {1, 2, 4, 8, 24, 48}) {
+                    fine_d10.threads = t;
+                    CHECK(same_run(fd, run_kernel(big, fine_d10)), "fine blocks under D10: %d threads differ from 16", t);
+                }
+                std::printf("  fine blocks under D10 (chat_stop %.1e): %d blocks, iterations %d (coarse %d), first stop %s/%s, "
+                            "residuals within %.3e of the column scale, 1/2/4/8/16/24/48 threads equal\n",
+                            coarse_d10.chat_stop, fd.rep.apply_parts, fd.rep.iterations, cd.rep.iterations,
+                            fd.rep.columns.empty() ? "-" : rp::stop_name(fd.rep.columns[0].stop),
+                            cd.rep.columns.empty() ? "-" : rp::stop_name(cd.rep.columns[0].stop), worst_d10);
+            }
+            // M7, package D (23nov2026): the parser of the process value. "auto" is
+            // the automatic request; only the digits of an integer from 0 to 8 give
+            // that factor, 0 read as 1; anything else is no request (0), for which
+            // the adapter takes the built-in value (no expectation here depends on it).
+            {
+                const char* none[] = {nullptr, "", "abc", "8x", "-3", "9", "64", "65", " 8", "+8", "AUTO", "auto ", " auto"};
+                for (const char* text : none)
+                    CHECK(rp::parse_apply_fine_request(text) == 0, "parse_apply_fine_request(%s) = %d, not 0 (no request)",
+                          text == nullptr ? "unset" : text, rp::parse_apply_fine_request(text));
+                for (const char* text : {"0", "00", "1", "01"})
+                    CHECK(rp::parse_apply_fine_request(text) == 1, "parse_apply_fine_request(%s) = %d, not 1", text,
+                          rp::parse_apply_fine_request(text));
+                for (int v = 2; v <= 8; ++v) {
+                    const char text[2] = {static_cast<char>('0' + v), '\0'};
+                    CHECK(rp::parse_apply_fine_request(text) == v, "parse_apply_fine_request(%s) = %d", text,
+                          rp::parse_apply_fine_request(text));
+                }
+                CHECK(rp::parse_apply_fine_request("0008") == 8 && rp::parse_apply_fine_request("auto") == rp::kApplyFineAuto,
+                      "parse_apply_fine_request: 0008 gives %d, auto gives %d", rp::parse_apply_fine_request("0008"),
+                      rp::parse_apply_fine_request("auto"));
             }
         }
         g_digest = digest_before;

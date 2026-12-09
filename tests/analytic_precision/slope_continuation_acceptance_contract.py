@@ -48,7 +48,7 @@ void certify_absorption_result(
     const Eigen::Ref<const Eigen::MatrixXd>&,
     const std::vector<Eigen::VectorXi>&, const Eigen::VectorXd*,
     const HdfeOptions& options, const std::vector<HeterogeneousSlopeTerm>&,
-    AbsorptionResult& result, const GroupIndividualStructure*) {
+    AbsorptionResult& result, const GroupIndividualStructure*, bool) {
     result.slope_block_checked = options.tolerance_mode != ToleranceMode::XhdfeFast;
     result.precision_certified = result.slope_block_checked
         ? script.at(calls.size()-1).certified
@@ -111,6 +111,18 @@ void exercise(const std::string& name, HdfeOptions options,
         check(calls[i].from_auto == (i==0 && options.from_auto), name+" routing");
         check(calls[i].retain_fixed_effects == options.retain_fixed_effects,
               name+" retain FE");
+        // 2.38.1: the acceptance of a stalled CG stage's iterate reaches automatic refinement stages of
+        // reghdfe-comparable fits only (never the primary, an explicit criterion, xhdfe-fast or the switch off;
+        // fits with retained effects are excluded by the regressor, not here).
+        const bool expect_accept = i > 0 &&
+            options.tolerance_mode == ToleranceMode::ReghdfeComparable && options.from_auto &&
+            options.convergence_criterion == ConvergenceCriterion::Auto &&
+            options.cuda_slope_cg_accept != ReducedPcgRequest::Off;
+        check((calls[i].slope_stage_accept != nullptr) == expect_accept, name+" stalled-iterate acceptance scope");
+        // 2.38.1 (Astra round 02): every solve of the continuation, the first one included, carries the work ledger
+        // that the acceptance's budget check reads, and all carry the same one.
+        check(calls[i].slope_stage_work != nullptr && calls[i].slope_stage_work == calls[0].slope_stage_work,
+              name+" work ledger on every solve");
     }
     check(result.iterations == total, name+" accumulated iterations");
     check(result.slope_accuracy_retry_stages == int(states.size()-1), name+" stages");
@@ -197,6 +209,10 @@ int main() {
     exercise("Fast limit cannot pass Comparable",comparable,wrong_mode,ctol,false);
     auto limited=comparable; limited.max_iter=743;
     exercise("Comparable certified at budget boundary",limited,comp,ctol,true);
+    auto accept_off=comparable; accept_off.cuda_slope_cg_accept=ReducedPcgRequest::Off;
+    exercise("Comparable with slopecgaccept(off)",accept_off,comp,ctol,true,true);
+    auto accept_on=comparable; accept_on.cuda_slope_cg_accept=ReducedPcgRequest::On;
+    exercise("Comparable with slopecgaccept(on)",accept_on,comp,ctol,true,true);
     auto short_budget=comparable; short_budget.max_iter=30;
     exercise("Comparable no remaining budget",short_budget,primary,{1e-8},false);
     exercise("Comparable already accepted",comparable,{{30,true,true,5e-10}},{1e-8},true);
@@ -226,6 +242,10 @@ def main():
     begin = source.index('double effective_absorption_tolerance(')
     end = source.index('\ndouble krylov_parity_tolerance(', begin)
     effective = source[begin:end]
+    # 2.38.1: the switch the wrapper reads for the acceptance of a stalled CG stage's iterate.
+    begin = source.index('static bool cuda_slope_cg_accept_on(')
+    end = source.index('\nstatic AbsorptionResult absorb_fixed_effects_v6_mixed_impl(', begin)
+    effective += '\n' + source[begin:end]
     begin = core.index('void require_accepted_absorption(')
     guard = core[begin:core.index('\nstd::string group_failure_criteria(', begin)]
     args.out.mkdir(parents=True, exist_ok=False)

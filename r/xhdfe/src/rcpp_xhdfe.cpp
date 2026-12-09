@@ -480,7 +480,7 @@ void parse_options(const Rcpp::List& opts, hdfe::HdfeOptions& out,
         if (TYPEOF(value) != STRSXP || XLENGTH(value) != 1 || Rf_isArray(value) ||
             STRING_ELT(value, 0) == NA_STRING ||
             !hdfe::parse_slope_solver_request(Rcpp::as<std::string>(value), out.slope_solver)) {
-            Rcpp::stop("slope_solver must be NULL, 'off', 'schur', 'network' or 'direct'");
+            Rcpp::stop("slope_solver must be NULL, 'off', 'schur', 'network', 'direct' or 'auto'");
         }
     }
     auto optional_slope_helper = [&](const char* name) -> std::optional<bool> {
@@ -642,6 +642,11 @@ Rcpp::List build_results(const hdfe::v11::HdfeRegressorV11& reg) {
     out["slope_solver_discarded_iters"] = slope.discarded_iters;
     out["slope_solver_scores_used"] = slope.scores_used;
     out["slope_solver_csr_owner_used"] = slope.csr_owner_used;
+    out["slope_solver_tried"] = std::string(hdfe::slope_solver_request_name(slope.tried));
+    out["slope_solver_network_iters"] = slope.network_iters;
+    out["slope_solver_trigger_phase"] = slope.trigger_phase;
+    out["slope_solver_trigger_iter"] = slope.trigger_iter;
+    out["slope_solver_trigger_phase_iter"] = slope.trigger_phase_iter;
     {
         // Package D: the finer blocks of the tier's segment pass in this fit.
         const hdfe::v11::ReducedPcgFineDiagnostics& fine = reg.reduced_pcg_fine();

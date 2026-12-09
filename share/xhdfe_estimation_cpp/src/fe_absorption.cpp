@@ -48,6 +48,7 @@
 #include "schwarz_demean.hpp"
 #include "ac_arena_storage.hpp"
 #include "lockstep_memory_plan.hpp"
+#include "slope_auto.hpp"
 #include "sparse_rank.hpp"
 
 #ifdef HDFE_USE_OPENMP
@@ -1334,12 +1335,11 @@ FeIndexer build_indexer_team(const Eigen::VectorXi& raw_ids, int, bool = false) 
 // fase2/DESENHO_FASE2.md, section 6). When build_indexer() would number the
 // identifiers by their ascending compact ranks, which are the tier's codes, the
 // certificate takes the codes vector over and derives only groups_contiguous and
-// group_ptr, with build_indexer_team()'s gate and team and no observer, as the
-// certificate's indexers are built today. Otherwise (a dense range with at least
-// 90 % of its values present and holes) the indexer is built as before and the
-// codes are left alone. XHDFE_SPARSE_RANK_VERIFY=1 compares a taken indexer with
-// build_indexer_team() field by field; XHDFE_PROFILE_CPU=1 prints one line per
-// effect (site=cert_shared, path=codes or path=build).
+// group_ptr, with build_indexer_team()'s gate and team and no observer. When
+// build_indexer_team() keeps holes in a dense range, reuse the retired storage
+// for raw - min. The tier already measured the bounds and number of levels.
+// XHDFE_SPARSE_RANK_VERIFY=1 compares a reused indexer field by field with
+// build_indexer_team(); XHDFE_PROFILE_CPU=1 reports the path for each effect.
 FeIndexer indexer_from_tier_codes(const Eigen::VectorXi& raw_ids,
                                   TierFeCodes& given,
                                   int threads,
@@ -1349,10 +1349,9 @@ FeIndexer indexer_from_tier_codes(const Eigen::VectorXi& raw_ids,
     const bool usable = given.codes != nullptr && n > 0 &&
                         static_cast<int>(given.codes->size()) == n && given.levels > 0 &&
                         given.min_id <= given.max_id;
-    if (!usable ||
-        !sparse_rank::indexer_numbers_by_rank(n, given.min_id, given.max_id, given.levels)) {
+    if (!usable) {
         FeIndexer built = build_indexer_team(raw_ids, threads, explicit_request);
-        sparse_rank::profile_line("cert_shared", "build", usable ? "holes" : "guard", n,
+        sparse_rank::profile_line("cert_shared", "build", "guard", n,
                                   given.min_id, given.max_id, built.num_levels_present,
                                   threads, t0);
         return built;
@@ -1369,8 +1368,24 @@ FeIndexer indexer_from_tier_codes(const Eigen::VectorXi& raw_ids,
     idx.group_ids = std::move(*given.codes);
     idx.num_groups = given.levels;
     idx.num_levels_present = given.levels;
+    const bool ranked = sparse_rank::indexer_numbers_by_rank(n, given.min_id, given.max_id, given.levels);
+    if (!ranked) {
+        const int minimum = given.min_id;
+        // The helper returns false only for a dense range, of at most 50 million slots.
+        idx.num_groups = static_cast<int>(static_cast<long long>(given.max_id) - minimum + 1);
+        const int* const raw = raw_ids.data();
+        int* const ids = idx.group_ids.data();
+        const int blocks = deterministic_parallel_chunk_count(n);
+        run(blocks, [&](int block) {
+            const int first = deterministic_parallel_chunk_begin(n, block, blocks);
+            const int last = deterministic_parallel_chunk_end(n, block, blocks);
+            for (int i = first; i < last; ++i) {
+                ids[i] = raw[i] - minimum;
+            }
+        });
+    }
     idx.groups_contiguous = sparse_rank::contiguous_group_ptr(idx.group_ids.data(), n,
-                                                              given.levels, idx.group_ptr, run);
+                                                              idx.num_groups, idx.group_ptr, run);
     if (sparse_rank::verify_enabled()) {
         const FeIndexer ref = build_indexer_team(raw_ids, threads, explicit_request);
         sparse_rank::verify_check(ref.group_ids == idx.group_ids, "cert_shared", "group_ids");
@@ -1382,8 +1397,8 @@ FeIndexer indexer_from_tier_codes(const Eigen::VectorXi& raw_ids,
         sparse_rank::verify_check(ref.group_ptr == idx.group_ptr, "cert_shared", "group_ptr");
         sparse_rank::verify_ok("cert_shared");
     }
-    sparse_rank::profile_line("cert_shared", "codes", "rank", n, given.min_id, given.max_id,
-                              given.levels, on_team ? threads : 1, t0);
+    sparse_rank::profile_line("cert_shared", ranked ? "codes" : "remap", ranked ? "rank" : "holes",
+                              n, given.min_id, given.max_id, given.levels, on_team ? threads : 1, t0);
     return idx;
 }
 
@@ -5950,10 +5965,14 @@ inline void parallel_copy_doubles(double* __restrict__ dst,
     constexpr std::size_t kParallelMinDoubles = 1U << 17;
     if (threads > 1 && n >= kParallelMinDoubles) {
         const int T = std::max(1, threads);
-        const std::size_t chunk =
-            (n + static_cast<std::size_t>(T) - 1U) / static_cast<std::size_t>(T);
 #pragma omp parallel num_threads(T)
         {
+            // The chunks of the team actually formed (1dec2026): with fewer members than
+            // requested (OMP_MAX_ACTIVE_LEVELS=0, a thread limit) chunks of the requested
+            // count left all but the first unchanged, and the accelerator diverged.
+            const int team = omp_get_num_threads();
+            const std::size_t chunk =
+                (n + static_cast<std::size_t>(team) - 1U) / static_cast<std::size_t>(team);
             const int tid = omp_get_thread_num();
             const std::size_t start = static_cast<std::size_t>(tid) * chunk;
             if (start < n) {
@@ -10677,6 +10696,21 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
     return result;
 }
 
+// The acceptance of a stalled CG stage's iterate in the CUDA slope continuation (2.38.1): when the slow-mode stall rule
+// stops the block CG of an automatic refinement stage, absorb_fixed_effects_cuda first submits the iterate it left to
+// the stage's own acceptance rule (slope_stage_accept: the stage's certificate and the slope-block target) and returns
+// it when it passes; otherwise, and after any other breakdown, the restarts run as before. The fit's request decides (slopecgaccept(), slope_cg_accept, cuda_slope_cg_accept); Default reads
+// XHDFE_CUDA_SLOPE_CG_ACCEPT once per process (exactly 0 off), else on.
+static bool cuda_slope_cg_accept_on(const HdfeOptions& options) {
+    if (options.cuda_slope_cg_accept == ReducedPcgRequest::On) return true;
+    if (options.cuda_slope_cg_accept == ReducedPcgRequest::Off) return false;
+    static const bool on = [] {
+        const char* e = std::getenv("XHDFE_CUDA_SLOPE_CG_ACCEPT");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
 static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
     const Eigen::Ref<const Eigen::VectorXd>& y,
     const Eigen::Ref<const Eigen::MatrixXd>& X,
@@ -10687,6 +10721,12 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
     const std::vector<HeterogeneousSlopeTerm>& slopes,
     const AbsorptionResult* cpu_seed) {
     ScopedAuditEnvironment audit_environment;
+    // slopesolver(auto): the fit's hand-over, set by the regressor around its primary absorption; each call of this
+    // absorber is one phase of the fit (the primary solve, then each refinement stage).
+    SlopeAutoHandover* const slope_auto = slope_auto_handover_current();
+    if (slope_auto != nullptr) {
+        ++slope_auto->phases;
+    }
     const int n = static_cast<int>(y.size());
     if (X.rows() != n) {
         throw std::runtime_error("Dimension mismatch between y and X");
@@ -10883,6 +10923,15 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
         const bool ok = absorb_fixed_effects_cuda(result.y_tilde, result.X_tilde, fe_inputs,
                                                   weights, sweep_order, passthrough, selected,
                                                   gpu_result);
+        // 2.38.1: a GPU attempt discarded below (a failure, an exception or no convergence) leaves its work out of
+        // `iterations`, and its own count can be partial: the slope continuation's work ledger charges it its whole
+        // budget, which exhausts the balance available to the acceptance of a stalled CG stage's iterate
+        // (HdfeOptions::slope_stage_work; Astra rounds 03 and 04): after such an attempt the acceptance declines for
+        // the rest of the fit and 2.38.0's path decides.
+        if (!(ok && gpu_result.converged) && options.slope_stage_work != nullptr) {
+            *options.slope_stage_work +=
+                std::max<long long>(options.max_iter, std::max(0, gpu_result.iterations));
+        }
         if (ok && gpu_result.converged) {
             gpu_result.gpu_used = true;
             gpu_result.gpu_status_code = 1;
@@ -11065,6 +11114,16 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
         }
     };
 
+    // slopesolver(auto): the phase's trigger (slope_auto.hpp; defined with the network, out of this unit). The loops
+    // below test only this constant; it reads the update_error that the stopping test has just computed, after that
+    // test (an exit by convergence comes first), outside run_sweep and the parallel regions.
+    const bool slope_auto_armed =
+        slope_auto != nullptr &&
+        slope_auto_open_phase(*slope_auto, options.max_iter, options.tol, check_interval,
+                              !gpu_cuda && unit_weights &&
+                                  needs_reghdfe_update_check(resolved_mixed_convergence_criterion(options)));
+    int slope_auto_iterations = 0;
+
     bool converged = false;
     if (use_accel) {
         double prev_norm = use_cpu_seed ? original_initial_norm
@@ -11181,6 +11240,12 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
                     parallel_copy_mat(X_prev_update, X_gx, threads);
                 }
                 const double norm_error = rel_change / static_cast<double>(step);
+#if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
+                if (slope_auto != nullptr) {
+                    slope_auto_test_record(*slope_auto, iter, true, accel_suspended, update_error / options.tol,
+                                           std::sqrt(stats.d1sq), curr_norm);
+                }
+#endif
                 if (step > 0 && convergence_reached(mixed_criterion, options.tol, norm_error,
                                                     update_error)) {
                     result.y_tilde = y_gx;
@@ -11188,6 +11253,9 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
                     result.iterations = iter + 1;
                     converged = true;
                     break;
+                }
+                if (slope_auto_armed) {
+                    slope_auto_observe(*slope_auto, iter, update_error, accel_suspended);
                 }
             }
             if (!accel_suspended && kMixedGrandAccelInterval > 0 &&
@@ -11234,6 +11302,11 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
                     grand_acc = 0;
                 }
             }
+            // The attempt waits for this iteration's update of the grand acceleration.
+            if (slope_auto_armed && slope_auto_take(*slope_auto, iter)) {
+                slope_auto_iterations = iter + 1;
+                break;
+            }
         }
     } else {
 	        double prev_norm = use_cpu_seed ? original_initial_norm
@@ -11274,14 +11347,34 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
 	                    parallel_copy_mat(X_prev_update, result.X_tilde, threads);
 	                }
 	                const double norm_error = rel_change / static_cast<double>(step);
+#if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
+                if (slope_auto != nullptr) {
+                    slope_auto_test_record(*slope_auto, iter, false, false, update_error / options.tol,
+                                           std::numeric_limits<double>::quiet_NaN(), curr_norm);
+                }
+#endif
 	                if (step > 0 && convergence_reached(mixed_criterion, options.tol, norm_error,
 	                                                    update_error)) {
 	                    result.iterations = iter + 1;
                     converged = true;
                     break;
                 }
+                if (slope_auto_armed && slope_auto_observe(*slope_auto, iter, update_error, false) &&
+                    slope_auto_take(*slope_auto, iter)) {
+                    slope_auto_iterations = iter + 1;
+                    break;
+                }
             }
         }
+    }
+
+    if (slope_auto_iterations > 0) {
+        // The network's result was accepted: the regressor publishes it and discards this iterate, which is left
+        // unconverged and uncertified.
+        result.converged = false;
+        result.precision_certified = false;
+        result.iterations = slope_auto_iterations;
+        return result;
     }
 
     result.converged = converged;
@@ -11386,9 +11479,20 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
                              .count()
                        : 0.0;
         };
+        // 2.38.1: the work ledger of this continuation (HdfeOptions::slope_stage_work): what the CUDA path does
+        // beyond `iterations`, from the first solve on. Only the acceptance of a stalled CG stage's iterate reads it.
+        long long slope_work_ledger = 0;
+        HdfeOptions primary_options = options;
+        primary_options.slope_stage_work = &slope_work_ledger;
         const auto primary_start = slope_trace_clock();
-        AbsorptionResult primary = certified(absorb_fixed_effects_v6_mixed(
-            y, X, fes, weights, options, method, slopes));
+        AbsorptionResult primary = absorb_fixed_effects_v6_mixed(
+            y, X, fes, weights, primary_options, method, slopes);
+        // slopesolver(auto): the fit's network attempt was accepted during these sweeps. The regressor publishes the
+        // network's result; this one goes back unconverged and uncertified.
+        if (slope_auto_handed_over()) {
+            return primary;
+        }
+        primary = certified(std::move(primary));
         const double primary_seconds = slope_trace_seconds(primary_start);
         primary.slope_internal_tolerance = options.tol;
         // A certified value above the residual-relative limit can only have
@@ -11502,6 +11606,50 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
         int cumulative_iterations = primary_iterations;
         int completed_stages = 0;
         AbsorptionResult last = std::move(primary);
+        // 2.38.1: the acceptance of a stalled CG stage's iterate (cuda_slope_cg_accept_on), in automatic refinement
+        // only (adaptive_eligible; an explicit criterion keeps its own stopping rule), unweighted (the CG does not run
+        // with weights; the condition keeps a future weighted CG out). absorb_fixed_effects_cuda calls it only when
+        // the slow-mode stall rule stopped the CG. The iterate is accepted only when budget is left after all the work
+        // done (below), and the stage's certificate (the necessary checks every stage runs) and the slope-block target
+        // (slope_target_met: max(min(tol, 1e-9), 64 eps)) pass; it is then the stage's converged result: only the CG's
+        // own stopping rule at the internal stage tolerance is waived.
+        // The certificate does not check that the absorbed part lies in the effects' span; the restriction to the
+        // stall exit and tests/cuda_slope_handover_contract.py (dense OLS) cover that. Otherwise 2.38.0's restarts run.
+        const bool cg_accept = adaptive_eligible && !explicit_refinement && weights == nullptr &&
+                               options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+                               cuda_slope_cg_accept_on(options);
+        // The rule first requires budget left after all the work done so far: the counted iterations before this
+        // stage, the ledger (what `iterations` leaves out, this attempt's sweeps included) and this attempt's counted
+        // CG iterations. Otherwise it declines and 2.38.0's budget guard decides (Astra round 02, 2dec2026).
+        const std::function<bool(AbsorptionResult&)> stage_accept = [&](AbsorptionResult& candidate) {
+            const long long work = static_cast<long long>(cumulative_iterations) + slope_work_ledger +
+                                   std::max(0, candidate.iterations);
+            const bool budget_left = work < static_cast<long long>(options.max_iter);
+            bool accept = false;
+            if (budget_left) {
+                candidate.converged = true;
+                candidate.cg_restart_required = false;
+                // The stage's certificate, as certified() runs it, but in place: the certificate only reads the
+                // iterate's data, so an exception inside it leaves that data intact for the restarts that follow.
+                if (candidate.early_routing_left == 0) {
+                    certify_absorption_result(y, X, fes, weights, options, slopes, candidate);
+                }
+                accept = candidate.precision_certified && slope_target_met(candidate);
+            }
+            if (slope_stage_trace) {
+                const double nan = std::numeric_limits<double>::quiet_NaN();
+                std::fprintf(stderr,
+                             "slope_stage_trace cg_iterate stage=%d cg_exit=slow-mode-stalled work=%lld max_iter=%d "
+                             "abs_residual_rel=%.6e block_residual_rel=%.6e certified=%d target_met=%d decision=%s\n",
+                             completed_stages + 1, work, options.max_iter,
+                             budget_left ? candidate.abs_residual_rel : nan,
+                             budget_left ? candidate.slope_block_residual_rel : nan,
+                             budget_left ? (candidate.precision_certified ? 1 : 0) : -1,
+                             budget_left ? (slope_target_met(candidate) ? 1 : 0) : -1,
+                             !budget_left ? "restart-budget" : (accept ? "accept-cg-iterate" : "restart"));
+            }
+            return accept;
+        };
         for (const double stage_tolerance : stage_tolerances) {
             const int remaining = options.max_iter - cumulative_iterations;
             if (remaining <= 0) {
@@ -11521,12 +11669,17 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
             stage_options.from_auto = false;
             const bool seed_cpu_continuation = !weights && !options.retain_fixed_effects &&
                 last.converged && !last.gpu_used && !last.gpu_attempted;
+            stage_options.slope_stage_accept = cg_accept ? &stage_accept : nullptr;
+            stage_options.slope_stage_work = &slope_work_ledger;
             const auto stage_start = slope_trace_clock();
             AbsorptionResult stage = seed_cpu_continuation
                 ? absorb_fixed_effects_v6_mixed_impl(
                     y, X, fes, weights, stage_options, method, slopes, &last)
                 : absorb_fixed_effects_v6_mixed(
                     y, X, fes, weights, stage_options, method, slopes);
+            if (slope_auto_handed_over()) {
+                return stage;  // as for the primary solve above
+            }
             const double stage_seconds = slope_trace_seconds(stage_start);
             const int stage_iterations = stage.iterations;
             cumulative_iterations += stage_iterations;
@@ -15117,9 +15270,14 @@ AbsorptionResult absorb_fixed_effects_krylov(const Eigen::VectorXd& y,
             double* b_seg = b.data() + offsets[static_cast<std::size_t>(d)];
 #ifdef HDFE_USE_OPENMP
             if (threads > 1) {
+                // The members this region had (1dec2026, Astra round 04): a slot a member did not
+                // zero here keeps an earlier column's sums when the team shrinks between calls, so
+                // only these slots enter the merge (all of them, in the same order, for a full team).
+                int members = 1;
 #pragma omp parallel num_threads(threads)
                 {
                     const int tid = omp_get_thread_num();
+                    if (tid == 0) members = omp_get_num_threads();
                     Eigen::VectorXd& local =
                         tls_zt[static_cast<std::size_t>(d)][static_cast<std::size_t>(tid)];
                     local.setZero();
@@ -15135,8 +15293,8 @@ AbsorptionResult absorb_fixed_effects_krylov(const Eigen::VectorXd& y,
                     }
                 }
                 Eigen::Map<Eigen::VectorXd> b_seg_vec(b_seg, groups);
-                for (const auto& local : tls_zt[static_cast<std::size_t>(d)]) {
-                    b_seg_vec.noalias() += local;
+                for (int t = 0; t < members; ++t) {
+                    b_seg_vec.noalias() += tls_zt[static_cast<std::size_t>(d)][static_cast<std::size_t>(t)];
                 }
             } else
 #endif

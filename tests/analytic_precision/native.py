@@ -23,8 +23,10 @@ spec = importlib.util.spec_from_file_location('py_hdfe_v11', module_path)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 options = dict(num_threads=2, max_iter=100000, absorption_method=job['method'],
-               se_type=meta['vce'], fit_intercept=meta['intercept'],
+               fit_intercept=meta['intercept'],
                retain_fes=job.get('savefe', False))
+if meta['vce'] is not None:
+    options['se_type'] = meta['vce']
 if job['precision'] == 'strict':
     options.update(tol=1e-12, tolerance_mode='reghdfe-comparable' if meta['slopes'] else 'strict-residual')
     if meta['slopes']:
@@ -35,8 +37,13 @@ if job['precision'] == 'fast':
     options['tolerance_mode'] = 'xhdfe-fast'
 model = module.HdfeRegressor(**options)
 kwargs = dict(fes=[frame[c].to_numpy(dtype=np.int64) for c in meta['fes']])
+weight_flags = {}
 if meta['weight']:
-    kwargs.update(weights=frame.weight.to_numpy(), fweights=meta['weight'] == 'fw')
+    if meta['weight'] not in ('aw', 'fw', 'pw', 'iw'):
+        raise ValueError(f"Unknown catalogue weight type: {meta['weight']}")
+    weight_flags = {flag: meta['weight'] == kind for kind, flag in
+                    (('fw', 'fweights'), ('pw', 'pweights'), ('iw', 'iweights'))}
+    kwargs.update(weights=frame.weight.to_numpy(), **weight_flags)
 if meta['clusters']:
     kwargs['clusters'] = frame[meta['clusters']].to_numpy(dtype=np.int64)
 if meta['slopes']:
@@ -46,7 +53,7 @@ if meta['kind'] != 'standard':
 if meta['kind'] == 'group_individual':
     kwargs.update(individual=frame.individual.to_numpy(dtype=np.int64), aggregation=meta['aggregation'])
 start = time.monotonic()
-result = dict(module=str(module_path))
+result = dict(module=str(module_path), weight_flags=weight_flags, requested_vce=options.get('se_type'))
 try:
     model.fit(frame.y.to_numpy(), frame[['x1','x2','x3']].to_numpy(), **kwargs)
     selected = np.asarray(model.sample_index_, dtype=int)
@@ -54,7 +61,8 @@ try:
     result.update(rc=0, beta=beta[:3].tolist(), cons=float(beta[3]) if len(beta)>3 else 0.,
                   V=np.asarray(model.covariance_)[:3,:3].tolist(),
                   parameters=beta.tolist(), covariance_full=np.asarray(model.covariance_).tolist(),
-                  N=model.nobs_, rss=model.rss_, df_r=model.df_resid_, df_a=model.df_a_,
+                  N=model.nobs_, rss=model.rss_, df_r=model.df_resid_,
+                  df_r_unadj=model.df_resid_unadj_, df_a=model.df_a_,
                   singletons=model.num_singletons_, iterations=model.num_iterations_,
                   converged=int(model.converged_), method_used=int(model.absorption_method_used),
                   certified=int(model.precision_certified_), gpu_used=int(model.gpu_used_),

@@ -93,18 +93,10 @@ def prepare(args):
     for old in native_jobs:
         if old["backend"] not in records:
             continue
-        case_kind = json.loads(
-            (campaign / "fixtures" / old["case"] / "case.json").read_text()
-        )["kind"]
         for interface in ("r-matrix", "r-formula"):
             job = dict(old, interface=interface,
                        fixture=str((campaign / "fixtures" / old["case"]).resolve()))
             job["id"] = old["id"].replace("__native__", f"__{interface}__")
-            if job.get("expected_rejection"):
-                job["reject_pattern"] += r"|absorptionmethod\(lsmr/mlsmr\) is CPU-only"
-                if (job["backend"] == "cpu" and job["method"] == "schwarz"
-                        and job.get("rejection_status") and case_kind == "standard"):
-                    job["reject_pattern"] = r"absorptionmethod\(schwarz\).*not supported"
             jobs.append(job)
     if not jobs:
         raise RuntimeError("source campaign has no eligible native xhdfe jobs")

@@ -38,6 +38,24 @@ bool reduced_pcg_effective(const HdfeOptions& options);
 // both are as before D10, bit for bit.
 bool reduced_pcg_chat_stop_applies(const HdfeOptions& options, double accept_trigger);
 
+// S1 (perf/joint-factor-20261130): the built-in value of the joint factor's switch (on), the process
+// value (the environment variable XHDFE_REDUCED_PCG_JOINT, read once: exactly "0" off, exactly "1" on,
+// anything else or nothing the built-in value), and the fit's effective switch: its own request
+// (HdfeOptions::reduced_pcg_joint, On or Off), else the process value.
+constexpr bool kReducedPcgJointBuiltIn = true;
+bool reduced_pcg_joint_enabled();
+bool reduced_pcg_joint_effective(const HdfeOptions& options);
+
+// S1: true when the fit's effective switch is on, D10 applies to these options and trigger, and the
+// fit's effective tolerance is finite and positive. Then the CPU attempt may continue with the joint
+// factor of the reduced system (except the E1 projection of a fit with saved effects), and the fit's
+// absorption-cache key carries S1's tag; with the switch off both are as before S1, bit for bit.
+bool reduced_pcg_joint_applies(const HdfeOptions& options, double accept_trigger);
+
+// S1: 0, or the one more word the cache key carries while an S1 test hook
+// (XHDFE_TEST_REDUCED_PCG_JOINT) is active; read only where S1 applies.
+std::uint64_t reduced_pcg_joint_hook_word();
+
 // The built-in values (package D, 23nov2026), one place each, read by the code
 // and by the tests: the finer blocks of the CPU tier's segment pass for a fit
 // with no request and no process value (kReducedPcgApplyFineAuto or a factor
@@ -47,8 +65,10 @@ bool reduced_pcg_chat_stop_applies(const HdfeOptions& options, double accept_tri
 // Python and R documentation). The third built-in value, the first touch of the
 // pages the Stata plugin reads, is kParallelReadPretouchBuiltIn in
 // stata/src/xhdfe_plugin.cpp.
-constexpr int kReducedPcgApplyFineBuiltIn = 1;
-constexpr bool kReducedPcgCudaBuiltIn = false;
+// 2.37.0 (30nov2026, owner's decision: the defaults are the fastest validated combination): the automatic rule of
+// the finer blocks and the CUDA variant of the tier are on by default (before: 1 and off).
+constexpr int kReducedPcgApplyFineBuiltIn = kReducedPcgApplyFineAuto;
+constexpr bool kReducedPcgCudaBuiltIn = true;
 
 // Package D (23nov2026): the finer blocks of one fit. The request in force is
 // the fit's own (HdfeOptions::reduced_pcg_apply_fine) when it has one, else the
@@ -95,7 +115,15 @@ struct ReducedPcgOutcome {
     int fine_retry_factor = 0;
     int fine_retry_parts = 0;
     int fine_retry_iterations = 0;
+    // S1 (round 02, Astra): the joint factor met a failure a fresh fit might not meet (an allocation, an
+    // exception); the result is the tier's without S1 and the fit writes no absorption-cache entry.
+    bool joint_transient = false;
+    bool split_transient = false;  // memory refusal or failed reservation; suppresses the cache write
 };
+
+// Explicit per-fit options override the default, which reads the process
+// environment once and is off unless XHDFE_REDUCED_PCG_SPLIT is exactly "1".
+bool reduced_pcg_split_effective(const HdfeOptions& options) noexcept;
 
 // XHDFE_REDUCED_PCG_TRACE (stderr): 1 prints plan, phase, column and final
 // lines at constant cost; 2 adds the verified rel of each column. Read once,
@@ -192,13 +220,16 @@ std::optional<AbsorptionResult> absorb_reduced_pcg_cuda(
 // is at most accept_trigger; otherwise nothing, and the caller runs its own
 // chain from the original data. Unit weights, no slopes, 2 to 5 effects.
 // The outcome, when given, receives the status, reason and iterations.
+// allow_joint false keeps the attempt out of S1 whatever the switch (the
+// regressor passes false for the E1 projection of a fit with saved effects).
 std::optional<AbsorptionResult> absorb_reduced_pcg(
     const Eigen::Ref<const Eigen::VectorXd>& y,
     const Eigen::Ref<const Eigen::MatrixXd>& X,
     const std::vector<Eigen::VectorXi>& fes,
     const HdfeOptions& options,
     double accept_trigger,
-    ReducedPcgOutcome* outcome = nullptr);
+    ReducedPcgOutcome* outcome = nullptr,
+    bool allow_joint = true);
 
 }  // namespace detail
 }  // namespace hdfe

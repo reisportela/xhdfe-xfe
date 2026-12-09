@@ -21,13 +21,17 @@
 // core is compiled with -ffast-math.
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #if defined(_OPENMP)
@@ -99,6 +103,9 @@ enum class Decline : int {
     NonFinite,
     Breakdown,
     Forced,
+    // S1: the recurrence had continued with the joint factor and that continuation failed; the
+    // CPU adapter repeats the attempt once without S1, so the fit gets the result of today.
+    Joint,
 };
 
 inline const char* stop_name(Stop stop) noexcept {
@@ -123,10 +130,15 @@ inline const char* decline_name(Decline decline) noexcept {
         case Decline::NonFinite: return "nonfinite";
         case Decline::Breakdown: return "breakdown";
         case Decline::Forced: return "forced";
+        case Decline::Joint: return "joint";
         case Decline::None:
         default: return "none";
     }
 }
+
+// S1 (perf/joint-factor-20261130): the joint factor of the reduced system;
+// declared below, implemented in reduced_schur_escalation.cpp (the engine of P2a).
+class Escalation;
 
 // Parallel-work observer, as three callbacks.
 struct Hooks {
@@ -204,6 +216,30 @@ struct Config {
     // the repetition's first allocation as it was before E4), so that a test sees
     // the record of the repetition survive an exception.
     bool test_throw_retry_start = false;
+    // S1 (perf/joint-factor-20261130; Verifications/fator_conjunto_20261130/ENCOMENDA_S1_v*.md): the
+    // joint factor of the reduced system. At a read-only probe of the first group's
+    // recurrence (iterations 6 and 12, CPU only, D10 applying) the projected work of the
+    // Jacobi iterations left is compared with the factor's construction; when it pays, the
+    // factor is built once for the geometry and every lane of every group continues with it
+    // through the restarted recurrence of P2a, leaving only by its energy verdict
+    // (Verifications/perf_sergio_20261121/briefs/P2A_STEP3B_ENERGY_STOP.md). Null (the
+    // default) is the recurrence of today. Set only by the CPU adapter and read only by the
+    // CPU solve(): the CUDA tier never reads these fields.
+    Escalation* escalation = nullptr;
+    // The fit's effective tolerance, set with `escalation`: theta = 0.1 min(escalation_tol, 1e-9).
+    double escalation_tol = 0.0;
+    // Tests only (XHDFE_TEST_REDUCED_PCG_JOINT): the probe at 6 accepts whatever its rate and
+    // the cost lower bound (the hard budgets and the engine's admission still apply), and the
+    // continuation or the build fails at this EscalationStep (0: never; Restart: right after the
+    // restart's application, so the attempt declines with Decline::Joint).
+    bool test_joint_force = false;
+    int test_joint_fail = 0;
+    // Tests only (round 02, Astra): solve() throws std::bad_alloc before a later group once the joint factor
+    // exists (a memory decline after Built), and the probe reads its count as failed (a transient failure).
+    bool test_joint_memory_after_build = false;
+    bool test_joint_count_fail = false;
+    bool split_short = false;           // experimental short-effect product for the Jacobi recurrence
+    bool test_fail_split_alloc = false; // tests only: fail a reservation after building the paired geometry
 };
 
 struct Problem {
@@ -226,6 +262,109 @@ struct ColumnReport {
     double s_rel = 0.0;        // current residual norm over the column norm
     int formed_checks = 0;     // passes over the column to measure the formed residual
 };
+
+// S1 (trace only): what a column did with the joint factor (EscalationReport::columns, sized at the first hand-off;
+// ColumnReport keeps the layout it has without S1).
+struct JointColumn {
+    int restarted = 0;         // iterations after the hand-off (0: Jacobi throughout)
+    bool escalated = false;    // continued with the joint factor
+    bool reopened = false;     // it had stopped (Chat, or Test1 failing its first term) and reopened
+    const char* exit = "none"; // chat (its verdict) | test1 | kept_test1 | none
+    double energy = -1.0;      // sqrt(max(r'z, 0)) / s at its last application (-1: none)
+    double t = -1.0;           // t / s at its last operator pass of the verdict (-1: none)
+    double l = -1.0;           // L / s there (negative: z'Sz read below zero)
+    int evaluations = 0;       // verdicts read
+};
+
+// S1 (as P2a, step 3b): one application of the restarted recurrence on one lane (trace only).
+struct VerdictRecord {
+    int column = -1;
+    int iteration = -1;          // k (the hand-off's application: the hand-off's iteration)
+    bool restart = false;        // the application at the hand-off
+    bool replaced = false;       // r was the replaced residual g - S x
+    bool candidate = false;      // Chat confirmed on it: the verdict was read
+    bool operator_pass = false;  // sqrt(max(r'z, 0)) <= theta s: q_z = S z formed, t and L read
+    bool passed = false;
+    double chat = 0.0;
+    double s = 0.0;              // the lane's s as evaluate reads it
+    double rz = 0.0;             // r'z
+    double energy = 0.0;         // sqrt(max(r'z, 0)) / s
+    double t = -1.0;             // t / s (-1: not read)
+    double l = -1.0;             // L / s (-1: not read; negative: z'Sz below zero)
+};
+constexpr int kVerdictRecords = 72;  // (ceiling 8 + the hand-off) x 8 lanes
+
+// S1: what the probe and the joint factor did in one attempt (the CPU recurrence writes it;
+// inert elsewhere).
+struct EscalationReport {
+    // The probe (first group only; at most one decision per attempt).
+    int probe_iteration = -1;            // k of the decision (-1: no probe was read)
+    double probe_rate = 0.0;             // the slowest contraction of the active lanes there
+    double probe_remaining = 0.0;        // R: the iterations it projects with Jacobi
+    const char* probe_decision = "none"; // skip | cost | budget | refused | group_refused | built | reused | none
+    int probes = 0;                      // probes read in the attempt (every group, steps 6 and 12)
+    unsigned long long seg_work = 0;     // sum over operator segments of d_l^2 (the hard budget's measure)
+    unsigned long long seg_sum = 0;      // sum of d_l
+    bool seg_over = false;               // the count passed the hard budget and stopped (seg_work, seg_sum partial)
+    double count_seconds = 0.0;          // the parallel count of seg_work
+    double count_units = 0.0;            // its charge, in P2a's access units
+    bool counted = false;                // the count ran (at most once per attempt)
+    bool closed = false;                 // a hard budget or a refused build ended S1 for the attempt
+    bool built = false;                  // the factor exists (built by an earlier probe of the attempt)
+    double budget_units = 0.0;           // the last probe's budget, 0.8 R U_it, in P2a's units
+    double mu[4][8] = {};                // the current group's chat / chat_stop at 3, 6, 7 and 12 (per lane)
+    // The factor and the restarted recurrence (as P2a, step 3b).
+    int groups = 0;                      // groups whose lanes continued with the factor
+    int restart_iteration = -1;          // of the first group
+    int applications = 0;                // applications of the factor (all lanes of a group at once)
+    bool failed = false;                 // the restarted recurrence failed: the attempt declined
+    const char* failure = "none";        // restart_rho | budget | ceiling | nonfinite | breakdown | memory | forced
+    int failure_column = -1;
+    int failure_iteration = -1;
+    double build_seconds = 0.0;          // the build of the factor (serial)
+    double precondition_seconds = 0.0;   // its applications (serial)
+    double theta = 0.0;                  // the verdict's theta (0: no verdict)
+    int ceiling = 0;                     // restarted steps the route admitted, per group
+    int steps = 0;                       // restarted steps taken, all groups
+    int reopened = 0;                    // lanes reopened at the hand-off
+    int kept = 0;                        // Test1 lanes kept closed on their first term
+    int operator_passes = 0;             // after the hand-off: steps and replacements
+    int verdict_passes = 0;              // operator passes of the verdict (q_z = S z)
+    VerdictRecord records[kVerdictRecords];
+    int record_count = 0;
+    int records_dropped = 0;
+    std::vector<JointColumn> columns;    // per column of the fit, once a group handed off (trace only)
+    bool columns_lost = false;           // they could not be reserved (trace only)
+};
+
+enum SplitReason : int {
+    kSplitOff,
+    kSplitUsed,
+    kSplitUnused,     // admitted, but no search direction after the joint decision (or no iterations)
+    kSplitShape,
+    kSplitStop,
+    kSplitCost,
+    kSplitCounts,
+    kSplitMemory,
+    kSplitGeometry,
+    kSplitAlloc,
+};
+
+inline const char* split_reason_name(SplitReason reason) noexcept {
+    switch (reason) {
+        case kSplitUsed: return "used";
+        case kSplitUnused: return "unused";
+        case kSplitShape: return "shape";
+        case kSplitStop: return "stop";
+        case kSplitCost: return "cost";
+        case kSplitCounts: return "counts";
+        case kSplitMemory: return "memory";
+        case kSplitGeometry: return "geometry";
+        case kSplitAlloc: return "alloc";
+        case kSplitOff: return "off";
+    }
+    return "off";
+}
 
 struct Report {
     bool solved = false;
@@ -253,6 +392,16 @@ struct Report {
     std::size_t apply_extra = 0;   // bytes the finer blocks took at their peak beside memory_bound() (0: none)
     int apply_fine_rule = 0;       // package D: the factor the automatic rule chose (0: an explicit request)
     bool apply_fine_alloc_failed = false;  // package D: the reservation of the finer blocks failed; the coarse ones ran
+    EscalationReport escalation;           // S1 (inert unless Config::escalation is set)
+    SplitReason split_reason = kSplitOff;
+    long long split_cells = 0;
+    long long split_applies = 0;
+    double split_cost = 0.0;
+    std::size_t split_bytes = 0;           // admission bound for the extra geometry and border
+    double split_seconds = 0.0;           // construction time, included in iterate_seconds
+    double split_geometry_seconds = 0.0;
+    double split_border_seconds = 0.0;
+    double split_block_seconds = 0.0;
 };
 
 // Admission budget of one attempt (2.32): 16 bytes per row for every numeric
@@ -503,6 +652,8 @@ struct Transpose {
     bool has_mult = false;
 };
 
+constexpr int kSplitMaxShort = 64;
+
 struct Geometry {
     int n = 0, k = 0, e = 0, nb = 0, L = 0, m = 0;
     std::vector<int> remaining;      // effect of each remaining position j
@@ -534,6 +685,8 @@ struct Geometry {
     Buffer<double> seg_inv;          // L: 1/n_l (0 for empty levels)
     Buffer<double> diag;             // m: S_jj
     Buffer<double> minv;             // m: 1/S_jj, 0 on null levels
+    int split_large = -1;            // transposed effect eligible for the short-effect split
+    long long split_pair_cells = 0;  // (eliminated, large) cells in segments spanning large levels
 };
 
 inline int rows_of(const Geometry& g, int l) noexcept {
@@ -737,7 +890,17 @@ inline Decline build_geometry(const Problem& p, const Config& cfg, const Team& t
         fill_level_pointers(n, g.L, [&](int i) { return key[perm[i]]; }, g.row_ptr.data(), team, B);
     }
     int max_rows = 1;
-    for (int l = 0; l < g.L; ++l) max_rows = std::max(max_rows, rows_of(g, l));
+    {
+        const int parts = std::max(1, std::min(B, g.L));
+        std::vector<int> widest(static_cast<std::size_t>(parts), 1);
+        team.run(parts, [&](int b) {
+            int w = 1;
+            const int l1 = static_cast<int>(part_begin(g.L, b + 1, parts));
+            for (int l = static_cast<int>(part_begin(g.L, b, parts)); l < l1; ++l) w = std::max(w, rows_of(g, l));
+            widest[static_cast<std::size_t>(b)] = w;
+        });
+        for (int w : widest) max_rows = std::max(max_rows, w);
+    }
     g.row_bounds = balanced_bounds(g.row_ptr.data(), g.L, B);
     const int row_parts = static_cast<int>(g.row_bounds.size()) - 1;
 
@@ -745,13 +908,41 @@ inline Decline build_geometry(const Problem& p, const Config& cfg, const Team& t
     // projects at most merge_threshold * N cells.
     bool merge = cfg.force_merge == 1;
     if (cfg.force_merge == -1) {
-        std::vector<int> scratch(static_cast<std::size_t>(max_rows));
-        long long sampled_rows = 0, sampled_cells = 0;
+        // The sampled segments (one in `stride`) in B fixed ranges on the team
+        // (30nov2026; one loop before): integer counts, so the decision is the
+        // loop's. Each range sorts in its own slice of scratch, as long as its
+        // widest sampled segment (at most n ints in all), allocated before the
+        // region.
         const int stride = std::max(1, cfg.merge_sample_stride);
-        for (int l = 0; l < g.L; l += stride) {
-            if (rows_of(g, l) == 0) continue;
-            sampled_rows += rows_of(g, l);
-            sampled_cells += sort_segment_tuples(p, g, l, scratch.data());
+        const int samples = g.L > 0 ? (g.L - 1) / stride + 1 : 0;
+        const int sample_parts = std::max(1, std::min(B, samples));
+        std::vector<std::size_t> slice(static_cast<std::size_t>(sample_parts) + 1U, 0);
+        for (int b = 0; b < sample_parts; ++b) {
+            int widest = 0;
+            const int s1 = static_cast<int>(part_begin(samples, b + 1, sample_parts));
+            for (int s = static_cast<int>(part_begin(samples, b, sample_parts)); s < s1; ++s)
+                widest = std::max(widest, rows_of(g, s * stride));
+            slice[static_cast<std::size_t>(b) + 1U] = slice[static_cast<std::size_t>(b)] + static_cast<std::size_t>(widest);
+        }
+        std::vector<int> scratch(std::max<std::size_t>(1U, slice[static_cast<std::size_t>(sample_parts)]));
+        std::vector<long long> part_rows(static_cast<std::size_t>(sample_parts), 0), part_cells(static_cast<std::size_t>(sample_parts), 0);
+        team.run(sample_parts, [&](int b) {
+            int* own = scratch.data() + slice[static_cast<std::size_t>(b)];
+            long long rows = 0, cells = 0;
+            const int s1 = static_cast<int>(part_begin(samples, b + 1, sample_parts));
+            for (int s = static_cast<int>(part_begin(samples, b, sample_parts)); s < s1; ++s) {
+                const int l = s * stride;
+                if (rows_of(g, l) == 0) continue;
+                rows += rows_of(g, l);
+                cells += sort_segment_tuples(p, g, l, own);
+            }
+            part_rows[static_cast<std::size_t>(b)] = rows;
+            part_cells[static_cast<std::size_t>(b)] = cells;
+        });
+        long long sampled_rows = 0, sampled_cells = 0;
+        for (int b = 0; b < sample_parts; ++b) {
+            sampled_rows += part_rows[static_cast<std::size_t>(b)];
+            sampled_cells += part_cells[static_cast<std::size_t>(b)];
         }
         merge = sampled_rows > 0 && static_cast<long double>(sampled_cells) <=
                                         static_cast<long double>(cfg.merge_threshold) * sampled_rows;
@@ -761,7 +952,9 @@ inline Decline build_geometry(const Problem& p, const Config& cfg, const Team& t
 
     // Cells, and the number of distinct cells of each segment.
     g.cc.assign(static_cast<std::size_t>(g.nb), nullptr);
-    std::vector<int> distinct(static_cast<std::size_t>(g.L), 0);
+    // Every entry is written by one of the two passes below (each covers all
+    // segments), so the array is not zeroed in series first (30nov2026).
+    std::unique_ptr<int[]> distinct(new int[std::max<std::size_t>(1U, static_cast<std::size_t>(g.L))]);
     if (merge) {
         // Scratch of the segment sorts: one slice per block of segments, as
         // long as the block's largest segment, so at most n ints in all and the
@@ -859,28 +1052,61 @@ inline Decline build_geometry(const Problem& p, const Config& cfg, const Team& t
     }
 
     // Operator segments and the partitions over them.
+    // The list of operator segments and the prefix of their cells in B fixed
+    // ranges of segments on the team (30nov2026; serial loops before): integer
+    // counts and sums, so the same list, prefix and bounds.
     g.L_op = 0;
-    for (int l = 0; l < g.L; ++l) g.L_op += distinct[static_cast<std::size_t>(l)] >= 2 ? 1 : 0;
-    g.op_seg.allocate(static_cast<std::size_t>(g.L_op));
     {
-        int s = 0;
-        for (int l = 0; l < g.L; ++l)
-            if (distinct[static_cast<std::size_t>(l)] >= 2) g.op_seg[static_cast<std::size_t>(s++)] = l;
-        std::vector<int> prefix(static_cast<std::size_t>(g.L_op) + 1U, 0);
-        for (int t = 0; t < g.L_op; ++t) {
-            const int l = g.op_seg[static_cast<std::size_t>(t)];
-            prefix[static_cast<std::size_t>(t) + 1U] =
-                prefix[static_cast<std::size_t>(t)] + (g.cell_ptr[l + 1] - g.cell_ptr[l]);
+        const int parts = std::max(1, std::min(B, g.L));
+        std::vector<int> first_op(static_cast<std::size_t>(parts) + 1U, 0);
+        std::vector<long long> first_cell(static_cast<std::size_t>(parts) + 1U, 0);
+        team.run(parts, [&](int b) {
+            int count = 0;
+            long long cells = 0;
+            const int l1 = static_cast<int>(part_begin(g.L, b + 1, parts));
+            for (int l = static_cast<int>(part_begin(g.L, b, parts)); l < l1; ++l)
+                if (distinct[static_cast<std::size_t>(l)] >= 2) {
+                    ++count;
+                    cells += g.cell_ptr[l + 1] - g.cell_ptr[l];
+                }
+            first_op[static_cast<std::size_t>(b) + 1U] = count;
+            first_cell[static_cast<std::size_t>(b) + 1U] = cells;
+        });
+        for (int b = 0; b < parts; ++b) {
+            first_op[static_cast<std::size_t>(b) + 1U] += first_op[static_cast<std::size_t>(b)];
+            first_cell[static_cast<std::size_t>(b) + 1U] += first_cell[static_cast<std::size_t>(b)];
         }
+        g.L_op = first_op[static_cast<std::size_t>(parts)];
+        g.op_seg.allocate(static_cast<std::size_t>(g.L_op));
+        std::unique_ptr<int[]> prefix(new int[static_cast<std::size_t>(g.L_op) + 1U]);
+        prefix[0] = 0;
+        team.run(parts, [&](int b) {
+            int s = first_op[static_cast<std::size_t>(b)];
+            long long reached = first_cell[static_cast<std::size_t>(b)];
+            const int l1 = static_cast<int>(part_begin(g.L, b + 1, parts));
+            for (int l = static_cast<int>(part_begin(g.L, b, parts)); l < l1; ++l)
+                if (distinct[static_cast<std::size_t>(l)] >= 2) {
+                    g.op_seg[static_cast<std::size_t>(s)] = l;
+                    reached += g.cell_ptr[l + 1] - g.cell_ptr[l];
+                    prefix[static_cast<std::size_t>(s) + 1U] = static_cast<int>(reached);
+                    ++s;
+                }
+        });
         g.C_op = prefix[static_cast<std::size_t>(g.L_op)];
-        g.op_bounds = balanced_bounds(prefix.data(), g.L_op, B);
+        g.op_bounds = balanced_bounds(prefix.get(), g.L_op, B);
         g.all_bounds = balanced_bounds(g.cell_ptr, g.L, B);
     }
     const int op_parts = static_cast<int>(g.op_bounds.size()) - 1;
 
     g.seg_inv.allocate(static_cast<std::size_t>(g.L));
-    for (int l = 0; l < g.L; ++l)
-        g.seg_inv[static_cast<std::size_t>(l)] = rows_of(g, l) > 0 ? 1.0 / static_cast<double>(rows_of(g, l)) : 0.0;
+    {
+        const int parts = std::max(1, std::min(B, g.L));
+        team.run(parts, [&](int b) {
+            const int l1 = static_cast<int>(part_begin(g.L, b + 1, parts));
+            for (int l = static_cast<int>(part_begin(g.L, b, parts)); l < l1; ++l)
+                g.seg_inv[static_cast<std::size_t>(l)] = rows_of(g, l) > 0 ? 1.0 / static_cast<double>(rows_of(g, l)) : 0.0;
+        });
+    }
 
     g.large.assign(static_cast<std::size_t>(g.nb), 0);
     g.tr.resize(static_cast<std::size_t>(g.nb));
@@ -896,6 +1122,13 @@ inline Decline build_geometry(const Problem& p, const Config& cfg, const Team& t
         }
     }
 
+    if (cfg.split_short && cfg.chat_stop > 0.0 && !g.merged && g.nb == 2 &&
+        g.large[0] + g.large[1] == 1) {
+        const int short_pos = g.large[0] ? 1 : 0;
+        const int levels = p.levels[g.remaining[static_cast<std::size_t>(short_pos)]];
+        if (levels >= 2 && levels <= kSplitMaxShort) g.split_large = 1 - short_pos;
+    }
+
     g.diag.allocate(static_cast<std::size_t>(g.m));
     g.diag.zero();
     std::vector<char> partial(static_cast<std::size_t>(std::max(1, g.m)), 0);
@@ -907,9 +1140,12 @@ inline Decline build_geometry(const Problem& p, const Config& cfg, const Team& t
         Transpose& t = g.tr[static_cast<std::size_t>(j)];
         const int mj = p.levels[g.remaining[static_cast<std::size_t>(j)]];
         const int* code = g.cc[static_cast<std::size_t>(j)];
-        std::vector<int> cursor(static_cast<std::size_t>(op_parts) * static_cast<std::size_t>(mj), 0);
+        // Each block zeroes its own counters on the team (30nov2026; the array
+        // was value-initialised in series before).
+        std::unique_ptr<int[]> cursor(new int[std::max<std::size_t>(1U, static_cast<std::size_t>(op_parts) * static_cast<std::size_t>(mj))]);
         team.run(op_parts, [&](int b) {
-            int* cnt = cursor.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(mj);
+            int* cnt = cursor.get() + static_cast<std::size_t>(b) * static_cast<std::size_t>(mj);
+            std::fill(cnt, cnt + mj, 0);
             for (int s = g.op_bounds[static_cast<std::size_t>(b)]; s < g.op_bounds[static_cast<std::size_t>(b) + 1U]; ++s) {
                 const int l = g.op_seg[static_cast<std::size_t>(s)];
                 for (int c = g.cell_ptr[l]; c < g.cell_ptr[l + 1]; ++c) ++cnt[code[c]];
@@ -917,19 +1153,25 @@ inline Decline build_geometry(const Problem& p, const Config& cfg, const Team& t
         });
         t.ptr.allocate(static_cast<std::size_t>(mj) + 1U);
         t.ptr[0] = 0;
-        for (int lev = 0; lev < mj; ++lev) {
-            int total = 0;
-            for (int b = 0; b < op_parts; ++b)
-                total += cursor[static_cast<std::size_t>(b) * static_cast<std::size_t>(mj) + static_cast<std::size_t>(lev)];
-            t.ptr[static_cast<std::size_t>(lev) + 1U] = t.ptr[static_cast<std::size_t>(lev)] + total;
-        }
         const int level_units = (mj + kVectorUnit - 1) / kVectorUnit;
+        // Each level's count over the blocks on the team, then their prefix
+        // (integers: the loop's pointers; 30nov2026).
+        team.run(level_units, [&](int unit) {
+            const int lv1 = std::min(mj, (unit + 1) * kVectorUnit);
+            for (int lev = unit * kVectorUnit; lev < lv1; ++lev) {
+                int total = 0;
+                for (int b = 0; b < op_parts; ++b)
+                    total += cursor[static_cast<std::size_t>(b) * static_cast<std::size_t>(mj) + static_cast<std::size_t>(lev)];
+                t.ptr[static_cast<std::size_t>(lev) + 1U] = total;
+            }
+        });
+        for (int lev = 0; lev < mj; ++lev) t.ptr[static_cast<std::size_t>(lev) + 1U] += t.ptr[static_cast<std::size_t>(lev)];
         team.run(level_units, [&](int unit) {
             const int lv1 = std::min(mj, (unit + 1) * kVectorUnit);
             for (int lev = unit * kVectorUnit; lev < lv1; ++lev) {
                 int position = t.ptr[static_cast<std::size_t>(lev)];
                 for (int b = 0; b < op_parts; ++b) {
-                    int& slot = cursor[static_cast<std::size_t>(b) * static_cast<std::size_t>(mj) + static_cast<std::size_t>(lev)];
+                    int& slot = cursor.get()[static_cast<std::size_t>(b) * static_cast<std::size_t>(mj) + static_cast<std::size_t>(lev)];
                     const int count = slot;
                     slot = position;
                     position += count;
@@ -943,11 +1185,43 @@ inline Decline build_geometry(const Problem& p, const Config& cfg, const Team& t
             if (jj != j) t.other[static_cast<std::size_t>(jj)].allocate(entries);
         t.has_mult = g.mult != nullptr;
         if (t.has_mult) t.mult.allocate(entries);
+        // The fresh entry arrays first touched in order on the team before the
+        // scatter writes them in the order of the cells (30nov2026): a
+        // request ahead is dropped on a page not yet mapped, and the faults
+        // then come one at a time from every worker. The scatter overwrites
+        // every entry.
+        {
+            const int touch_parts = std::max(1, std::min(B, static_cast<int>(std::min<std::size_t>(entries, 1U << 30))));
+            team.run(touch_parts, [&](int b) {
+                const std::size_t e0 = static_cast<std::size_t>(part_begin(static_cast<long long>(entries), b, touch_parts));
+                const std::size_t e1 = static_cast<std::size_t>(part_begin(static_cast<long long>(entries), b + 1, touch_parts));
+                std::memset(static_cast<void*>(t.seg.data() + e0), 0, (e1 - e0) * sizeof(int));
+                for (int jj = 0; jj < g.nb; ++jj)
+                    if (jj != j)
+                        std::memset(static_cast<void*>(t.other[static_cast<std::size_t>(jj)].data() + e0), 0, (e1 - e0) * sizeof(int));
+                if (t.has_mult) std::memset(static_cast<void*>(t.mult.data() + e0), 0, (e1 - e0) * sizeof(int));
+            });
+        }
+        // The entries a cell `ahead` on will write, requested before (their
+        // cursor two `ahead` on): it changes no position (30nov2026).
+        const int ahead = cfg.prefetch_cells;
+        const long long look_end = static_cast<long long>(g.C) - 2LL * ahead;
         team.run(op_parts, [&](int b) {
-            int* cur = cursor.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(mj);
+            int* cur = cursor.get() + static_cast<std::size_t>(b) * static_cast<std::size_t>(mj);
             for (int s = g.op_bounds[static_cast<std::size_t>(b)]; s < g.op_bounds[static_cast<std::size_t>(b) + 1U]; ++s) {
                 const int l = g.op_seg[static_cast<std::size_t>(s)];
                 for (int c = g.cell_ptr[l]; c < g.cell_ptr[l + 1]; ++c) {
+#if defined(__GNUC__) || defined(__clang__)
+                    if (ahead > 0 && c < look_end) {
+                        __builtin_prefetch(cur + code[c + 2 * ahead], 1, 3);
+                        const std::size_t next = static_cast<std::size_t>(cur[code[c + ahead]]);
+                        if (next < entries) {
+                            __builtin_prefetch(t.seg.data() + next, 1, 3);
+                            for (int jj = 0; jj < g.nb; ++jj)
+                                if (jj != j) __builtin_prefetch(t.other[static_cast<std::size_t>(jj)].data() + next, 1, 3);
+                        }
+                    }
+#endif
                     const std::size_t pos = static_cast<std::size_t>(cur[code[c]]++);
                     t.seg[pos] = l;
                     for (int jj = 0; jj < g.nb; ++jj)
@@ -956,60 +1230,88 @@ inline Decline build_geometry(const Problem& p, const Config& cfg, const Team& t
                 }
             }
         });
-        std::vector<int> il, ib, ie;
+        // The items of each level (runs of item_size entries) on the team: their
+        // number per level, its prefix, then each level's items in place
+        // (30nov2026; push_back over the levels before). The same items.
         t.item_ptr.allocate(static_cast<std::size_t>(mj) + 1U);
-        for (int lev = 0; lev < mj; ++lev) {
-            t.item_ptr[static_cast<std::size_t>(lev)] = static_cast<int>(il.size());
-            const int e1 = t.ptr[static_cast<std::size_t>(lev) + 1U];
-            for (int a = t.ptr[static_cast<std::size_t>(lev)]; a < e1; a += item_size) {
-                il.push_back(lev);
-                ib.push_back(a);
-                ie.push_back(std::min(e1, a + item_size));
+        t.item_ptr[0] = 0;
+        team.run(level_units, [&](int unit) {
+            const int lv1 = std::min(mj, (unit + 1) * kVectorUnit);
+            for (int lev = unit * kVectorUnit; lev < lv1; ++lev) {
+                const int len = t.ptr[static_cast<std::size_t>(lev) + 1U] - t.ptr[static_cast<std::size_t>(lev)];
+                t.item_ptr[static_cast<std::size_t>(lev) + 1U] = len > 0 ? (len - 1) / item_size + 1 : 0;
             }
-        }
-        t.item_ptr[static_cast<std::size_t>(mj)] = static_cast<int>(il.size());
-        t.items = static_cast<int>(il.size());
-        t.item_level.allocate(il.size());
-        t.item_begin.allocate(il.size());
-        t.item_end.allocate(il.size());
-        std::copy(il.begin(), il.end(), t.item_level.data());
-        std::copy(ib.begin(), ib.end(), t.item_begin.data());
-        std::copy(ie.begin(), ie.end(), t.item_end.data());
+        });
+        for (int lev = 0; lev < mj; ++lev)
+            t.item_ptr[static_cast<std::size_t>(lev) + 1U] += t.item_ptr[static_cast<std::size_t>(lev)];
+        t.items = t.item_ptr[static_cast<std::size_t>(mj)];
+        const std::size_t items = static_cast<std::size_t>(t.items);
+        t.item_level.allocate(items);
+        t.item_begin.allocate(items);
+        t.item_end.allocate(items);
+        team.run(level_units, [&](int unit) {
+            const int lv1 = std::min(mj, (unit + 1) * kVectorUnit);
+            for (int lev = unit * kVectorUnit; lev < lv1; ++lev) {
+                std::size_t it = static_cast<std::size_t>(t.item_ptr[static_cast<std::size_t>(lev)]);
+                const int e1 = t.ptr[static_cast<std::size_t>(lev) + 1U];
+                for (int a = t.ptr[static_cast<std::size_t>(lev)]; a < e1; a += item_size, ++it) {
+                    t.item_level[it] = lev;
+                    t.item_begin[it] = a;
+                    t.item_end[it] = std::min(e1, a + item_size);
+                }
+            }
+        });
         // Blocks of items balanced by entries, the units of phase B: a level
         // list is one item (or a few), so one unit per item would cost one
         // dispatch per level of the effect.
         {
-            std::vector<int> prefix(il.size() + 1U, 0);
-            for (std::size_t it = 0; it < il.size(); ++it) prefix[it + 1U] = prefix[it] + (ie[it] - ib[it]);
+            std::vector<int> prefix(items + 1U, 0);
+            for (std::size_t it = 0; it < items; ++it)
+                prefix[it + 1U] = prefix[it] + (t.item_end[it] - t.item_begin[it]);
             t.item_blocks = balanced_bounds(prefix.data(), t.items, 8 * B);
         }
         // S_jj = sum_l n_lj (n_l - n_lj) / n_l: n_lj aggregates the run of
         // entries of segment l inside the list of level j before squaring.
         const int off = g.offset[static_cast<std::size_t>(j)];
-        team.run(level_units, [&](int unit) {
-            const int lv1 = std::min(mj, (unit + 1) * kVectorUnit);
-            for (int lev = unit * kVectorUnit; lev < lv1; ++lev) {
-                double sum = 0.0;
-                char nonzero = 0;
-                int a = t.ptr[static_cast<std::size_t>(lev)];
-                const int e1 = t.ptr[static_cast<std::size_t>(lev) + 1U];
-                while (a < e1) {
-                    const int l = t.seg[static_cast<std::size_t>(a)];
-                    long long nlj = 0;
-                    while (a < e1 && t.seg[static_cast<std::size_t>(a)] == l) {
-                        nlj += t.has_mult ? t.mult[static_cast<std::size_t>(a)] : 1;
-                        ++a;
+        // A run with n_lj < n_l is one cell of the two-effect operator.
+        // Tally it only for the split; the ordinary diagonal has the same sums.
+        std::atomic<long long> total_pairs{0};
+        auto diagonal = [&](auto tally) {
+            constexpr bool count_pairs = decltype(tally)::value;
+            team.run(level_units, [&](int unit) {
+                long long pair_cells = 0;
+                const int lv1 = std::min(mj, (unit + 1) * kVectorUnit);
+                for (int lev = unit * kVectorUnit; lev < lv1; ++lev) {
+                    double sum = 0.0;
+                    char nonzero = 0;
+                    int a = t.ptr[static_cast<std::size_t>(lev)];
+                    const int e1 = t.ptr[static_cast<std::size_t>(lev) + 1U];
+                    while (a < e1) {
+                        const int l = t.seg[static_cast<std::size_t>(a)];
+                        long long nlj = 0;
+                        while (a < e1 && t.seg[static_cast<std::size_t>(a)] == l) {
+                            nlj += t.has_mult ? t.mult[static_cast<std::size_t>(a)] : 1;
+                            ++a;
+                        }
+                        const long long nl = rows_of(g, l);
+                        if (nlj < nl) {
+                            if constexpr (count_pairs) ++pair_cells;
+                            nonzero = 1;
+                            sum += static_cast<double>(nlj) * static_cast<double>(nl - nlj) / static_cast<double>(nl);
+                        }
                     }
-                    const long long nl = rows_of(g, l);
-                    if (nlj < nl) {
-                        nonzero = 1;
-                        sum += static_cast<double>(nlj) * static_cast<double>(nl - nlj) / static_cast<double>(nl);
-                    }
+                    g.diag[static_cast<std::size_t>(off + lev)] = sum;
+                    partial[static_cast<std::size_t>(off + lev)] = nonzero;
                 }
-                g.diag[static_cast<std::size_t>(off + lev)] = sum;
-                partial[static_cast<std::size_t>(off + lev)] = nonzero;
-            }
-        });
+                if constexpr (count_pairs) total_pairs.fetch_add(pair_cells, std::memory_order_relaxed);
+            });
+        };
+        if (j == g.split_large) {
+            diagonal(std::true_type{});
+            g.split_pair_cells = total_pairs.load(std::memory_order_relaxed);
+        } else {
+            diagonal(std::false_type{});
+        }
     }
 
     // Diagonal of the small effects, per block of operator segments, levels
@@ -1067,6 +1369,8 @@ inline Decline build_geometry(const Problem& p, const Config& cfg, const Team& t
 // ---------------------------------------------------------------------------
 // Solver for one group of W lanes.
 
+struct Split;
+
 struct Work {
     Buffer<double> g;        // m * W
     Buffer<double> arena;    // W * (4m + L): x, r, p, q, T; private blocks of the RHS pass
@@ -1084,6 +1388,7 @@ struct Work {
     // the controller never sets them.
     const int* apply_bounds = nullptr;
     int apply_parts = 0;
+    std::unique_ptr<Split>* split_storage = nullptr;  // null unless the split passed shape and cost admission
 };
 
 template <int W>
@@ -1235,7 +1540,9 @@ inline int hinted_effects(const Geometry& g, int ahead, std::size_t lanes, int* 
 
 // out = S in. Phase A by segment (means of D2 in, private blocks of the small
 // effects); phase B by level of each large effect, with an owner per item.
-template <int W>
+// SplitPair is only for build_split_pair(): one large effect at offset zero,
+// with counts on both traversals. Only the transpose is specialised.
+template <int W, bool SplitPair = false>
 inline void apply_operator(const Geometry& g, const Team& team, const double* in, double* out,
                            double* T, Work& work) {
     const int op_parts = static_cast<int>(g.op_bounds.size()) - 1;
@@ -1322,6 +1629,11 @@ inline void apply_operator(const Geometry& g, const Team& team, const double* in
                 const int lev = t.item_level[static_cast<std::size_t>(it)];
                 const int e0 = t.item_begin[static_cast<std::size_t>(it)];
                 const int e1 = t.item_end[static_cast<std::size_t>(it)];
+                double pair_u[W];
+                if constexpr (SplitPair) {
+                    const double* src = in + static_cast<std::size_t>(lev) * W;
+                    for (int w = 0; w < W; ++w) pair_u[w] = 0.0 + src[w];
+                }
                 double acc[W];
                 for (int w = 0; w < W; ++w) acc[w] = 0.0;
                 for (int a = e0; a < e1; ++a) {
@@ -1330,15 +1642,18 @@ inline void apply_operator(const Geometry& g, const Team& team, const double* in
                         __builtin_prefetch(T + static_cast<std::size_t>(t.seg[static_cast<std::size_t>(a) + 16U]) * W, 0, 0);
 #endif
                     double u[W];
-                    for (int w = 0; w < W; ++w) u[w] = 0.0;
-                    for (int jj = 0; jj < g.nb; ++jj) {
-                        const int code = jj == j ? lev : t.other[static_cast<std::size_t>(jj)][static_cast<std::size_t>(a)];
-                        const double* src = in + static_cast<std::size_t>(g.offset[static_cast<std::size_t>(jj)] + code) * W;
-                        for (int w = 0; w < W; ++w) u[w] += src[w];
+                    if constexpr (!SplitPair) {
+                        for (int w = 0; w < W; ++w) u[w] = 0.0;
+                        for (int jj = 0; jj < g.nb; ++jj) {
+                            const int code = jj == j ? lev : t.other[static_cast<std::size_t>(jj)][static_cast<std::size_t>(a)];
+                            const double* src = in + static_cast<std::size_t>(g.offset[static_cast<std::size_t>(jj)] + code) * W;
+                            for (int w = 0; w < W; ++w) u[w] += src[w];
+                        }
                     }
+                    const double* value = SplitPair ? pair_u : u;
                     const double* Tl = T + static_cast<std::size_t>(t.seg[static_cast<std::size_t>(a)]) * W;
-                    const double mc = t.has_mult ? static_cast<double>(t.mult[static_cast<std::size_t>(a)]) : 1.0;
-                    for (int w = 0; w < W; ++w) acc[w] += mc * (u[w] - Tl[w]);
+                    const double mc = SplitPair || t.has_mult ? static_cast<double>(t.mult[static_cast<std::size_t>(a)]) : 1.0;
+                    for (int w = 0; w < W; ++w) acc[w] += mc * (value[w] - Tl[w]);
                 }
                 double* dst = part + static_cast<std::size_t>(it) * W;
                 for (int w = 0; w < W; ++w) dst[w] = acc[w];
@@ -1362,6 +1677,606 @@ inline void apply_operator(const Geometry& g, const Team& team, const double* in
     }
 }
 
+// The split represents S_LL by the cells of the eliminated and large
+// effects. It forms S_LS[f,s] = sum_l (n_lfs - n_lf n_ls / n_l) and
+// S_SS[s,u] = delta_su n_s - sum_l n_ls n_lu / n_l once. The dense terms
+// read directions relative to an active level in each effect, cancelling
+// constant directions even with rounding in the stored border. Only the
+// Jacobi search direction uses this representation of the Schur operator.
+struct Split {
+    int off_L = 0, off_S = 0;
+    int m_L = 0, t = 0;
+    int anchor_L = 0, anchor_S = 0;
+    int units = 0;
+    Geometry g2;
+    Work work2;
+    Buffer<double> border;       // m_L x t, row major
+    Buffer<double> short_block;  // t x t
+    Buffer<double> part;         // units x t x W, partial sums of S_LS' p_L
+};
+
+// A double-double accumulator for the border.
+struct DoubleDouble {
+    double hi = 0.0;
+    double lo = 0.0;
+};
+
+RPCG_EXACT_FP inline void exact_two_sum(double a, double b, double& s, double& e) noexcept {
+    RPCG_EXACT_FP_BODY
+    s = a + b;
+    const double bb = s - a;
+    e = (a - (s - bb)) + (b - bb);
+}
+
+// acc += hi + lo.
+RPCG_EXACT_FP inline void dd_add(DoubleDouble& acc, double hi, double lo) noexcept {
+    RPCG_EXACT_FP_BODY
+    double s = 0.0, e = 0.0;
+    exact_two_sum(acc.hi, hi, s, e);
+    e += acc.lo + lo;
+    const double sum = s + e;
+    acc.lo = e - (sum - s);
+    acc.hi = sum;
+}
+
+// a / b as hi + lo, for integers a >= 0 and b > 0 held exactly (below 2^53):
+// the remainder a - hi b of the rounded quotient is exact.
+RPCG_EXACT_FP inline void dd_quotient(double a, double b, double& hi, double& lo) noexcept {
+    RPCG_EXACT_FP_BODY
+    hi = a / b;
+    const double rem = std::fma(-hi, b, a);
+    lo = rem / b;
+}
+
+// whole - (acc.hi + acc.lo), rounded once.
+RPCG_EXACT_FP inline double dd_difference(double whole, const DoubleDouble& acc) noexcept {
+    RPCG_EXACT_FP_BODY
+    double s = 0.0, e = 0.0;
+    exact_two_sum(whole, -acc.hi, s, e);
+    return s + (e - acc.lo);
+}
+
+// Row f of S_LS. Read n_lf and the short codes at f from the transpose.
+// When the short codes of a segment are distinct, n_ls = 1 and the mask
+// provides its levels. Otherwise count n_ls and n_lfs from the segment.
+RPCG_EXACT_FP inline void split_border_level(const Geometry& g, const Transpose& tg, int jS, const int* code_L,
+                                              const int* code_S, const std::uint64_t* short_mask, int t, int f,
+                                              double* row) {
+    RPCG_EXACT_FP_BODY
+    long long whole[kSplitMaxShort];
+    DoubleDouble frac[kSplitMaxShort];
+    int rows_s[kSplitMaxShort];
+    int rows_fs[kSplitMaxShort];
+    int touched[kSplitMaxShort];
+    for (int s = 0; s < t; ++s) {
+        whole[s] = 0;
+        frac[s] = DoubleDouble{};
+        rows_s[s] = 0;
+        rows_fs[s] = 0;
+    }
+    const int* short_code = tg.other[static_cast<std::size_t>(jS)].data();
+    int a = tg.ptr[static_cast<std::size_t>(f)];
+    const int e1 = tg.ptr[static_cast<std::size_t>(f) + 1U];
+    while (a < e1) {
+        const int l = tg.seg[static_cast<std::size_t>(a)];
+        const int a0 = a;
+        long long nlf = 0;
+        while (a < e1 && tg.seg[static_cast<std::size_t>(a)] == l) {
+            nlf += tg.has_mult ? tg.mult[static_cast<std::size_t>(a)] : 1;
+            ++a;
+        }
+        const int r0 = g.row_ptr[static_cast<std::size_t>(l)];
+        const int r1 = g.row_ptr[static_cast<std::size_t>(l) + 1U];
+        if (nlf >= r1 - r0) continue;  // every row of the segment in f: not in the border
+        const double nl = static_cast<double>(r1 - r0);
+        const std::uint64_t mask = short_mask[l];
+        if (mask != 0) {
+            std::uint64_t at_f = 0;
+            for (int b = a0; b < a; ++b) at_f |= std::uint64_t{1} << short_code[static_cast<std::size_t>(b)];
+            double hi = 0.0, lo = 0.0;
+            dd_quotient(static_cast<double>(nlf), nl, hi, lo);
+            for (int s = 0; s < t; ++s) {
+                if (!((mask >> s) & 1U)) continue;
+                whole[s] += static_cast<long long>((at_f >> s) & 1U);
+                dd_add(frac[s], hi, lo);
+            }
+        } else {
+            int count = 0;
+            for (int r = r0; r < r1; ++r) {
+                const int s = code_S[r];
+                if (rows_s[s]++ == 0) touched[count++] = s;
+                if (code_L[r] == f) ++rows_fs[s];
+            }
+            for (int x = 0; x < count; ++x) {
+                const int s = touched[x];
+                whole[s] += rows_fs[s];
+                double hi = 0.0, lo = 0.0;
+                dd_quotient(static_cast<double>(nlf * static_cast<long long>(rows_s[s])), nl, hi, lo);
+                dd_add(frac[s], hi, lo);
+                rows_s[s] = 0;
+                rows_fs[s] = 0;
+            }
+        }
+    }
+    for (int s = 0; s < t; ++s) row[s] = dd_difference(static_cast<double>(whole[s]), frac[s]);
+}
+
+// Segments of at most this many rows enter S_SS through exact integer sums by
+// class of n_l (short_block_part); longer ones through double-double.
+constexpr int kSplitClasses = 64;
+
+// One block of segments: sum_l n_ls n_lu / n_l for s <= u and sum_l n_ls, over
+// the segments with two or more levels of S (a segment with one level adds
+// n_ls - n_ls^2 / n_l = 0 to every entry). The numerators of the segments of
+// n_l <= kSplitClasses rows are added exactly as integers in the class of n_l
+// (`classes`, kSplitClasses + 1 blocks of t x t), each class divided once at
+// the end; longer segments add their quotients in double-double. The result
+// goes to `acc` in double-double, s <= u.
+RPCG_EXACT_FP inline void short_block_part(const Geometry& g, const int* code_S, int t, int l0, int l1,
+                                           DoubleDouble* acc, long long* count, long long* classes,
+                                           std::uint64_t* short_mask) {
+    RPCG_EXACT_FP_BODY
+    const std::size_t tt = static_cast<std::size_t>(t) * static_cast<std::size_t>(t);
+    for (std::size_t i = 0; i < (static_cast<std::size_t>(kSplitClasses) + 1U) * tt; ++i) classes[i] = 0;
+    int rows_s[kSplitMaxShort];
+    int touched[kSplitMaxShort];
+    for (int s = 0; s < t; ++s) rows_s[s] = 0;
+    for (int l = l0; l < l1; ++l) {
+        const int r0 = g.row_ptr[static_cast<std::size_t>(l)];
+        const int r1 = g.row_ptr[static_cast<std::size_t>(l) + 1U];
+        int distinct = 0;
+        for (int r = r0; r < r1; ++r) {
+            const int s = code_S[r];
+            if (rows_s[s]++ == 0) touched[distinct++] = s;
+        }
+        std::uint64_t mask = 0;
+        if (distinct == r1 - r0)
+            for (int x = 0; x < distinct; ++x) mask |= std::uint64_t{1} << touched[x];
+        short_mask[l] = mask;
+        if (distinct >= 2) {
+            const int nl = r1 - r0;
+            long long* cls = nl <= kSplitClasses ? classes + static_cast<std::size_t>(nl) * tt : nullptr;
+            for (int x = 0; x < distinct; ++x) {
+                const int s = touched[x];
+                count[s] += rows_s[s];
+                for (int y = x; y < distinct; ++y) {
+                    const int u = touched[y];
+                    const std::size_t at = static_cast<std::size_t>(std::min(s, u)) * static_cast<std::size_t>(t) +
+                                           static_cast<std::size_t>(std::max(s, u));
+                    const long long numerator = static_cast<long long>(rows_s[s]) * rows_s[u];
+                    if (cls != nullptr) {
+                        cls[at] += numerator;
+                    } else {
+                        double hi = 0.0, lo = 0.0;
+                        dd_quotient(static_cast<double>(numerator), static_cast<double>(nl), hi, lo);
+                        dd_add(acc[at], hi, lo);
+                    }
+                }
+            }
+        }
+        for (int x = 0; x < distinct; ++x) rows_s[touched[x]] = 0;
+    }
+    for (int nl = 2; nl <= kSplitClasses; ++nl) {
+        const long long* cls = classes + static_cast<std::size_t>(nl) * tt;
+        for (std::size_t at = 0; at < tt; ++at) {
+            if (cls[at] == 0) continue;
+            double hi = 0.0, lo = 0.0;
+            dd_quotient(static_cast<double>(cls[at]), static_cast<double>(nl), hi, lo);
+            dd_add(acc[at], hi, lo);
+        }
+    }
+}
+
+constexpr int kSplitStackRows = 64;
+
+// The codes are in segment order, because the original geometry is unmerged.
+// Short segments use a small list, long ones sort in preallocated scratch.
+// Count and fill use the same traversal; the cells are stored by large code.
+inline int split_segment_cells(const int* code, int rows, int* scratch, int* levels, int* mult) {
+    int distinct = 0;
+    if (rows <= kSplitStackRows) {
+        std::pair<int, int> seen[kSplitStackRows];
+        for (int i = 0; i < rows; ++i) {
+            int j = 0;
+            while (j < distinct && seen[j].first != code[i]) ++j;
+            if (j == distinct) seen[distinct++] = {code[i], 1};
+            else ++seen[j].second;
+        }
+        if (levels != nullptr) {
+            std::sort(seen, seen + distinct);
+            for (int j = 0; j < distinct; ++j) {
+                levels[j] = seen[j].first;
+                mult[j] = seen[j].second;
+            }
+        }
+        return distinct;
+    }
+    std::copy_n(code, rows, scratch);
+    std::sort(scratch, scratch + rows);
+    for (int i = 0; i < rows;) {
+        const int begin = i++;
+        while (i < rows && scratch[i] == scratch[begin]) ++i;
+        if (levels != nullptr) {
+            levels[distinct] = scratch[begin];
+            mult[distinct] = i - begin;
+        }
+        ++distinct;
+    }
+    return distinct;
+}
+
+// Build the cells of S_LL and read its transpose from runs of the original
+// large transpose. A segment with only one large level contributes no cells.
+inline bool build_split_pair(const Geometry& g, const Config& cfg, const Team& team,
+                             const std::vector<std::size_t>& scratch_at, Geometry& pair) {
+    const int pos = g.split_large;
+    const int* code = g.cc[static_cast<std::size_t>(pos)];
+    const Transpose& from = g.tr[static_cast<std::size_t>(pos)];
+    const int m = g.offset[static_cast<std::size_t>(pos) + 1U] - g.offset[static_cast<std::size_t>(pos)];
+    const int B = std::max(1, cfg.blocks);
+    const int parts = static_cast<int>(g.row_bounds.size()) - 1;
+    pair.nb = 1;
+    pair.L = g.L;
+    pair.offset = {0, m};
+    pair.large.assign(1, 1);
+
+    Buffer<int> scratch;
+    scratch.allocate(scratch_at.back());
+    pair.cell_ptr_own.allocate(static_cast<std::size_t>(g.L) + 1U);
+    pair.cell_ptr_own[0] = 0;
+    team.run(parts, [&](int b) {
+        int* own = scratch.data() + scratch_at[static_cast<std::size_t>(b)];
+        for (int l = g.row_bounds[b]; l < g.row_bounds[b + 1]; ++l) {
+            const int count = split_segment_cells(code + g.row_ptr[l], rows_of(g, l), own, nullptr, nullptr);
+            pair.cell_ptr_own[static_cast<std::size_t>(l) + 1U] = count > 1 ? count : 0;
+        }
+    });
+    for (int l = 0; l < g.L; ++l) {
+        int& end = pair.cell_ptr_own[static_cast<std::size_t>(l) + 1U];
+        if (end > 0) ++pair.L_op;
+        end += pair.cell_ptr_own[l];
+    }
+    pair.C_op = pair.C = pair.cell_ptr_own[g.L];
+    if (pair.C_op != g.split_pair_cells) return false;
+    pair.cell_ptr = pair.cell_ptr_own.data();
+    pair.cell_code_own.resize(1);
+    pair.cell_code_own[0].allocate(static_cast<std::size_t>(pair.C));
+    pair.mult_own.allocate(static_cast<std::size_t>(pair.C));
+    pair.cc.assign(1, pair.cell_code_own[0].data());
+    pair.mult = pair.mult_own.data();
+    team.run(parts, [&](int b) {
+        int* own = scratch.data() + scratch_at[static_cast<std::size_t>(b)];
+        for (int l = g.row_bounds[b]; l < g.row_bounds[b + 1]; ++l) {
+            const int start = pair.cell_ptr[l];
+            if (start == pair.cell_ptr[l + 1]) continue;
+            split_segment_cells(code + g.row_ptr[l], rows_of(g, l), own,
+                                pair.cell_code_own[0].data() + start, pair.mult_own.data() + start);
+        }
+    });
+    scratch.release();
+
+    pair.op_seg.allocate(static_cast<std::size_t>(pair.L_op));
+    std::vector<int> prefix(static_cast<std::size_t>(pair.L_op) + 1U, 0);
+    int segment = 0;
+    for (int l = 0; l < g.L; ++l) {
+        if (pair.cell_ptr[l] == pair.cell_ptr[l + 1]) continue;
+        pair.op_seg[segment++] = l;
+        prefix[segment] = pair.cell_ptr[l + 1];
+    }
+    pair.op_bounds = balanced_bounds(prefix.data(), pair.L_op, B);
+    pair.seg_inv.allocate(static_cast<std::size_t>(g.L));
+    std::memcpy(pair.seg_inv.data(), g.seg_inv.data(), sizeof(double) * static_cast<std::size_t>(g.L));
+
+    pair.tr.resize(1);
+    Transpose& t = pair.tr[0];
+    t.has_mult = true;
+    t.other.resize(1);
+    t.ptr.allocate(static_cast<std::size_t>(m) + 1U);
+    auto each_run = [&](int level, auto&& emit) {
+        int a = from.ptr[level];
+        const int end = from.ptr[static_cast<std::size_t>(level) + 1U];
+        while (a < end) {
+            const int l = from.seg[a];
+            int multiplicity = 0;
+            do {
+                multiplicity += from.has_mult ? from.mult[a] : 1;
+                ++a;
+            } while (a < end && from.seg[a] == l);
+            if (multiplicity < rows_of(g, l)) emit(l, multiplicity);
+        }
+    };
+    const int units = (m - 1) / kVectorUnit + 1;
+    team.run(units, [&](int unit) {
+        const int lo = unit * kVectorUnit;
+        const int hi = lo + std::min(kVectorUnit, m - lo);
+        for (int lev = lo; lev < hi; ++lev) {
+            int count = 0;
+            each_run(lev, [&](int, int) { ++count; });
+            t.ptr[static_cast<std::size_t>(lev) + 1U] = count;
+        }
+    });
+    t.ptr[0] = 0;
+    for (int lev = 0; lev < m; ++lev) t.ptr[static_cast<std::size_t>(lev) + 1U] += t.ptr[lev];
+    if (t.ptr[m] != pair.C_op) return false;
+    t.seg.allocate(static_cast<std::size_t>(pair.C_op));
+    t.mult.allocate(static_cast<std::size_t>(pair.C_op));
+
+    const int item_size = static_cast<int>(std::max<long long>(1024, pair.C_op / (4LL * B) + 1));
+    t.item_ptr.allocate(static_cast<std::size_t>(m) + 1U);
+    team.run(units, [&](int unit) {
+        const int lo = unit * kVectorUnit;
+        const int hi = lo + std::min(kVectorUnit, m - lo);
+        for (int lev = lo; lev < hi; ++lev) {
+            int a = t.ptr[lev];
+            each_run(lev, [&](int l, int multiplicity) {
+                t.seg[a] = l;
+                t.mult[a++] = multiplicity;
+            });
+            const int len = a - t.ptr[lev];
+            t.item_ptr[static_cast<std::size_t>(lev) + 1U] = len > 0 ? (len - 1) / item_size + 1 : 0;
+        }
+    });
+    t.item_ptr[0] = 0;
+    for (int lev = 0; lev < m; ++lev) t.item_ptr[static_cast<std::size_t>(lev) + 1U] += t.item_ptr[lev];
+    t.items = t.item_ptr[m];
+    t.item_level.allocate(static_cast<std::size_t>(t.items));
+    t.item_begin.allocate(static_cast<std::size_t>(t.items));
+    t.item_end.allocate(static_cast<std::size_t>(t.items));
+    team.run(units, [&](int unit) {
+        const int lo = unit * kVectorUnit;
+        const int hi = lo + std::min(kVectorUnit, m - lo);
+        for (int lev = lo; lev < hi; ++lev) {
+            int at = t.item_ptr[lev];
+            const int end = t.ptr[static_cast<std::size_t>(lev) + 1U];
+            for (int a = t.ptr[lev]; a < end; ++at) {
+                t.item_level[at] = lev;
+                t.item_begin[at] = a;
+                a += std::min(item_size, end - a);
+                t.item_end[at] = a;
+            }
+        }
+    });
+    prefix.resize(static_cast<std::size_t>(t.items) + 1U);
+    for (int it = 0; it < t.items; ++it)
+        prefix[static_cast<std::size_t>(it) + 1U] = prefix[it] + (t.item_end[it] - t.item_begin[it]);
+    t.item_blocks = balanced_bounds(prefix.data(), t.items, 8 * B);
+    return true;
+}
+
+inline SplitReason split_admission(const Geometry& g, const Config& cfg, Report& rep) {
+    if (!(cfg.chat_stop > 0.0)) return kSplitStop;
+    if (g.split_large < 0 || g.C_op == 0) return kSplitShape;
+    const int jL = g.split_large;
+    const int m = g.offset[jL + 1] - g.offset[jL];
+    const int t = g.m - m;
+    const long double cost = 2.2L * g.split_pair_cells + static_cast<long double>(m) * t;
+    rep.split_cells = g.split_pair_cells;
+    rep.split_cost = static_cast<double>(cost / g.C_op);
+    return cost <= 0.8L * g.C_op ? kSplitUnused : kSplitCost;
+}
+
+// Reserve and form the alternative operator after the original workspace has
+// been admitted. No allocation inside a Team region can escape as an exception.
+inline SplitReason build_split(const Geometry& g, const Config& cfg, const Team& team, int lanes,
+                               Report& rep, std::unique_ptr<Split>& storage) {
+    const int jL = g.split_large;
+    const int jS = 1 - jL;
+    const int off_L = g.offset[jL];
+    const int off_S = g.offset[jS];
+    const int m = g.offset[jL + 1] - off_L;
+    const int t = g.offset[jS + 1] - off_S;
+    auto first_moved = [&](int offset, int levels) {
+        for (int i = 0; i < levels; ++i)
+            if (g.minv[static_cast<std::size_t>(offset + i)] > 0.0) return i;
+        return -1;
+    };
+    const int anchor_L = first_moved(off_L, m);
+    const int anchor_S = first_moved(off_S, t);
+    if (anchor_L < 0 || anchor_S < 0) return kSplitShape;
+
+    const int row_parts = static_cast<int>(g.row_bounds.size()) - 1;
+    std::vector<int> widest(static_cast<std::size_t>(row_parts));
+    team.run(row_parts, [&](int b) {
+        int max_rows = 0;
+        for (int l = g.row_bounds[b]; l < g.row_bounds[b + 1]; ++l)
+            max_rows = std::max(max_rows, rows_of(g, l));
+        widest[b] = max_rows;
+    });
+    std::vector<std::size_t> scratch_at(static_cast<std::size_t>(row_parts) + 1U, 0);
+    for (int b = 0; b < row_parts; ++b) {
+        // The products of two counts must be exactly representable in double.
+        if (widest[b] > (1 << 26)) return kSplitCounts;
+        scratch_at[static_cast<std::size_t>(b) + 1U] =
+            scratch_at[b] + (widest[b] > kSplitStackRows ? static_cast<std::size_t>(widest[b]) : 0U);
+    }
+
+    const int units = (m - 1) / kVectorUnit + 1;
+    const int parts = static_cast<int>(g.all_bounds.size()) - 1;
+    const long double cells = g.split_pair_cells;
+    const long double items = m + cells / 1024.0L + 1.0L;
+    const long double tt = static_cast<long double>(t) * t;
+    // Cells and transpose, segment/level pointers and bounds, part/item
+    // buffers, sorting scratch, mask and per-block accumulators of S_SS.
+    const long double bytes = 4096.0L + 96.0L * std::max(1, cfg.blocks) + 16.0L * cells +
+        28.0L * g.L + 8.0L * m + (16.0L + 8.0L * lanes) * items + 4.0L * scratch_at.back() +
+        8.0L * (static_cast<long double>(m) * t + tt + static_cast<long double>(units) * t * lanes) +
+        parts * (sizeof(long long) * t + (sizeof(DoubleDouble) +
+                 sizeof(long long) * (kSplitClasses + 1)) * tt);
+    const std::size_t used = rep.bytes + rep.apply_extra;
+    if (used > cfg.memory_budget || bytes > static_cast<long double>(cfg.memory_budget - used))
+        return kSplitMemory;
+    rep.split_bytes = static_cast<std::size_t>(std::ceil(bytes));
+
+    auto split = std::make_unique<Split>();
+    split->off_L = off_L;
+    split->off_S = off_S;
+    split->m_L = m;
+    split->t = t;
+    split->anchor_L = anchor_L;
+    split->anchor_S = anchor_S;
+    split->units = units;
+    auto t0 = std::chrono::steady_clock::now();
+    if (!build_split_pair(g, cfg, team, scratch_at, split->g2)) return kSplitGeometry;
+    rep.split_geometry_seconds = seconds_since(t0);
+    split->work2.prefetch_cells = 0;
+    split->work2.partials.resize(1);
+    split->work2.partials[0].allocate(static_cast<std::size_t>(split->g2.tr[0].items) * lanes);
+    split->border.allocate(static_cast<std::size_t>(m) * t);
+    const std::size_t block_size = static_cast<std::size_t>(t) * t;
+    split->short_block.allocate(block_size);
+    split->part.allocate(static_cast<std::size_t>(units) * t * lanes);
+    if (cfg.test_fail_split_alloc) throw std::bad_alloc();
+
+    const int* code_L = g.cc[jL];
+    const int* code_S = g.cc[jS];
+    Buffer<std::uint64_t> short_mask;
+    short_mask.allocate(static_cast<std::size_t>(g.L));
+    t0 = std::chrono::steady_clock::now();
+    {
+        const std::size_t class_size = (static_cast<std::size_t>(kSplitClasses) + 1U) * block_size;
+        std::vector<DoubleDouble> acc(static_cast<std::size_t>(parts) * block_size);
+        std::vector<long long> count(static_cast<std::size_t>(parts) * t, 0);
+        Buffer<long long> classes;
+        classes.allocate(static_cast<std::size_t>(parts) * class_size);
+        team.run(parts, [&](int b) {
+            short_block_part(g, code_S, t, g.all_bounds[b], g.all_bounds[b + 1],
+                             acc.data() + static_cast<std::size_t>(b) * block_size,
+                             count.data() + static_cast<std::size_t>(b) * t,
+                             classes.data() + static_cast<std::size_t>(b) * class_size, short_mask.data());
+        });
+        double* block = split->short_block.data();
+        for (int s = 0; s < t; ++s) {
+            for (int u = s; u < t; ++u) {
+                const std::size_t at = static_cast<std::size_t>(s) * t + u;
+                DoubleDouble total;
+                long long n_s = 0;
+                for (int b = 0; b < parts; ++b) {
+                    const DoubleDouble& piece = acc[static_cast<std::size_t>(b) * block_size + at];
+                    dd_add(total, piece.hi, piece.lo);
+                    if (s == u) n_s += count[static_cast<std::size_t>(b) * t + s];
+                }
+                const double value = dd_difference(static_cast<double>(n_s), total);
+                block[at] = value;
+                block[static_cast<std::size_t>(u) * t + s] = value;
+            }
+        }
+    }
+    rep.split_block_seconds = seconds_since(t0);
+
+    t0 = std::chrono::steady_clock::now();
+    const Transpose& large = g.tr[jL];
+    double* border = split->border.data();
+    team.run(units, [&](int unit) {
+        const int lo = unit * kVectorUnit;
+        const int hi = lo + std::min(kVectorUnit, m - lo);
+        for (int f = lo; f < hi; ++f)
+            split_border_level(g, large, jS, code_L, code_S, short_mask.data(), t, f,
+                               border + static_cast<std::size_t>(f) * t);
+    });
+    rep.split_border_seconds = seconds_since(t0);
+    storage = std::move(split);
+    return kSplitUsed;
+}
+
+// One unit of levels of L of the border's product: q_L[f] += S_LS[f, :] dS
+// (dS = p_S - p_S[anchor_S]), and part += S_LS[f, :]' (p_L[f] - p_L[anchor_L]).
+template <int W>
+RPCG_EXACT_FP inline void border_unit(const Split& sp, const double* p_L, const double* dS, double* q_L, int unit,
+                                      double* part) {
+    RPCG_EXACT_FP_BODY
+    const int t = sp.t;
+    for (int i = 0; i < t * W; ++i) part[i] = 0.0;
+    const double* border = sp.border.data();
+    const int f0 = unit * kVectorUnit;
+    const int f1 = f0 + std::min(kVectorUnit, sp.m_L - f0);
+    for (int f = f0; f < f1; ++f) {
+        const double* row = border + static_cast<std::size_t>(f) * static_cast<std::size_t>(t);
+        double acc[W];
+        for (int w = 0; w < W; ++w) acc[w] = 0.0;
+        double dL[W];
+        const double* anchor = p_L + static_cast<std::size_t>(sp.anchor_L) * W;
+        for (int w = 0; w < W; ++w) dL[w] = p_L[static_cast<std::size_t>(f) * W + static_cast<std::size_t>(w)] - anchor[w];
+        for (int s = 0; s < t; ++s) {
+            const double b = row[s];
+            for (int w = 0; w < W; ++w) {
+                acc[w] += b * dS[s * W + w];
+                part[s * W + w] += b * dL[w];
+            }
+        }
+        double* q = q_L + static_cast<std::size_t>(f) * W;
+        for (int w = 0; w < W; ++w) q[w] += acc[w];
+    }
+}
+
+// The short part of the product: q_S = sum over units of the parts, in order,
+// plus S_SS dS.
+template <int W>
+RPCG_EXACT_FP inline void short_product(const Split& sp, const double* dS, double* q_S) {
+    RPCG_EXACT_FP_BODY
+    const int t = sp.t;
+    const double* part = sp.part.data();
+    const double* block = sp.short_block.data();
+    for (int s = 0; s < t; ++s) {
+        for (int w = 0; w < W; ++w) {
+            double sum = 0.0;
+            for (int unit = 0; unit < sp.units; ++unit)
+                sum += part[(static_cast<std::size_t>(unit) * static_cast<std::size_t>(t) + static_cast<std::size_t>(s)) * W +
+                            static_cast<std::size_t>(w)];
+            for (int u = 0; u < t; ++u) sum += block[s * t + u] * dS[u * W + w];
+            q_S[static_cast<std::size_t>(s) * W + static_cast<std::size_t>(w)] = sum;
+        }
+    }
+}
+
+// out = S in through the split (Config::split_short). T is the scratch of the
+// segment means, as in apply_operator: the two-effect geometry has the same
+// segments as g.
+template <int W>
+inline void apply_split(Split& sp, const Team& team, const double* in, double* out, double* T) {
+    const double* p_L = in + static_cast<std::size_t>(sp.off_L) * W;
+    const double* p_S = in + static_cast<std::size_t>(sp.off_S) * W;
+    double* q_L = out + static_cast<std::size_t>(sp.off_L) * W;
+    double* q_S = out + static_cast<std::size_t>(sp.off_S) * W;
+    apply_operator<W, true>(sp.g2, team, p_L, q_L, T, sp.work2);
+    double dS[kSplitMaxShort * W];
+    const double* anchor = p_S + static_cast<std::size_t>(sp.anchor_S) * W;
+    for (int s = 0; s < sp.t; ++s)
+        for (int w = 0; w < W; ++w)
+            dS[s * W + w] = p_S[static_cast<std::size_t>(s) * W + static_cast<std::size_t>(w)] - anchor[w];
+    double* part = sp.part.data();
+    const std::size_t stride = static_cast<std::size_t>(sp.t) * W;
+    team.run(sp.units, [&](int unit) {
+        border_unit<W>(sp, p_L, dS, q_L, unit, part + static_cast<std::size_t>(unit) * stride);
+    });
+    short_product<W>(sp, dS, q_S);
+}
+
+// Keep the full operator while the joint factor can still be selected.
+// A closed probe without a factor cannot re-enter it in a later group.
+template <int W>
+inline void apply_search_direction(const Config& cfg, const Geometry& g, const Team& team,
+                                   const double* in, double* out, double* T, Work& work, Report& rep) {
+    if (work.split_storage != nullptr &&
+        (cfg.escalation == nullptr || (rep.escalation.closed && !rep.escalation.built))) {
+        if (rep.split_reason == kSplitUnused) {
+            const auto t0 = std::chrono::steady_clock::now();
+            try {
+                rep.split_reason = build_split(g, cfg, team, W, rep, *work.split_storage);
+            } catch (const std::bad_alloc&) {
+                rep.split_reason = kSplitAlloc;
+            }
+            rep.split_seconds = seconds_since(t0);
+        }
+        if (rep.split_reason == kSplitUsed) {
+            apply_split<W>(**work.split_storage, team, in, out, T);
+            ++rep.split_applies;
+            return;
+        }
+        work.split_storage = nullptr;
+    }
+    apply_operator<W>(g, team, in, out, T, work);
+}
+
 // Per-lane sums over the reduced vector, in fixed units added in order. The
 // body updates level i and adds its contributions to acc[s * W + w].
 template <int W, int S, class Body>
@@ -1380,13 +2295,72 @@ inline void lane_sums(int m, const Team& team, Work& work, double* total, Body&&
         for (int s = 0; s < S * W; ++s) total[s] += buffer[static_cast<std::size_t>(unit) * S * W + static_cast<std::size_t>(s)];
 }
 
+// Rows of a vector over the reduced levels (x, or a private copy of g) that a
+// pass visiting items in increasing order reads or adds to, requested
+// Config::prefetch_cells items before (the distance of the operator's segment
+// pass; 30nov2026), with code[j][i] the code of remaining effect j at item i:
+// only for the effects whose rows do not fit in cache (kPrefetchMinBytes, the
+// rule of hinted_effects). Used only inside RPCG_EXACT_FP kernels (rhs_segment,
+// residual_rows), where the compiler may not reassociate the sums: a request
+// placed in a loop compiled under the build's fast-math flags changed the bits
+// of the recovery of a1 in one merged shape (contract, 30nov2026), so that loop
+// has none. A request adds no term to any sum and changes no order: the bits are
+// those of the kernels without it (tests/reduced_pcg_ahead_hints_contract.py).
+// GCC and Clang builds; no effect is hinted elsewhere or with prefetch_cells 0.
+struct AheadHints {
+    int hints = 0;
+    int offset[kMaxRemaining] = {};
+    const int* code_ahead[kMaxRemaining] = {};
+    long long last = 0;  // the items below this one have an item `ahead` on
+};
+
+inline AheadHints ahead_hints(const Geometry& g, const int* const* code, long long items, int ahead,
+                              std::size_t lanes) noexcept {
+    AheadHints h;
+#if defined(__GNUC__) || defined(__clang__)
+    if (ahead > 0 && ahead < items && g.nb <= kMaxRemaining)
+        for (int j = 0; j < g.nb; ++j) {
+            const std::size_t levels = static_cast<std::size_t>(g.offset[static_cast<std::size_t>(j) + 1U] -
+                                                                g.offset[static_cast<std::size_t>(j)]);
+            if (levels * lanes * sizeof(double) < kPrefetchMinBytes) continue;
+            h.offset[h.hints] = g.offset[static_cast<std::size_t>(j)];
+            h.code_ahead[h.hints] = code[j] + ahead;
+            ++h.hints;
+        }
+    h.last = h.hints > 0 ? items - ahead : 0;
+#else
+    (void)g;
+    (void)code;
+    (void)items;
+    (void)ahead;
+    (void)lanes;
+#endif
+    return h;
+}
+
+// Items = positions of the RHS pass (rhs_segment): cells only where every cell
+// is one row (no merge), so g.cc gives the code of each position in order.
+inline AheadHints position_hints(const Geometry& g, int ahead, std::size_t lanes) noexcept {
+    if (g.merged || g.mult != nullptr) return AheadHints{};
+    return ahead_hints(g, g.cc.data(), g.C, ahead, lanes);
+}
+
+// Items = rows, in row order (p.codes): the gathers of residual_rows.
+inline AheadHints row_hints(const Problem& p, const Geometry& g, int ahead, std::size_t lanes) noexcept {
+    const int* code[kMaxRemaining] = {};
+    if (g.nb > kMaxRemaining) return AheadHints{};
+    for (int j = 0; j < g.nb; ++j) code[j] = p.codes[g.remaining[static_cast<std::size_t>(j)]];
+    return ahead_hints(g, code, g.n, ahead, lanes);
+}
+
 // One segment of the RHS pass: the level mean as hi + delta (hi the rounded
 // mean, delta the mean of v - hi), the deviations (v - hi) - delta scattered
-// into the private copy `acc` of g, and the per-column sums in `st`.
+// into the private copy `acc` of g, and the per-column sums in `st`. `hints`
+// (position_hints, may be null) only requests rows of `acc` ahead.
 template <int W>
 RPCG_EXACT_FP inline void rhs_segment(const Problem& p, const Geometry& g, int l, const double* const* col,
                                       int width, const double* origin, double* mean, double* delta,
-                                      double* acc, double* st) {
+                                      double* acc, double* st, const AheadHints* hints = nullptr) {
     RPCG_EXACT_FP_BODY
     const int r0 = g.row_ptr[static_cast<std::size_t>(l)];
     const int r1 = g.row_ptr[static_cast<std::size_t>(l) + 1U];
@@ -1408,6 +2382,11 @@ RPCG_EXACT_FP inline void rhs_segment(const Problem& p, const Geometry& g, int l
     }
     for (int w = 0; w < width; ++w) delta[w] *= inv;
     for (int rr = r0; rr < r1; ++rr) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (hints != nullptr && rr < hints->last)
+            for (int q = 0; q < hints->hints; ++q)
+                __builtin_prefetch(acc + static_cast<std::size_t>(hints->offset[q] + hints->code_ahead[q][rr]) * W, 1, 3);
+#endif
         const int row = perm != nullptr ? perm[rr] : rr;
         double d[W];
         for (int w = 0; w < width; ++w) {
@@ -1430,15 +2409,21 @@ RPCG_EXACT_FP inline void rhs_segment(const Problem& p, const Geometry& g, int l
 
 // Rows [i0, i1) of v - D1 a1 - D2 x as (v - hi) - (small + D2 x), small =
 // delta - mean(D2 x) of the row's level of e. Writes `res` (when given) or
-// adds the squares of the masked lanes to `acc`.
+// adds the squares of the masked lanes to `acc`. `hints` (row_hints, may be
+// null) only requests rows of `x` ahead.
 template <int W>
 RPCG_EXACT_FP inline void residual_rows(const Problem& p, const Geometry& g, int i0, int i1, const double* x,
                                         const double* hi_table, const double* small_table,
                                         const double* const* col, double* const* res, int width,
-                                        const bool* mask, double* acc) {
+                                        const bool* mask, double* acc, const AheadHints* hints = nullptr) {
     RPCG_EXACT_FP_BODY
     const int* key = p.codes[g.e];
     for (int i = i0; i < i1; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (hints != nullptr && i < hints->last)
+            for (int q = 0; q < hints->hints; ++q)
+                __builtin_prefetch(x + static_cast<std::size_t>(hints->offset[q] + hints->code_ahead[q][i]) * W, 0, 3);
+#endif
         double s[W];
         for (int w = 0; w < W; ++w) s[w] = 0.0;
         for (int j = 0; j < g.nb; ++j) {
@@ -1518,6 +2503,90 @@ inline void formed_residual_sq(const Problem& p, const Geometry& g, const Team& 
         for (int w = 0; w < W; ++w) out[w] += partial[static_cast<std::size_t>(b) * W + static_cast<std::size_t>(w)];
 }
 
+}  // namespace internal
+
+// ---------------------------------------------------------------------------------------
+// S1: the joint factor (perf/joint-factor-20261130). The engine is P2a's
+// (reduced_schur_escalation.{hpp,cpp}, authenticated copy of the parked worktree
+// perf-sergio-20261121, header 9c6c0189...): M = D^1/2 (A + delta I) D^1/2 on the live levels,
+// delta = 2^-30, an exact two-pass assembly, AMD with the dense nodes last, Eigen's simplicial
+// LDL'. What changes against P2a is only when it is asked for (a read-only probe of the first
+// group at iterations 6 and 12, against the projected Jacobi work, behind the hard budgets of
+// Leo Liu's fereg 0.5.1, solve.rs:32-37) and that every group of the fit uses it.
+
+// Steps of the build, in the order they run; a refusal or a failure names one.
+enum class EscalationStep : int {
+    None = 0,
+    Admission,
+    Probe,
+    Pattern,
+    Values,
+    Order,
+    Symbolic,
+    Numeric,
+    Pivot,
+    Restart,
+};
+
+inline const char* escalation_step_name(EscalationStep step) noexcept {
+    switch (step) {
+        case EscalationStep::Admission: return "admission";
+        case EscalationStep::Probe: return "probe";
+        case EscalationStep::Pattern: return "pattern";
+        case EscalationStep::Values: return "values";
+        case EscalationStep::Order: return "order";
+        case EscalationStep::Symbolic: return "symbolic";
+        case EscalationStep::Numeric: return "numeric";
+        case EscalationStep::Pivot: return "pivot";
+        case EscalationStep::Restart: return "restart";
+        case EscalationStep::None:
+        default: return "none";
+    }
+}
+
+// The tier's own operator S, handed to every application for an arm that needs it (the
+// double application M^-1 S M^-1 of P2a's unit tests); a fit never calls it.
+struct EscalationOperator {
+    void* context = nullptr;
+    void (*apply)(void* context, const double* in, double* out) = nullptr;  // out = S in, m x W
+};
+
+// What the recurrence hands the engine when it asks for the factor. `paid_passes` is the
+// engine's work budget in Jacobi iterations: P2a passed the passes already paid; S1 passes the
+// share of the projected ones the probe allows (internal::kJointMargin of R).
+struct EscalationRequest {
+    int lanes = 1;                    // W
+    long long paid_passes = 0;        // the work budget, in Jacobi iterations of W lanes
+    std::size_t memory_budget = std::numeric_limits<std::size_t>::max();  // the attempt's admission budget
+    std::size_t memory_used = 0;      // what the attempt admitted before it (Report::bytes)
+    int fail_at = 0;                  // tests: the EscalationStep at which the build fails
+    bool guard = true;                // false: the work admission is not applied (diagnostics only)
+    int steps_left = 0;               // max_iter - k at the hand-off
+    std::size_t recurrence_bytes = 0; // what the restarted recurrence allocates beside the factor
+};
+
+class Escalation {
+public:
+    virtual ~Escalation() = default;
+    // Builds the factor for this geometry and W lanes, each step admitted before it runs and
+    // the route before the numeric factor; true when it is ready (at once when it was built
+    // before in this fit); false when it was refused or failed. Never throws.
+    virtual bool build(const internal::Geometry& g, const EscalationRequest& request) noexcept = 0;
+    // z = M^-1 r on the lanes marked in `lanes` (m x W, interleaved), 0 on the other lanes and
+    // on the structurally null coordinates; serial and in a fixed order, so the bits do not
+    // depend on the team.
+    virtual void apply(const double* r, double* z, int W, const bool* lanes,
+                       const EscalationOperator& op) noexcept = 0;
+    // The shift delta of M = S + delta D on the live levels, which the verdict reads.
+    virtual double delta() const noexcept = 0;
+    // The restarted steps the route admitted (0 unless built), and the ledger's debit before
+    // each of them, false beyond that ceiling.
+    virtual int ceiling() const noexcept = 0;
+    virtual bool debit_step() noexcept = 0;
+};
+
+namespace internal {
+
 template <int W>
 inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g, const Team& team,
                          Work& work, int col0, int width, Report& rep) {
@@ -1551,6 +2620,7 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
     const int rparts = static_cast<int>(rhs_bounds.size()) - 1;
     const std::size_t mw = static_cast<std::size_t>(m) * W;
     double* stats = work.stats.data();
+    const AheadHints hints = position_hints(g, work.prefetch_cells, static_cast<std::size_t>(W));
     team.run(rparts, [&](int b) {
         double* acc = x + static_cast<std::size_t>(b) * mw;
         std::fill(acc, acc + mw, 0.0);
@@ -1560,7 +2630,7 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
         // precision of the deviations, not of the mean (rhs_segment).
         for (int l = rhs_bounds[static_cast<std::size_t>(b)]; l < rhs_bounds[static_cast<std::size_t>(b) + 1U]; ++l)
             rhs_segment<W>(p, g, l, col, width, origin, vbar + static_cast<std::size_t>(l) * W,
-                           corr + static_cast<std::size_t>(l) * W, acc, st);
+                           corr + static_cast<std::size_t>(l) * W, acc, st, &hints);
         std::memcpy(stats + static_cast<std::size_t>(b) * kStats * W, st, sizeof(st));
     });
     {
@@ -1735,7 +2805,7 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
                 }
             return finish(Decline::Ceiling);
         }
-        apply_operator<W>(g, team, pv, q, T, work);
+        apply_search_direction<W>(cfg, g, team, pv, q, T, work, rep);
         lane_sums<W, 1>(m, team, work, tot, [&](int i, double* acc) {
             const std::size_t base = static_cast<std::size_t>(i) * W;
             for (int w = 0; w < W; ++w) acc[w] += pv[base + w] * q[base + w];
@@ -1953,10 +3023,11 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
     // Residuals in row order: (v - hi) - ((delta - mean(D2 x)) + D2 x).
     t0 = std::chrono::steady_clock::now();
     const int parts = std::max(1, std::min(static_cast<int>(g.row_bounds.size()) - 1, n));
+    const AheadHints rows_ahead = row_hints(p, g, work.prefetch_cells, static_cast<std::size_t>(W));
     team.run(parts, [&](int b) {
         const int i0 = static_cast<int>(part_begin(n, b, parts));
         const int i1 = static_cast<int>(part_begin(n, b + 1, parts));
-        residual_rows<W>(p, g, i0, i1, x, vbar, corr, col, res, width, nullptr, nullptr);
+        residual_rows<W>(p, g, i0, i1, x, vbar, corr, col, res, width, nullptr, nullptr, &rows_ahead);
     });
     rep.residual_seconds += seconds_since(t0);
 
@@ -1979,6 +3050,14 @@ inline std::vector<double> schur_diagonal(const Problem& p, const Config& cfg) {
         out[static_cast<std::size_t>(i)] = g.minv[static_cast<std::size_t>(i)] > 0.0 ? g.diag[static_cast<std::size_t>(i)] : 0.0;
     return out;
 }
+
+namespace internal {
+// S1 (perf/joint-factor-20261130): run_group with the joint factor's probe (run_group_joint<W>,
+// src/reduced_schur_joint.hpp; defined in src/reduced_schur_joint.cpp). solve() takes it before entering a
+// group, only when Config::escalation is set; run_group is the recurrence without S1, as it was.
+Decline run_group_joint_dispatch(int lanes, const Problem& p, const Config& cfg, const Geometry& g, const Team& team,
+                                 Work& work, int col0, int width, Report& rep);
+}  // namespace internal
 
 inline Report solve(const Problem& p, const Config& cfg) {
     Report rep;
@@ -2095,15 +3174,25 @@ inline Report solve(const Problem& p, const Config& cfg) {
             }
         }
         if (cfg.test_fine_memory && rep.apply_fine_used > 1) throw std::bad_alloc();
+        std::unique_ptr<internal::Split> split;
+        if (cfg.split_short) {
+            rep.split_reason = internal::split_admission(g, cfg, rep);
+            if (rep.split_reason == kSplitUnused) work.split_storage = &split;
+        }
         for (int group = 0; group < groups; ++group) {
             const int col0 = group * per_group;
             const int width = std::min(per_group, p.cols - col0);
             Decline d = Decline::None;
-            switch (lanes) {
-                case 1: d = internal::run_group<1>(p, cfg, g, team, work, col0, width, rep); break;
-                case 2: d = internal::run_group<2>(p, cfg, g, team, work, col0, width, rep); break;
-                case 4: d = internal::run_group<4>(p, cfg, g, team, work, col0, width, rep); break;
-                default: d = internal::run_group<8>(p, cfg, g, team, work, col0, width, rep); break;
+            if (cfg.escalation != nullptr) {
+                if (cfg.test_joint_memory_after_build && group > 0 && rep.escalation.built) throw std::bad_alloc();
+                d = internal::run_group_joint_dispatch(lanes, p, cfg, g, team, work, col0, width, rep);
+            } else {
+                switch (lanes) {
+                    case 1: d = internal::run_group<1>(p, cfg, g, team, work, col0, width, rep); break;
+                    case 2: d = internal::run_group<2>(p, cfg, g, team, work, col0, width, rep); break;
+                    case 4: d = internal::run_group<4>(p, cfg, g, team, work, col0, width, rep); break;
+                    default: d = internal::run_group<8>(p, cfg, g, team, work, col0, width, rep); break;
+                }
             }
             rep.hinted_applies = work.hinted_applies;
             if (d != Decline::None) {
@@ -2140,10 +3229,15 @@ struct CoarseRetry {
 // that the caller can publish the repetition where it starts and the record
 // survives an exception inside it (round 09, A). Never more than once, never
 // after another decline; a declined repetition is returned as such.
-template <class Fresh>
-inline Report solve_with_coarse_retry(const Problem& p, const Config& cfg, CoarseRetry& retry, Fresh&& fresh) {
+// S1 (round 02, Astra): `allow` is asked before the repetition; false returns the first attempt's memory
+// decline as it is (the CPU adapter refuses the repetition once the joint factor existed, and repeats the whole
+// tier without S1 instead). The overload without it below allows it always, as before.
+template <class Fresh, class Allow>
+inline Report solve_with_coarse_retry(const Problem& p, const Config& cfg, CoarseRetry& retry, Fresh&& fresh,
+                                      Allow&& allow) {
     Report rep = solve(p, cfg);
     if (rep.solved || rep.decline != Decline::Memory || rep.apply_fine_used <= 1) return rep;
+    if (!allow(static_cast<const Report&>(rep))) return rep;
     retry.ran = true;
     retry.first_factor = rep.apply_fine_used;
     retry.first_parts = rep.apply_parts;
@@ -2156,6 +3250,11 @@ inline Report solve_with_coarse_retry(const Problem& p, const Config& cfg, Coars
     Config coarse = cfg;
     coarse.apply_fine = 1;
     return solve(p, coarse);
+}
+
+template <class Fresh>
+inline Report solve_with_coarse_retry(const Problem& p, const Config& cfg, CoarseRetry& retry, Fresh&& fresh) {
+    return solve_with_coarse_retry(p, cfg, retry, std::forward<Fresh>(fresh), [](const Report&) { return true; });
 }
 
 }  // namespace reduced_pcg

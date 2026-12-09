@@ -19,6 +19,9 @@
 #include "hdfe/akm_kss.hpp"
 #include "hdfe/ieee_bits.hpp"
 #include "hdfe/hdfe_regressor_v11.hpp"
+#if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
+#include "../src/slope_auto.hpp"  // test builds only
+#endif
 
 namespace py = pybind11;
 using hdfe::AbsorptionMethod;
@@ -122,7 +125,7 @@ int apply_fine_from_python(const py::object& value) {
 
 hdfe::SlopeSolverRequest slope_solver_from_python(const py::object& value) {
     if (value.is_none()) return hdfe::SlopeSolverRequest::Unset;
-    const char* message = "slope_solver must be None, 'off', 'schur', 'network' or 'direct'";
+    const char* message = "slope_solver must be None, 'off', 'schur', 'network', 'direct' or 'auto'";
     if (!py::isinstance<py::str>(value)) throw py::type_error(message);
     hdfe::SlopeSolverRequest request;
     if (!hdfe::parse_slope_solver_request(value.cast<std::string>(), request)) throw py::value_error(message);
@@ -826,6 +829,32 @@ Python bindings for the hdfe C++ library (v11).
 
 Adds reghdfe-style defaults: singleton dropping + DoF adjustments for robust/cluster inference.
 )pbdoc";
+#if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
+    // Test builds only (CMake option XHDFE_SLOPE_AUTO_TEST_HOOKS, off in every production build;
+    // tests/analytic_precision/slope_auto_contract.py): the controls of slopesolver(auto)'s hand-over (slope_auto.hpp).
+    m.def("_slope_auto_test_hooks", [](int fire_at, int first_phase, int decline_stage, int decline_iterations,
+                                       int second_dispatch, int record) {
+        hdfe::detail::SlopeAutoTestHooks& hooks = hdfe::detail::slope_auto_test_hooks();
+        hooks.fire_at = fire_at;
+        hooks.first_phase = first_phase;
+        hooks.decline_stage = decline_stage;
+        hooks.decline_iterations = decline_iterations;
+        hooks.second_dispatch = second_dispatch;
+        hooks.record = record;
+    }, py::arg("fire_at") = 0, py::arg("first_phase") = 1, py::arg("decline_stage") = 0,
+       py::arg("decline_iterations") = 0, py::arg("second_dispatch") = 0, py::arg("record") = 0);
+    // The test observer's readings since the last call (src/slope_auto.hpp), emptied: one tuple per convergence check,
+    // (phase, iter, accelerated, suspended, update_error / tol, sqrt(d1sq) or NaN, curr_norm).
+    m.def("_slope_auto_test_readings", []() {
+        std::vector<hdfe::detail::SlopeAutoTestReading>& readings = hdfe::detail::slope_auto_test_readings();
+        py::list out;
+        for (const hdfe::detail::SlopeAutoTestReading& r : readings) {
+            out.append(py::make_tuple(r.phase, r.iter, r.accelerated, r.suspended, r.u, r.defect, r.curr_norm));
+        }
+        readings.clear();
+        return out;
+    });
+#endif
     py::module_::import("numpy");
     pybind11::detail::npy_api::get();
     py::object precision_warning = py::reinterpret_steal<py::object>(
@@ -896,7 +925,11 @@ Adds reghdfe-style defaults: singleton dropping + DoF adjustments for robust/clu
                          py::object reduced_pcg_apply_fine,
                          py::object slope_solver,
                          py::object slope_scores,
-                         py::object slope_csr_owner) {
+                         py::object slope_csr_owner,
+                         py::object reduced_pcg_joint,
+                         py::object reduced_pcg_device,
+                         py::object tiled_normal,
+                         py::object slope_cg_accept) {
                  if (num_threads < 0 || default_threads < 0 ||
                      max_threads < 0) {
                      throw std::invalid_argument(
@@ -1006,6 +1039,39 @@ Adds reghdfe-style defaults: singleton dropping + DoF adjustments for robust/clu
                  opts.slope_solver = slope_solver_from_python(slope_solver);
                  opts.slope_scores = slope_helper_from_python(slope_scores, "slope_scores");
                  opts.slope_csr_owner = slope_helper_from_python(slope_csr_owner, "slope_csr_owner");
+                 // S1 (perf/joint-factor-20261130): the joint factor of the CPU reduced-system tier for the fits
+                 // of this regressor: None follows the process value (XHDFE_REDUCED_PCG_JOINT, else on).
+                 if (!reduced_pcg_joint.is_none()) {
+                     if (!py::isinstance<py::bool_>(reduced_pcg_joint)) {
+                         throw py::type_error("reduced_pcg_joint must be None, True or False");
+                     }
+                     opts.reduced_pcg_joint = reduced_pcg_joint.cast<bool>() ? hdfe::ReducedPcgRequest::On
+                                                                            : hdfe::ReducedPcgRequest::Off;
+                 }
+                 // 2.37.1: the device PCG controller of the CUDA tier (acts only in builds with the resident Ready
+                 // study API) and the tiled normal equations of the OLS moments; None follows the environment
+                 // variables XHDFE_READY_RESIDENT_TEST and XHDFE_ORIGINAL_NORMAL_TILED (else off).
+                 if (!reduced_pcg_device.is_none()) {
+                     if (!py::isinstance<py::bool_>(reduced_pcg_device)) {
+                         throw py::type_error("reduced_pcg_device must be None, True or False");
+                     }
+                     opts.reduced_pcg_device = reduced_pcg_device.cast<bool>() ? hdfe::ReducedPcgRequest::On
+                                                                              : hdfe::ReducedPcgRequest::Off;
+                 }
+                 if (!tiled_normal.is_none()) {
+                     if (!py::isinstance<py::bool_>(tiled_normal)) {
+                         throw py::type_error("tiled_normal must be None, True or False");
+                     }
+                     opts.tiled_normal = tiled_normal.cast<bool>() ? hdfe::ReducedPcgRequest::On
+                                                                  : hdfe::ReducedPcgRequest::Off;
+                 }
+                 if (!slope_cg_accept.is_none()) {
+                     if (!py::isinstance<py::bool_>(slope_cg_accept)) {
+                         throw py::type_error("slope_cg_accept must be None, True or False");
+                     }
+                     opts.cuda_slope_cg_accept = slope_cg_accept.cast<bool>() ? hdfe::ReducedPcgRequest::On
+                                                                              : hdfe::ReducedPcgRequest::Off;
+                 }
 
                  opts.weighted_cpu_route = weighted_cpu_route;
 
@@ -1055,13 +1121,17 @@ Adds reghdfe-style defaults: singleton dropping + DoF adjustments for robust/clu
              py::arg("slope_solver") = py::none(),
              py::arg("slope_scores") = py::none(),
              py::arg("slope_csr_owner") = py::none(),
+             py::arg("reduced_pcg_joint") = py::none(),
+             py::arg("reduced_pcg_device") = py::none(),
+             py::arg("tiled_normal") = py::none(),
+             py::arg("slope_cg_accept") = py::none(),
              R"pbdoc(The high-dimensional fixed-effects regressor (every argument: xhdfe/help/xhdfe.md).
 
 reduced_pcg_apply_fine: the finer blocks of the segment pass of the reduced-system tier's operator, for the
 fits of this regressor, where the tier's kernel for that pass runs (builds compiled with GCC; an absorbed
 effect whose rows of the reduced system take at least 2 MiB). None (default) follows the process value:
 the environment variable XHDFE_REDUCED_PCG_APPLY_FINE, read once per process ("auto" or an integer from 0
-to 8, 0 read as 1), else the built-in value, 1. "auto" starts from 8 and halves the factor while the cells
+to 8, 0 read as 1), else the built-in value, "auto" (since 2.37.0; 1 before). "auto" starts from 8 and halves the factor while the cells
 of the operator's segments per finer block stay below 16 384 (a rule of the data only, never of the
 threads). An integer from 1 to 8 asks for that factor (1: the blocks of 2.34.2), read through __index__;
 bool and numpy.bool_ are refused. A factor above 1 changes the last bits of the fits the kernel takes,
@@ -1071,7 +1141,32 @@ chose and how often the kernel ran on it (read them together).
 
 slope_solver: optional "schur" (CPU and CUDA), "network"/"direct" (CPU) or "off" for eligible
 heterogeneous-slope fits. None follows the per-fit environment switches or defaults to off.
-slope_scores and slope_csr_owner optionally override cluster-score reuse and sparse assembly.)pbdoc")
+"auto" (CPU; three effects and one slope with its intercept): the sweeps first, and one schur attempt when
+a trigger read between their iterations predicts a long run; a declined attempt leaves the sweeps and their
+max_iter budget as they were. slope_solver_tried_, slope_solver_network_iters_ and
+slope_solver_trigger_phase_/_iter_/_phase_iter_ report the attempt.
+slope_scores and slope_csr_owner optionally override cluster-score reuse and sparse assembly.
+
+reduced_pcg_joint: the joint factor of the CPU reduced-system tier (a read-only probe of the recurrence asks for
+an exact factor of the reduced system where it pays; Leo Liu's fereg, https://github.com/leoliu0/fereg, showed
+the joint factor and its hard budgets). None (default) follows the process value: the environment variable
+XHDFE_REDUCED_PCG_JOINT (0 off, 1 on), else on. True or False override it for the fits of this regressor.
+
+reduced_pcg_device: the device PCG controller of the CUDA reduced-system tier. It acts only in builds with the
+resident Ready study API (the private Stata plugin); the CMake Python modules ignore it. None (default) follows the
+environment variable XHDFE_READY_RESIDENT_TEST (device on), else off.
+
+tiled_normal: tiled accumulation of the normal equations of the OLS moments. None (default) follows the
+environment variable XHDFE_ORIGINAL_NORMAL_TILED (1 on), else off.
+
+slope_cg_accept: in the automatic refinement of a reghdfe-comparable CUDA fit with heterogeneous slopes, when the
+slow-mode stall rule stops a stage's block CG, the iterate it left is accepted if the stage's certificate (the checks
+every stage passes) and the slope-block target (normally 1e-9) pass, and if budget is left after the work done so far,
+which counts the sweeps that the reported iterations leave out and charges a failed GPU attempt its whole budget; only
+the CG stopping rule at the internal stage tolerance is waived. Any other breakdown, an exhausted budget, the first
+solve, an explicit convergence criterion, weights and fits with retained effects keep the path of earlier versions (a
+restart, or a refusal without budget). None (default) follows the environment variable XHDFE_CUDA_SLOPE_CG_ACCEPT (0
+off), else on. False restores 2.38.0's decision.)pbdoc")
         .def(
             "fit",
             [precision_warning](HdfeRegressorV11& self,
@@ -1887,6 +1982,21 @@ for this call.
         })
         .def_property_readonly("slope_solver_csr_owner_used_", [](const HdfeRegressorV11& self) {
             return self.slope_solver_diagnostics().csr_owner_used;
+        })
+        .def_property_readonly("slope_solver_tried_", [](const HdfeRegressorV11& self) {
+            return hdfe::slope_solver_request_name(self.slope_solver_diagnostics().tried);
+        })
+        .def_property_readonly("slope_solver_network_iters_", [](const HdfeRegressorV11& self) {
+            return self.slope_solver_diagnostics().network_iters;
+        })
+        .def_property_readonly("slope_solver_trigger_phase_", [](const HdfeRegressorV11& self) {
+            return self.slope_solver_diagnostics().trigger_phase;
+        })
+        .def_property_readonly("slope_solver_trigger_iter_", [](const HdfeRegressorV11& self) {
+            return self.slope_solver_diagnostics().trigger_iter;
+        })
+        .def_property_readonly("slope_solver_trigger_phase_iter_", [](const HdfeRegressorV11& self) {
+            return self.slope_solver_diagnostics().trigger_phase_iter;
         })
         .def_property_readonly("reduced_pcg_fine_source_", [](const HdfeRegressorV11& self) {
             const int source = self.reduced_pcg_fine().source;

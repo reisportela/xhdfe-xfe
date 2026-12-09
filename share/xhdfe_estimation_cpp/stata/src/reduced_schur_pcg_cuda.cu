@@ -14,6 +14,10 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <limits>
 #include <utility>
 
@@ -653,7 +657,11 @@ struct Operator::State {
     }
     void setup(const GeometryView& view, const Options& options, Admission* record);
     void build_b(int j, unsigned char* scratch, bool inject, std::vector<int>& host_ptr);
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+    void run_kernels(const double* product_in, double* product_out);
+#else
     void run_kernels();
+#endif
     void record_event(int k) {
         if (o.profile) check(cudaEventRecord(ev[k].value, stream.value), "event");
     }
@@ -1020,7 +1028,11 @@ void Operator::State::build_b(int j, unsigned char* scratch, bool inject, std::v
     check(cudaStreamSynchronize(s), "level build");
 }
 
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+void Operator::State::run_kernels(const double* product_in, double* product_out) {
+#else
 void Operator::State::run_kernels() {
+#endif
     const cudaStream_t s = stream.value;
     Dims d{};
     d.nb = g.nb;
@@ -1029,7 +1041,11 @@ void Operator::State::run_kernels() {
         d.cc[j] = cc[j].ptr;
     }
     K1Params k{};
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+    k.in = product_in; k.T = T.ptr; k.PA = PA.ptr; k.op_seg = op_seg.ptr; k.k1_seg = k1_seg.ptr; k.cell_ptr = cell_ptr.ptr;
+#else
     k.in = in.ptr; k.T = T.ptr; k.PA = PA.ptr; k.op_seg = op_seg.ptr; k.k1_seg = k1_seg.ptr; k.cell_ptr = cell_ptr.ptr;
+#endif
     k.seg_inv = seg_inv.ptr;
     k.mult = g.mult ? mult.ptr : nullptr; k.d = d; k.npriv = plan.npriv; k.S = plan.S;
     for (int q = 0; q < plan.npriv; ++q) { k.priv_j[q] = plan.priv_j[q]; k.priv_base[q] = plan.priv_base[q]; }
@@ -1055,7 +1071,11 @@ void Operator::State::run_kernels() {
         Level& lj = lv[j];
         if (lj.units == 0) continue;
         K2Params p{};
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+        p.in = product_in; p.T = T.ptr; p.out = product_out; p.PB = PB.ptr;
+#else
         p.in = in.ptr; p.T = T.ptr; p.out = out.ptr; p.PB = PB.ptr;
+#endif
         p.u_level = lj.u_level.ptr; p.u_begin = lj.u_begin.ptr; p.u_end = lj.u_end.ptr; p.u_slot = lj.u_slot.ptr;
         p.order = lj.order.ptr; p.units = lj.units;
         p.seg = lj.seg.ptr;
@@ -1068,13 +1088,21 @@ void Operator::State::run_kernels() {
     record_event(5);
     if (plan.S > 0) {
         K3PParams p{};
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+        p.PA = PA.ptr; p.out = product_out; p.slots = blocks + plan.n_long; p.S = plan.S; p.ws = org.ws; p.lam_out = lam_out.ptr;
+#else
         p.PA = PA.ptr; p.out = out.ptr; p.slots = blocks + plan.n_long; p.S = plan.S; p.ws = org.ws; p.lam_out = lam_out.ptr;
+#endif
         k3_private<<<static_cast<unsigned>(plan.S * org.ws), kThreads, 0, s>>>(p);
         check(cudaGetLastError(), "k3 private");
     }
     if (long_levels_total > 0) {
         K3LParams p{};
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+        p.PB = PB.ptr; p.out = product_out; p.lv_out = lvl_out.ptr; p.lv_base = lvl_base.ptr; p.lv_items = lvl_items.ptr; p.ws = org.ws;
+#else
         p.PB = PB.ptr; p.out = out.ptr; p.lv_out = lvl_out.ptr; p.lv_base = lvl_base.ptr; p.lv_items = lvl_items.ptr; p.ws = org.ws;
+#endif
         k3_long<<<static_cast<unsigned>(long_levels_total), kThreads, 0, s>>>(p);
         check(cudaGetLastError(), "k3 long");
     }
@@ -1157,7 +1185,11 @@ void Operator::apply(const double* input, double* output) {
         check(cudaGetLastError(), "pack");
     }
     s.record_event(2);
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+    s.run_kernels(s.in.ptr, s.out.ptr);
+#else
     s.run_kernels();
+#endif
     if (ws == W) {
         s.record_event(7);
         check(cudaMemcpyAsync(output, s.out.ptr, bytes, cudaMemcpyDeviceToHost, st), "result download");
@@ -1183,7 +1215,56 @@ void Operator::apply(const double* input, double* output) {
     ++s.st.calls;
     s.st.h2d_bytes += bytes;
     s.st.d2h_bytes += bytes;
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+    if (const char* witness = std::getenv("XHDFE_READY_PRODUCT_WITNESS"); witness && std::strcmp(witness, "1") == 0) {
+        if (s.reg_count != 4 * count)
+            throw Error(ErrorKind::Fatal, "Ready witness needs the four registered slices");
+        const auto aggregate = [count](const double* numbers) {
+            unsigned long long hash = 14695981039346656037ULL;
+            for (std::size_t index = 0; index < count; ++index) {
+                unsigned long long bits;
+                std::memcpy(&bits, numbers + index, sizeof(bits));
+                hash = (hash ^ bits) * 1099511628211ULL;
+            }
+            return hash;
+        };
+        const double* base = s.reg_begin;
+        std::fprintf(stderr, "xhdfe resident_witness call=%d kind=%s x=%016llx r=%016llx p=%016llx q=%016llx\n",
+                     s.st.calls, input == base ? "replace" : "search", aggregate(base), aggregate(base + count),
+                     aggregate(base + 2 * count), aggregate(output));
+    }
+#endif
 }
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+cudaStream_t Operator::test_stream() const noexcept {
+    return state_->stream.value;
+}
+
+void Operator::test_apply_device(const double* input, double* output) {
+    State& s = *state_;
+    if (s.width < 1) throw Error(ErrorKind::Fatal, "CUDA reduced operator: no group width");
+    const int W = s.o.lanes, ws = s.width;
+    const long long m = s.g.m;
+    const std::size_t bytes = checked_mul(checked_mul(static_cast<std::size_t>(m), W), sizeof(double));
+    const auto a = reinterpret_cast<std::uintptr_t>(input);
+    const auto b = reinterpret_cast<std::uintptr_t>(output);
+    if (!input || !output || (a <= b ? b - a : a - b) < bytes)
+        throw Error(ErrorKind::Fatal, "CUDA reduced operator: overlapping or empty device vectors");
+    if (ws == W) {
+        s.run_kernels(input, output);
+        return;
+    }
+    const cudaStream_t st = s.stream.value;
+    k_pack<<<blocks_for(m * ws, kThreads), kThreads, 0, st>>>(input, s.in.ptr, m, W, ws);
+    check(cudaGetLastError(), "device pack");
+    s.run_kernels(s.in.ptr, s.out.ptr);
+    k_unpack<<<blocks_for(m * W, kThreads), kThreads, 0, st>>>(s.out.ptr, output, m, W, ws);
+    check(cudaGetLastError(), "device unpack");
+}
+#endif
+#endif
 
 Operator::LevelOrderCopy Operator::download_level_order(int j) const {
     State& s = *state_;

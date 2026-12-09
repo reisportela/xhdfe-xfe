@@ -278,11 +278,11 @@ for cmd in xhdfe xfepout; do
       exit 1
     }
     case "$name" in
-      *.do|xhdfegpu-install.sh)
+      *.do|xhdfegpu-install.sh|xhdfe_rgpu_*.py|xhdfe_rgpu_*.cu|xhdfe_rgpu_*.cuh)
         cmp "$repo_root/stata/$name" "$site/$name"
         ;;
     esac
-  done < <(awk '($1 == "f" || $1 == "F") && $2 ~ /\.(ado|sthlp|do|sh)$/ { print $1, $2 }' "$repo_root/stata/$cmd.pkg")
+  done < <(awk '($1 == "f" || $1 == "F") && $2 ~ /\.(ado|sthlp|do|sh|py|cu|cuh)$/ { print $1, $2 }' "$repo_root/stata/$cmd.pkg")
 done
 
 for pkg in "$site"/*.pkg; do

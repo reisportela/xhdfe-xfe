@@ -7,6 +7,9 @@
 * tests/stata/reduced_cuda_request_contract.sh runs the modes, each in a fresh Stata process, from
 * one new scratch directory with stderr kept (the tier's trace):
 *
+*   (package D, round 11: "CUDA alone" and a global that is not a decision follow the built-in value
+*   kReducedPcgCudaBuiltIn, passed by the runner as RQ_CUDA_BUILTIN: gpu with it off, as written below
+*   for 2.34.2, the CUDA tier with it on; under the implicit profile, mobility_profile with it on)
 *   session      no XHDFE_REDUCED_PCG_CUDA in the environment: CPU default (tier); CUDA with
 *                reducedpcgcuda(on) (CUDA tier); CUDA alone (gpu); CUDA with reducedpcgcuda(off)
 *                (gpu); CPU with reducedpcg(off) (off); reducedpcgcuda(ON) (CUDA tier); global 1
@@ -185,6 +188,15 @@ local envrequest : env XHDFE_REDUCED_PCG_CUDA
 if ("`mode'" == "envon") assert "`envrequest'" == "1"
 else if ("`mode'" == "envoff") assert "`envrequest'" == "0"
 else assert "`envrequest'" == ""
+* Package D, round 11 (24nov2026): the built-in value of the CUDA tier, kReducedPcgCudaBuiltIn, which the
+* runner reads in src/reduced_schur_pcg_entry.hpp of this test's tree and passes as RQ_CUDA_BUILTIN (1 on,
+* 0 off). A CUDA fit with no request, no global that decides and nothing in the environment follows it:
+* the tier with it on, reason gpu with it off (2.34.2); under the implicit profile the profile keeps the
+* built-in request out as it keeps the option's out (mobility_profile).
+local cudabuiltin : env RQ_CUDA_BUILTIN
+assert inlist("`cudabuiltin'", "0", "1")
+local alone = cond("`cudabuiltin'" == "1", "tier", "gpu")
+local alone_profile = cond("`cudabuiltin'" == "1", "mobility_profile", "gpu")
 
 if ("`mode'" == "session") {
     rq_data
@@ -199,7 +211,7 @@ if ("`mode'" == "session") {
     matrix RQ_VT = e(V)
     estimates save "rq_cuda_session", replace
     rq_fit gpubackend(cuda)
-    rq_check cuda_alone gpu 1
+    rq_check cuda_alone `alone' 1
     rq_fit gpubackend(cuda) reducedpcgcuda(off)
     rq_check cuda_opt_off gpu 1
     rq_fit reducedpcg(off)
@@ -221,7 +233,7 @@ if ("`mode'" == "session") {
     rq_check global0 gpu 1
     global XHDFE_REDUCED_PCG_CUDA yes
     rq_fit gpubackend(cuda)
-    rq_check global_yes gpu 1
+    rq_check global_yes `alone' 1
     macro drop XHDFE_REDUCED_PCG_CUDA
     rq_fit gpubackend(cuda) reducedpcg(off) reducedpcgcuda(on)
     rq_check veto off 1
@@ -252,7 +264,7 @@ else if ("`mode'" == "reverse") {
     rq_fit gpubackend(cuda) reducedpcgcuda(off)
     rq_check rev_cuda_opt_off gpu 1
     rq_fit gpubackend(cuda)
-    rq_check rev_cuda_alone gpu 1
+    rq_check rev_cuda_alone `alone' 1
     rq_fit gpubackend(cuda) reducedpcgcuda(on)
     rq_check rev_cuda_request_again tier 1
     rq_fit
@@ -299,7 +311,7 @@ else if ("`mode'" == "profile") {
     rq_fit gpubackend(cuda) reducedpcgcuda(on)
     rq_check implicit_profile_request mobility_profile 1
     rq_fit gpubackend(cuda)
-    rq_check implicit_profile_alone gpu 1
+    rq_check implicit_profile_alone `alone_profile' 1
     local written : dir "." files "*"
     display as text `"REQUEST files in the profile directory: `written'"'
     assert `"`written'"' == `""xhdfe_mobility_profile.txt""'

@@ -2,7 +2,7 @@
 
 **Linear regression with high-dimensional fixed effects in Stata, Python and R on one C++ core.**
 
-`Version 2.35.1` · `License: MIT` · `Stata + Python + R` · `Optional CUDA GPU`
+`Version 2.41.0` · `License: MIT` · `Stata + Python + R` · `Optional CUDA GPU`
 
 [Installation and examples](#choose-your-language) ·
 [Benchmarks](#benchmarks) ·
@@ -143,6 +143,27 @@ xhdfe price weight length, absorb(rep78) vce(cluster rep78)
 webuse nlswork, clear
 xhdfe ln_wage grade age ttl_exp tenure not_smsa south, absorb(idcode year occ_code)
 ```
+
+#### Optional frame upload in the private Stata package
+
+After preparing the active frame, pass its model, fixed-effect and cluster
+columns to `xhdfeupload` and run `xhdfe` as usual. Eligible regressions reuse
+the FP64 copy in CUDA VRAM and post `e(sample)` by default. The resident
+backend requires Linux x86-64 with CUDA SM90 and a working Stata Python
+environment with NumPy and CuPy. Without that environment, the upload reports
+CPU and the do-file continues with ordinary estimation.
+
+From the root of a local checkout of the private `reisportela/xhdfe` repository,
+open a fresh Stata session and run:
+
+```stata
+adopath ++ "`c(pwd)'/stata"
+do stata/xhdfe_example_upload.do
+```
+
+With the private package already on the ado-path, run the example obtained
+from the same package directory. [Example](stata/xhdfe_example_upload.do) ·
+[Help](stata/xhdfeupload.sthlp) · [Build instructions](stata/README.md)
 
 #### Optional CUDA build
 
@@ -698,7 +719,7 @@ If you use `xhdfe` in academic work, please cite it (see
 [`CITATION.cff`](CITATION.cff)):
 
 > Portela, Miguel, and Tiago Tavares. 2026. *xhdfe: High-dimensional fixed
-> effects regression via a C++ backend.* Version 2.35.1.
+> effects regression via a C++ backend.* Version 2.41.0.
 > https://github.com/reisportela/xhdfe-xfe
 
 > Portela, Miguel, and Tiago Tavares. *xhdfe: Fast High-Dimensional

@@ -7,7 +7,7 @@ active Linux C++/Python and Stata artifacts, on CPU and CUDA.
 
 The 25 deterministic fixtures cover OLS with/without a constant, identifiable
 contrasts under collinearity, one/two/three/disconnected FE structures,
-heterogeneous slopes, aweights/fweights/pweights/iweights (the last in Stata),
+heterogeneous slopes, aweights/fweights/pweights/iweights in the native and Stata runners,
 conventional/robust/one-way/multiway covariance, singleton removal, group-only
 data, and genuine multiple group–individual incidence with sum/mean and
 uniform/variable group sizes. A 4,096-group Laplacian case retains the difficult
@@ -56,6 +56,25 @@ The example names the Linux CPython 3.12 modules; supply the exact filenames
 of the builds being assessed. An old receipt lacking the complete parameter
 block cannot pass the new full-parameter check and needs a new campaign.
 
+`run_r.py` takes the native jobs from the prepared catalogue for the R matrix
+and formula interfaces, including all four weight types. The directed routing
+guard invokes the actual catalogue workers with a pinned module and R library.
+
+```bash
+python3 -B tests/analytic_precision/catalogue_weights_contract.py \
+  --module PATH_TO_NATIVE_MODULE --r-library PATH_TO_R_LIBRARY \
+  --dependency-library PATH_TO_R_DEPENDENCIES --output Verifications/weights-new
+```
+
+Select `--backend cuda` with the corresponding module and R library in a
+GPU-visible context. The guard checks fractional classical iweights against
+the independent complete covariance and unrounded denominator. Explicit
+unadjusted probability weights must be refused. Omitting the VCE in R gives
+robust inference for probability weights. The direct native constructor has
+an unadjusted default and the omitted-VCE probability request is refused.
+Weighted CPU Schwarz refusals require the specific diagnostic and empty
+estimates. `weights_reference.do` supplies the explicit-dummy Stata reference.
+
 Two separate regression guards cover the 14oct2026 audit findings:
 
 ```bash
@@ -76,6 +95,35 @@ CUDA execution must run in a GPU-visible context. In a restricted Codex
 sandbox, follow AGENTS.md's host-level GPU probe policy. The runner records
 `nvidia-smi`, and a CUDA precision row requires actual `gpu_used == 1`.
 Fresh processes, temporary files and CUDA caches stay within the campaign.
+
+The standalone [resident snapshot contract](rgpu_snapshot_contract.py) uses
+the experimental `prepare`, `absorb` and `infer` steps on a visible SM90 CUDA
+device. It compares the sample, omitted columns, nesting, coefficients and
+full clustered covariance, including `_cons`, with explicit OLS on centred
+FE indicators. It also changes FE and cluster keys in place while retaining
+the cache token. Run from the repository root with Python, NumPy, CuPy, CUDA
+NVRTC and the matching absorption library built by
+[`build-rgpu-absorb.sh`](../../stata/tools/build-rgpu-absorb.sh).
+
+```bash
+OPENBLAS_NUM_THREADS=1 CUPY_CACHE_DIR="$PWD/Verifications/rgpu_snapshot_cache" \
+  python3 -B tests/analytic_precision/rgpu_snapshot_contract.py
+```
+
+The [Stata resident qualifier contract](rgpu_missing_qualifiers.do) compares
+sample markers with native Stata on synthetic ordinary and extended missing
+values. It also checks that the resident estimator refuses predicates whose
+result depends on a missing code that the snapshot discarded. With the
+experimental CUDA artifacts built, run it in a fresh Stata working directory.
+
+```text
+stata-mp -b do /path/to/rgpu_missing_qualifiers.do /path/to/stata
+```
+
+Pass the original zoa ado directory as a second argument to exercise that
+provider. The success marker is `STATA_RGPU_MISSING_QUALIFIERS_PASS`.
+
+A missing CUDA device or absorption build reports `NOT_RUN` and exits 77.
 
 The CPU projection regressions are in `cpu_projection_contract.py MODULE NEW_DIR`.
 They check the full weighted three-effect Gauss–Seidel sandwich, duplicated
@@ -136,7 +184,7 @@ The documented controls mutate beta despite a forged convergence certificate,
 covariance, sample size and residual finiteness; request a GPU while returning
 CPU diagnostics; and replace an expected unsupported error with an unrelated
 missing-command failure. These must be rejected. Unsupported combinations
-count separately from precision PASS, including Stata Schwarz, grouped
+count separately from precision PASS, including Stata Schwarz, weighted native/R CPU Schwarz, grouped
 savefe, and heterogeneous `strict-residual`. Rejection requires an informative
 error and no finite coefficient, covariance or residual arrays. Returning
 nonconverged estimates cannot satisfy an expected rejection. The grader's

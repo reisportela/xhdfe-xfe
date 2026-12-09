@@ -1,12 +1,32 @@
+// Link with src/reduced_schur_joint.cpp: rp::solve() dispatches to it (S1, 30nov2026).
 #include "reduced_schur_pcg_cuda_controller.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <new>
 #include <stdexcept>
 #include <vector>
 namespace rp=hdfe::reduced_pcg;
+// Package D, round 11 (24nov2026): E4 on the controller. While armed, the next
+// allocation of the process throws std::bad_alloc (the replaceable operator new
+// below; the aligned forms of the library do not come here). Armed only around
+// one call of solve(), from the main thread, before solve() starts a team.
+namespace inject{std::atomic<int> fail_next{0};}
+void* operator new(std::size_t s){
+    int armed=1;
+    if(inject::fail_next.compare_exchange_strong(armed,0))throw std::bad_alloc();
+    if(void* q=std::malloc(s?s:1))return q;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t s){return ::operator new(s);}
+void operator delete(void* q) noexcept{std::free(q);}
+void operator delete[](void* q) noexcept{std::free(q);}
+void operator delete(void* q,std::size_t) noexcept{std::free(q);}
+void operator delete[](void* q,std::size_t) noexcept{std::free(q);}
 struct CpuOperator {
     int calls=0,replacements=0;
     void prepare(const rp::internal::Geometry&,const rp::Config&,int,std::size_t){}
@@ -121,6 +141,32 @@ int main(){
             ++cases;
         }
         p.residuals=oa.data();
+    }
+    // E4 on the controller (round 11): a failure of solve()'s first reservation, the column
+    // reports allocated before its try, declines the attempt for memory: no exception leaves
+    // solve(), no iteration, no product, no registration. Before E4 the std::bad_alloc left it.
+    {
+        const int n=1024,k=3,cols=2;std::vector<std::vector<int>> codes(k,std::vector<int>(n));int levels[]={64,19,5};
+        std::vector<std::vector<double>> y(cols,std::vector<double>(n)),out(cols,std::vector<double>(n));
+        for(int i=0;i<n;++i){codes[0][i]=i/16;codes[1][i]=(i*7+i/13)%19;codes[2][i]=(i+i/11)%5;
+            for(int c=0;c<cols;++c)y[c][i]=std::sin(.11*i+.3*c)+.5*codes[0][i]-.1*codes[1][i];}
+        std::vector<const int*> ids(k);for(int j=0;j<k;++j)ids[j]=codes[j].data();
+        std::vector<const double*> in(cols);std::vector<double*> o(cols);for(int c=0;c<cols;++c){in[c]=y[c].data();o[c]=out[c].data();}
+        rp::Problem p;p.n=n;p.k=k;p.codes=ids.data();p.levels=levels;p.eliminated=0;p.cols=cols;p.columns=in.data();p.residuals=o.data();
+        rp::Config cfg;cfg.threads=4;cfg.blocks=16;cfg.chat_stop=1e-12;cfg.max_iter=400;
+        RecordingOperator rec;rp::Report r;bool threw=false;
+        inject::fail_next.store(1);
+        try{r=hdfe::reduced_cuda_controller::solve(p,cfg,rec);}catch(const std::bad_alloc&){threw=true;}
+        const bool consumed=inject::fail_next.load()==0;
+        inject::fail_next.store(0);
+        if(threw)throw std::runtime_error("E4: the failure of the first reservation left the controller's solve()");
+        if(!consumed||r.solved||r.decline!=rp::Decline::Memory||r.iterations!=0||rec.applies!=0||rec.pins!=0)
+            throw std::runtime_error("E4: the failure of the first reservation did not decline for memory before any work");
+        // The same problem without the injection: solved, as the reference of the injection.
+        CpuOperator op;auto clean=hdfe::reduced_cuda_controller::solve(p,cfg,op);
+        if(!clean.solved)throw std::runtime_error("E4: the problem of the injection is not solved without it");
+        ++cases;
+        std::cout<<"E4 controller: first reservation failed -> decline memory, iterations "<<r.iterations<<"\n";
     }
     std::cout<<"CUDA_CONTROLLER_CPU_PARITY_PASS "<<cases<<"\n";
 }

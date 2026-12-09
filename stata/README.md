@@ -57,6 +57,24 @@ repeated calls do not require a restart when the plugin binary is unchanged.
 
 For a more detailed local build checklist, see `BUILD_CUDA.md` in this folder.
 
+### Optional resident upload
+
+`xhdfeupload` captures selected numeric columns after you finish preparing the
+Stata frame. On Linux x86-64 with CUDA SM90, Stata's Python environment needs
+NumPy, CuPy and the CUDA libraries used by CuPy. The supplied SM90 library
+sits beside `xhdfe_rgpu_absorb.py`. From this directory, the resident
+absorption library and the optional native capture plugin can be built with
+the installed CUDA toolkit and CPython development headers:
+
+```bash
+bash tools/build-rgpu-absorb.sh
+bash tools/build-rgpu-binding.sh
+```
+
+The capture plugin uses the Python executable given to the build script, or
+`python3` by default. The Stata Python interface can capture and check the
+columns when its native bindings are unavailable.
+
 ## Install / use in Stata
 
 For a released online install from `xhdfe-xfe`, use the generated Stata
@@ -87,8 +105,14 @@ net install xhdfe, from("/path/to/xhdfe/stata") replace
 net install xfepout,   from("/path/to/xhdfe/stata") replace
 ```
 
-Alternatively, make sure this folder is on your Stata `adopath` (or copy
-`xhdfe.ado`, `xhdfe.sthlp`, and `xhdfe.plugin` to your personal ado folder).
+Alternatively, put this full folder on your Stata `adopath`. From the root
+of the private repository, a fresh Stata session can run the public-data
+upload example directly:
+
+```stata
+adopath ++ "`c(pwd)'/stata"
+do stata/xhdfe_example_upload.do
+```
 
 Example (reghdfe-style):
 

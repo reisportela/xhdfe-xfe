@@ -33,6 +33,10 @@
 #include "reduced_schur_pcg_cuda_layout.hpp"
 #include "reduced_schur_pcg_cuda_memory.hpp"
 #include "reduced_schur_pcg_cuda_controller.hpp"
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+#include "shadow_controller.hpp"
+#include "lockstep_controller.hpp"
+#endif
 namespace hdfe { namespace detail { namespace {
 namespace rp=hdfe::reduced_pcg;
 bool companion_enabled() {
@@ -54,6 +58,23 @@ bool chat_stop_switch() {
         return !(e != nullptr && e[0] == '0' && e[1] == '\0');
     }();
     return on;
+}
+
+// XHDFE_REDUCED_PCG_PREFETCH, as the CPU tier reads it (reduced_schur_pcg.cpp,
+// prefetch_cells_switch): "0" turns off the requests ahead, an integer from 1
+// to 4096 replaces the default distance, anything else keeps it. On this path
+// it reaches only the host's RHS and residual kernels (AheadHints, 1dec2026);
+// the bits do not depend on it. Read once per process.
+int prefetch_cells_switch(int fallback) {
+    static const int value = [] {
+        const char* e = std::getenv("XHDFE_REDUCED_PCG_PREFETCH");
+        if (e == nullptr || e[0] == '\0') return -1;
+        char* end = nullptr;
+        const long parsed = std::strtol(e, &end, 10);
+        if (end == e || *end != '\0' || parsed < 0 || parsed > 4096) return -1;
+        return static_cast<int>(parsed);
+    }();
+    return value >= 0 ? value : fallback;
 }
 
 // XHDFE_TEST_REDUCED_PCG_DECLINE: decline at a fixed stage (tests only);
@@ -155,10 +176,17 @@ int sorted_compact_codes(const int* src, int n, int* codes) {
 // the bitmap index of src/sparse_rank.hpp on the team when it fits its budget
 // (phase 1 of the Stata-path plan), and a sort of (id, row) pairs when it does
 // not or XHDFE_SPARSE_RANK=0. Deterministic, and independent of the team.
-CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team& team, int blocks) {
+// `presized`, when the caller sized it to n beforehand (on the team, beside the
+// other effects' vectors: see the caller), becomes the code vector instead of
+// a vector value-initialised here, in series.
+CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team& team, int blocks,
+                           std::vector<int>* presized = nullptr) {
     CompactCodes out;
     const int n = static_cast<int>(raw.size());
-    out.codes.resize(static_cast<std::size_t>(n));
+    if (presized != nullptr && presized->size() == static_cast<std::size_t>(n))
+        out.codes = std::move(*presized);
+    else
+        out.codes.resize(static_cast<std::size_t>(n));
     if (n == 0) return out;
     const int* src = raw.data();
     const int parts = std::max(1, std::min(blocks, n));
@@ -182,7 +210,16 @@ CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team&
     if (range > 0 && range <= 2LL * n) {
         const std::size_t size = static_cast<std::size_t>(range);
         std::unique_ptr<std::atomic<unsigned char>[]> seen(new std::atomic<unsigned char>[size]);
-        for (std::size_t i = 0; i < size; ++i) seen[i].store(0, std::memory_order_relaxed);
+        // The flags, the ranks and the remap over [min, max] in `parts` fixed
+        // ranges of ids on the team (30nov2026; serial before): the counts of
+        // the ranges, their prefix, then the ranks of each range in increasing
+        // order of the ids, the remap the serial loop formed.
+        const long long id_range = static_cast<long long>(size);
+        team.run(parts, [&](int b) {
+            const std::size_t g0 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b, parts));
+            const std::size_t g1 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b + 1, parts));
+            for (std::size_t i = g0; i < g1; ++i) seen[i].store(0, std::memory_order_relaxed);
+        });
         team.run(parts, [&](int b) {
             const int i0 = static_cast<int>(rp::internal::part_begin(n, b, parts));
             const int i1 = static_cast<int>(rp::internal::part_begin(n, b + 1, parts));
@@ -191,10 +228,25 @@ CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team&
                 if (flag.load(std::memory_order_relaxed) == 0) flag.store(1, std::memory_order_relaxed);
             }
         });
-        std::vector<int> remap(size, -1);
-        int next = 0;
-        for (std::size_t g = 0; g < size; ++g)
-            if (seen[g].load(std::memory_order_relaxed) != 0) remap[g] = next++;
+        std::unique_ptr<int[]> remap(new int[size]);
+        std::vector<int> first_rank(static_cast<std::size_t>(parts) + 1U, 0);
+        team.run(parts, [&](int b) {
+            const std::size_t g0 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b, parts));
+            const std::size_t g1 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b + 1, parts));
+            int present = 0;
+            for (std::size_t g = g0; g < g1; ++g) present += seen[g].load(std::memory_order_relaxed) != 0 ? 1 : 0;
+            first_rank[static_cast<std::size_t>(b) + 1U] = present;
+        });
+        for (int b = 0; b < parts; ++b)
+            first_rank[static_cast<std::size_t>(b) + 1U] += first_rank[static_cast<std::size_t>(b)];
+        team.run(parts, [&](int b) {
+            const std::size_t g0 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b, parts));
+            const std::size_t g1 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b + 1, parts));
+            int rank = first_rank[static_cast<std::size_t>(b)];
+            for (std::size_t g = g0; g < g1; ++g)
+                remap[g] = seen[g].load(std::memory_order_relaxed) != 0 ? rank++ : -1;
+        });
+        const int next = first_rank[static_cast<std::size_t>(parts)];
         team.run(parts, [&](int b) {
             const int i0 = static_cast<int>(rp::internal::part_begin(n, b, parts));
             const int i1 = static_cast<int>(rp::internal::part_begin(n, b + 1, parts));
@@ -861,6 +913,28 @@ void ReplacementCompare::compare(const rp::internal::Geometry& g, const rp::inte
     shadow_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
 }
 
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+enum class ResidentMode { Off, Lockstep, Device };
+struct ResidentRetry { const char* reason; };
+
+bool resident_test_flag(const char* name) noexcept {
+    const char* value = std::getenv(name);
+    return value && std::strcmp(value, "1") == 0;
+}
+
+ResidentMode resident_mode(const HdfeOptions& options) noexcept {
+    // 2.37.1: the fit's request (reducedpcgdevice(), reduced_pcg_device) decides; Default leaves the environment
+    // variable, whose "lockstep" value stays a diagnostic of the study.
+    if (options.reduced_pcg_device == ReducedPcgRequest::On) return ResidentMode::Device;
+    if (options.reduced_pcg_device == ReducedPcgRequest::Off) return ResidentMode::Off;
+    const char* value = std::getenv("XHDFE_READY_RESIDENT_TEST");
+    if (!value) return ResidentMode::Off;
+    if (std::strcmp(value, "lockstep") == 0) return ResidentMode::Lockstep;
+    if (std::strcmp(value, "device") == 0) return ResidentMode::Device;
+    return ResidentMode::Off;
+}
+
+#endif
 struct GpuIterativeOperator {
     using Clock = std::chrono::steady_clock;
     std::unique_ptr<reduced_cuda::Operator> op;
@@ -877,6 +951,35 @@ struct GpuIterativeOperator {
     // size, which the host admission counts, is package 2's. The counts, the timers and
     // the qualification's state live in the attempt's TierClocks.
     bool replacement_in_force=false,compare=false,fail_at_replacement=false;
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+    ResidentMode resident_mode = ResidentMode::Off;
+    resident_test::Residence resident_trace{};
+    resident_test::Residence& residence() noexcept { return resident_trace; }
+    void test_late_refusal(int iteration) const {
+        if (iteration == 0 && resident_test_flag("XHDFE_TEST_READY_RESIDENT_LATE"))
+            throw ResidentRetry{"late"};
+    }
+    reduced_cuda::Operator& op_for_shadow() const {
+        if (!op) throw reduced_cuda::Error(reduced_cuda::ErrorKind::Unavailable, "CUDA resident test: empty operator");
+        return *op;
+    }
+    bool used_residence() const noexcept {
+        return resident_mode != ResidentMode::Off && resident_trace.search_calls > 0;
+    }
+    void resident_receipt() const {
+        if (resident_mode == ResidentMode::Off) return;
+        const auto& s = resident_trace;
+        std::fprintf(stderr,
+                     "xhdfe resident_test event=accepted mode=%s device_resident=1 search=%d replacement=%d "
+                     "partial_transfers=%d formed_passes=%d compared_stages=%zu compared_partials=%zu audit_d2h=%zu "
+                     "seed_h2d=%zu partial_d2h=%zu formed_d2h=%zu final_d2h=%zu extra_device_bytes=%zu "
+                     "upload_ms=%.6f wait_partials_ms=%.6f cpu_fold_ms=%.6f formed_ms=%.6f final_ms=%.6f\n",
+                     resident_mode == ResidentMode::Lockstep ? "lockstep" : "device", s.search_calls, s.replacement_calls,
+                     s.partial_downloads, s.formed_downloads, s.compared_stages, s.compared_partials, s.audit_bytes,
+                     s.seed_bytes, s.partial_bytes, s.formed_bytes, s.final_bytes, s.extra_device_bytes,
+                     s.setup_ms, s.wait_partials_ms, s.fold_ms, s.formed_ms, s.final_ms);
+    }
+#endif
     static double since_seconds(Clock::time_point t0) {return std::chrono::duration<double>(Clock::now()-t0).count();}
     void prepare(const rp::internal::Geometry& g,const rp::Config& cfg,int lanes,std::size_t cpu_bytes) {
         host_budget=cfg.memory_budget;device_budget=cfg.memory_budget;
@@ -884,6 +987,11 @@ struct GpuIterativeOperator {
         host_cpu_peak=reduced_cuda::host_sum({cpu_bytes,adapter_bytes,state_bytes});
         if(host_cpu_peak>host_budget)
             throw reduced_cuda::Error(reduced_cuda::ErrorKind::Memory,"CUDA reduced tier: host reserved budget");
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+        if (resident_mode != ResidentMode::Off &&
+            (g.C_op == 0 || resident_test_flag("XHDFE_TEST_READY_RESIDENT_BUDGET")))
+            throw ResidentRetry{g.C_op == 0 ? "scope" : "budget"};
+#endif
         if(g.C_op==0)return;
         host_geometry_bytes=reduced_cuda::geometry_resident_bytes(g);
         if(clocks)clocks->view_from=TierClocks::Clock::now();
@@ -894,7 +1002,20 @@ struct GpuIterativeOperator {
         // 3-lite only under D10 (config.chat_stop > 0); with it, or with the qualification
         // mode, the one registration covers x, r, p and q (four slices instead of two).
         replacement_in_force=replacement_switch()&&cfg.chat_stop>0.0;
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+        o.registered_slices=resident_mode == ResidentMode::Device ? 0 : (replacement_in_force||compare)?4:2;
+        if (resident_mode != ResidentMode::Off) {
+            const std::size_t m = static_cast<std::size_t>(g.m);
+            const std::size_t units = (m + rp::internal::kVectorUnit - 1) / rp::internal::kVectorUnit;
+            const auto partial_bytes = reduced_cuda::checked_mul(units, 5 * lanes * sizeof(double));
+            const auto audit = resident_mode == ResidentMode::Lockstep ? reduced_cuda::checked_mul(m, 4 * lanes * sizeof(double)) : 0;
+            host_cpu_peak=reduced_cuda::host_sum({host_cpu_peak, partial_bytes, audit});
+            if (host_cpu_peak>host_budget)
+                throw ResidentRetry{"host_budget"};
+        }
+#else
         o.registered_slices=(replacement_in_force||compare)?4:2;
+#endif
         if(compare)clocks->qualification->prepare(cfg,lanes);
         // The set-up's host structures are admitted with the geometry resident.
         o.host_budget=host_budget;
@@ -904,6 +1025,18 @@ struct GpuIterativeOperator {
         o.run=[&team](int parts,const std::function<void(int)>& body){team.run(parts,body);};
         if(clocks)clocks->operator_from=TierClocks::Clock::now();
         op=std::make_unique<reduced_cuda::Operator>(view,o,&admission);
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+        if (resident_mode != ResidentMode::Off) {
+            const std::size_t m = static_cast<std::size_t>(g.m);
+            const std::size_t units = (m + rp::internal::kVectorUnit - 1) / rp::internal::kVectorUnit;
+            const auto required = reduced_cuda::checked_mul((5 * lanes + 2) * m + 5 * lanes * units, sizeof(double));
+            std::size_t free_device = 0, total_device = 0;
+            if (cudaMemGetInfo(&free_device, &total_device) != cudaSuccess ||
+                admission.allocated_iteration > device_budget ||
+                required > std::min(free_device, device_budget - admission.allocated_iteration))
+                throw ResidentRetry{"device_budget"};
+        }
+#endif
         if(clocks)clocks->operator_to=TierClocks::Clock::now();
         host_layout_peak=admission.host_setup_real;
         host_peak_bound=reduced_cuda::host_phase_peak(cpu_bytes,host_geometry_bytes,host_layout_peak,adapter_bytes,state_bytes);
@@ -918,7 +1051,11 @@ struct GpuIterativeOperator {
         if(compare&&op)clocks->qualification->begin_group(width);
     }
     void pin_host(double* begin,std::size_t count){
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+        if(!op || resident_mode == ResidentMode::Device)return;
+#else
         if(!op)return;
+#endif
         op->register_host(begin,count);
         if(clocks)clocks->registered_doubles=count;
     }
@@ -1043,6 +1180,11 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
     gpu_operator.test_failure = injected_failure();
     gpu_operator.compare = compare;
     gpu_operator.fail_at_replacement = injected_replacement_failure();
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+    gpu_operator.resident_mode = resident_mode(options);
+    gpu_operator.residence().timing = trace > 0;
+    gpu_operator.residence().lockstep = gpu_operator.resident_mode == ResidentMode::Lockstep;
+#endif
     gpu_operator.adapter_bytes = static_cast<std::size_t>(n) * (4U * k + 8U * cols) +
         static_cast<std::size_t>(k) * (sizeof(CompactCodes) + sizeof(int) + sizeof(void*)) +
         static_cast<std::size_t>(cols) * 2U * sizeof(void*);
@@ -1289,8 +1431,28 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
         auto t0 = std::chrono::steady_clock::now();
         std::vector<CompactCodes> compact(static_cast<std::size_t>(k));
         std::vector<const int*> code_ptrs(static_cast<std::size_t>(k));
+        // Every effect's code vector sized at once, one per worker (30nov2026):
+        // std::vector value-initialises in series, and on fresh pages that was
+        // most of this phase on long panels (0.34-0.41 s of each effect's
+        // 0.41-0.51 s at 173 M rows). The codes are formed as before. Team::run
+        // does not carry exceptions out of its region: a failed allocation is
+        // marked there and thrown here, where it was thrown before.
+        std::vector<std::vector<int>> presized(static_cast<std::size_t>(k));
+        {
+            std::vector<char> failed(static_cast<std::size_t>(k), 0);
+            team.run(k, [&](int b) {
+                try {
+                    presized[static_cast<std::size_t>(b)].resize(
+                        static_cast<std::size_t>(fes[static_cast<std::size_t>(b)].size()));
+                } catch (...) {
+                    failed[static_cast<std::size_t>(b)] = 1;
+                }
+            });
+            if (std::find(failed.begin(), failed.end(), 1) != failed.end()) throw std::bad_alloc();
+        }
         for (int b = 0; b < k; ++b) {
-            compact[static_cast<std::size_t>(b)] = compact_codes(fes[static_cast<std::size_t>(b)], team, blocks);
+            compact[static_cast<std::size_t>(b)] =
+                compact_codes(fes[static_cast<std::size_t>(b)], team, blocks, &presized[static_cast<std::size_t>(b)]);
             levels[static_cast<std::size_t>(b)] = compact[static_cast<std::size_t>(b)].levels;
             code_ptrs[static_cast<std::size_t>(b)] = compact[static_cast<std::size_t>(b)].codes.data();
         }
@@ -1332,6 +1494,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
         config.trigger = accept_trigger;
         config.companion = companion_enabled();
         config.chat_stop = chat_stop;
+        config.prefetch_cells = prefetch_cells_switch(config.prefetch_cells);
         config.max_iter = std::max(1, std::min(1500, options.max_iter));
         // The columns and the identifiers of the fit (rp::admission_budget).
         config.memory_budget = rp::admission_budget(n, cols, k);
@@ -1348,13 +1511,82 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
         }
 
         stamp(tier_clocks.solve_from);
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+        auto* solve_trace = trace > 0 ? &tier_clocks.solve : nullptr;
+        int resident_team = 1, resident_workers = 1;
+        const auto published = [&] {
+            report = hdfe::reduced_cuda_controller::solve(problem, config, gpu_operator, solve_trace);
+        };
+        const auto restore = [&](const char* why) {
+            std::fprintf(stderr, "xhdfe resident_dispatch event=published reason=%s discarded_search=%d\n",
+                         why, gpu_operator.residence().search_calls);
+            gpu_operator.release();
+            gpu_operator.saved = {};
+            gpu_operator.admission = {};
+            gpu_operator.resident_mode = ResidentMode::Off;
+            gpu_operator.residence() = {};
+            tier_clocks.products = {};
+            published();
+        };
+        if (gpu_operator.resident_mode == ResidentMode::Off) {
+            published();
+        } else if (k != 3 || cols != 5 || eliminated != 0 || !(config.chat_stop > 0.0) || !replacement_switch() || compare ||
+                   gpu_operator.test_failure != reduced_cuda::TestFailure::None || gpu_operator.fail_at_replacement || stage) {
+            restore("scope");
+        } else {
+            const char* retry = nullptr;
+            try {
+                ParallelWorkObserver experiment;
+                rp::Config alternate = config;
+                alternate.hooks.context = &experiment;
+                if (gpu_operator.resident_mode == ResidentMode::Lockstep)
+                    report = hdfe::ready_resident_lockstep::solve(problem, alternate, gpu_operator, solve_trace);
+                else
+                    report = hdfe::ready_resident_shadow::solve(problem, alternate, gpu_operator, solve_trace);
+                const auto count = gpu_operator.residence().search_calls + gpu_operator.residence().replacement_calls;
+                const bool lockstep = gpu_operator.resident_mode == ResidentMode::Lockstep;
+                if (!report.solved) retry = rp::decline_name(report.decline);
+                else if (!gpu_operator.used_residence()) retry = "no_gpu_work";
+                else if (gpu_operator.statistics().calls != (lockstep ? count : 0)) retry = "unexpected_host_calls";
+                else {
+                    resident_team = experiment.max_team_size();
+                    resident_workers = experiment.active_workers();
+                }
+            } catch (const ResidentRetry& signal) {
+                retry = signal.reason;
+            } catch (const std::bad_alloc&) {
+                retry = "memory";
+            } catch (const std::length_error&) {
+                retry = "resident_budget";
+            } catch (const resident_test::Mismatch&) {
+                retry = "resident_mismatch";
+            } catch (const reduced_cuda::Error& error) {
+                if (error.kind() == reduced_cuda::ErrorKind::Fatal) throw;
+                retry = decline_reason(error.kind());
+            }
+            if (retry) restore(retry);
+        }
+#else
         report = hdfe::reduced_cuda_controller::solve(problem, config, gpu_operator,
                                                       trace > 0 ? &tier_clocks.solve : nullptr);
+#endif
         stamp(tier_clocks.solve_to);
         gpu_operator.release();
         stamp(tier_clocks.released);
         if (!report.solved) return decline(rp::decline_name(report.decline), -1.0);
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+        if (gpu_operator.resident_mode == ResidentMode::Off) {
+            if (gpu_operator.statistics().calls == 0) return decline("no_gpu_work", -1.0);
+        } else {
+            const auto count = gpu_operator.residence().search_calls + gpu_operator.residence().replacement_calls;
+            const bool lockstep = gpu_operator.resident_mode == ResidentMode::Lockstep;
+            if (!gpu_operator.used_residence()) return decline("resident_no_gpu_work", -1.0);
+            if (gpu_operator.statistics().calls != (lockstep ? count : 0))
+                return decline("resident_host_calls", -1.0);
+        }
+#else
         if (gpu_operator.statistics().calls == 0) return decline("no_gpu_work", -1.0);
+#endif
         if (qualification && qualification->divergent) return decline("replacement_divergence", -1.0);
         if (stage == 3) return decline("forced", -1.0);
 
@@ -1390,8 +1622,13 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
         // The attempt's team as it stands at the decision, before the
         // trace-only work below; published last, to the fit through
         // reduced_pcg_fold_observation.
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+        const int decided_team = std::max(observer.max_team_size(), resident_team);
+        const int decided_workers = std::max(observer.active_workers(), resident_workers);
+#else
         const int decided_team = observer.max_team_size();
         const int decided_workers = observer.active_workers();
+#endif
         std::vector<double> per_column;
         if (trace >= 2) {
             // The unchanged certificate on each column alone, after the decision.
@@ -1414,6 +1651,9 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
         fields.precision(10);
         fields << "status=accepted reason=none iterations=" << report.iterations << " rel=" << rel;
         finish(fields.str());
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+        gpu_operator.resident_receipt();
+#endif
         // Nothing below can throw: the publication and the accepted outcome
         // come last, so that a failure above is a decline with nothing published.
         reduced_pcg_record_cuda_observation(decided_team, decided_workers);
@@ -1428,6 +1668,12 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
             outcome->iterations = report.iterations;
         }
         return result;
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+    } catch (const resident_test::Mismatch& error) {
+        gpu_operator.release();
+        std::fprintf(stderr, "xhdfe resident_test event=mismatch %s\n", error.what());
+        return decline("resident_mismatch", -1.0);
+#endif
     } catch (const reduced_cuda::Error& error) {
         gpu_operator.release();
         if (error.kind() == reduced_cuda::ErrorKind::Fatal) throw;

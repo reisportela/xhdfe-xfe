@@ -1229,7 +1229,7 @@ long long parallel_read_min_values() {
 // pass, so the pages sit where the serial reader places them (2.34.2). Off: the
 // readers touch the pages first. The built-in value, one place, read by the code
 // and by the tests; changing it is a one-line edit here plus the documentation.
-constexpr bool kParallelReadPretouchBuiltIn = true;
+constexpr bool kParallelReadPretouchBuiltIn = false;  // 2.37.0 (30nov2026): the readers touch first by default
 
 // The process value: XHDFE_PARALLEL_READ_PRETOUCH exactly 1 (on) or exactly 0
 // (off), otherwise the built-in value. Read once per process. `source` receives
@@ -1969,6 +1969,31 @@ bool read_wide_id_pairs_parallel(const ObservationMap& obs, int var_idx,
 // the team, true, or false with `codes` to be discarded and the column reader
 // to run. `parallel_pass_done`: read_inputs_parallel itself succeeded (a
 // success of the serial fused pass does not qualify). Never throws.
+// The ids of an absorbed effect for a cluster dimension that is that effect
+// (cluster_fe_map), copied by blocks on the team of the read passes (30nov2026):
+// the copy constructor of Eigen::VectorXi wrote, and so first touched, the n
+// ints in series (0.39 s at 173 M rows). The same ints; a serial copy where the
+// read plan gives no team.
+Eigen::VectorXi copy_ids_on_read_team(const ParallelReadPlan& plan, const Eigen::VectorXi& src) {
+    const long long n = static_cast<long long>(src.size());
+    const long long blocks = (n + kParallelReadBlockRows - 1) / kParallelReadBlockRows;
+    int core_threads = 0;
+    const int team = n > 0 ? parallel_read_team(plan, n, blocks, core_threads) : 1;
+    if (team <= 1) return src;
+    Eigen::VectorXi dst(src.size());  // uninitialised; allocated before the region
+    const int* from = src.data();
+    int* to = dst.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(team)
+#endif
+    for (long long b = 0; b < blocks; ++b) {
+        const long long lo = b * kParallelReadBlockRows;
+        const long long count = std::min<long long>(n - lo, kParallelReadBlockRows);
+        std::memcpy(to + lo, from + lo, static_cast<std::size_t>(count) * sizeof(int));
+    }
+    return dst;
+}
+
 bool read_wide_id_on_team(ParallelReadPlan& plan, bool parallel_pass_done,
                           const ObservationMap& obs, int var_idx, bool validate_individual,
                           const char* what, Eigen::VectorXi& codes) {
@@ -2118,8 +2143,9 @@ void maybe_save_local(const std::optional<std::string>& name, const std::string&
 }
 
 struct SlopeSolverOutputs {
-    std::optional<std::string> request, source, used, status, reason;
+    std::optional<std::string> request, source, used, status, reason, tried;
     std::optional<std::string> discarded_iters, scores_used, csr_owner_used;
+    std::optional<std::string> network_iters, trigger_phase, trigger_iter, trigger_phase_iter;
 
     explicit SlopeSolverOutputs(const ParsedArgs& args)
         : request(args.get_optional("m_slope_solver_request")),
@@ -2127,9 +2153,14 @@ struct SlopeSolverOutputs {
           used(args.get_optional("m_slope_solver_used")),
           status(args.get_optional("m_slope_solver_status")),
           reason(args.get_optional("m_slope_solver_reason")),
+          tried(args.get_optional("m_slope_solver_tried")),
           discarded_iters(args.get_optional("s_slope_solver_discarded_iters")),
           scores_used(args.get_optional("s_slope_solver_scores_used")),
-          csr_owner_used(args.get_optional("s_slope_solver_csr_owner_used")) {}
+          csr_owner_used(args.get_optional("s_slope_solver_csr_owner_used")),
+          network_iters(args.get_optional("s_slope_solver_network_iters")),
+          trigger_phase(args.get_optional("s_slope_solver_trigger_phase")),
+          trigger_iter(args.get_optional("s_slope_solver_trigger_iter")),
+          trigger_phase_iter(args.get_optional("s_slope_solver_trigger_phase_iter")) {}
 
     void save(const HdfeRegressorV11& reg) const {
         const auto& result = reg.slope_solver_diagnostics();
@@ -2138,9 +2169,14 @@ struct SlopeSolverOutputs {
         maybe_save_local(used, hdfe::slope_solver_request_name(result.used));
         maybe_save_local(status, hdfe::slope_solver_status_name(result.status));
         maybe_save_local(reason, result.reason);
+        maybe_save_local(tried, hdfe::slope_solver_request_name(result.tried));
         maybe_save_scalar(discarded_iters, static_cast<double>(result.discarded_iters));
         maybe_save_scalar(scores_used, result.scores_used ? 1.0 : 0.0);
         maybe_save_scalar(csr_owner_used, result.csr_owner_used ? 1.0 : 0.0);
+        maybe_save_scalar(network_iters, static_cast<double>(result.network_iters));
+        maybe_save_scalar(trigger_phase, static_cast<double>(result.trigger_phase));
+        maybe_save_scalar(trigger_iter, static_cast<double>(result.trigger_iter));
+        maybe_save_scalar(trigger_phase_iter, static_cast<double>(result.trigger_phase_iter));
     }
 };
 
@@ -3662,6 +3698,67 @@ STDLL stata_call(int argc, char* argv[]) {
                 throw_with_prefix("xhdfe plugin: ", "reduced_pcg_cuda must be on or off");
             }
         }
+        // S1 (30nov2026): the joint factor of the CPU tier for this fit: the ado passes
+        // reduced_pcg_joint only when reducedpcgjoint() or the Stata global
+        // XHDFE_REDUCED_PCG_JOINT decided; otherwise the process value (the environment
+        // variable, else on) applies. Inert unless the CPU tier takes the fit.
+        if (auto val = args.get_optional("reduced_pcg_joint")) {
+            if (*val == "on") {
+                opts.reduced_pcg_joint = hdfe::ReducedPcgRequest::On;
+            } else if (*val == "off") {
+                opts.reduced_pcg_joint = hdfe::ReducedPcgRequest::Off;
+            } else {
+                throw_with_prefix("xhdfe plugin: ", "reduced_pcg_joint must be on or off");
+            }
+        }
+        // The short effect apart from the cells in the CPU tier for this fit
+        // (experimental, 30nov2026): the ado passes reduced_pcg_split only when
+        // reducedpcgsplit() or the Stata global XHDFE_REDUCED_PCG_SPLIT decided;
+        // otherwise the process default (the environment variable, else off) applies.
+        if (auto val = args.get_optional("reduced_pcg_split")) {
+            if (*val == "on") {
+                opts.reduced_pcg_split = hdfe::ReducedPcgRequest::On;
+            } else if (*val == "off") {
+                opts.reduced_pcg_split = hdfe::ReducedPcgRequest::Off;
+            } else {
+                throw_with_prefix("xhdfe plugin: ", "reduced_pcg_split must be on or off");
+            }
+        }
+
+        // 2.37.1: the device PCG controller of the CUDA tier and the tiled normal equations for
+        // this fit; the ado passes reduced_pcg_device / tiled_normal only when reducedpcgdevice() /
+        // tilednormal() or the Stata globals XHDFE_READY_RESIDENT_TEST / XHDFE_ORIGINAL_NORMAL_TILED
+        // decided; otherwise the environment variables (else off) apply.
+        if (auto val = args.get_optional("reduced_pcg_device")) {
+            if (*val == "on") {
+                opts.reduced_pcg_device = hdfe::ReducedPcgRequest::On;
+            } else if (*val == "off") {
+                opts.reduced_pcg_device = hdfe::ReducedPcgRequest::Off;
+            } else {
+                throw_with_prefix("xhdfe plugin: ", "reduced_pcg_device must be on or off");
+            }
+        }
+        if (auto val = args.get_optional("tiled_normal")) {
+            if (*val == "on") {
+                opts.tiled_normal = hdfe::ReducedPcgRequest::On;
+            } else if (*val == "off") {
+                opts.tiled_normal = hdfe::ReducedPcgRequest::Off;
+            } else {
+                throw_with_prefix("xhdfe plugin: ", "tiled_normal must be on or off");
+            }
+        }
+        // 2.38.1: the acceptance of a stalled CG stage's iterate in the CUDA heterogeneous-slope continuation for
+        // this fit; the ado passes slope_cg_accept only when slopecgaccept() or the Stata global
+        // XHDFE_SLOPE_CG_ACCEPT decided; otherwise the environment variable XHDFE_CUDA_SLOPE_CG_ACCEPT (0 off), else on.
+        if (auto val = args.get_optional("slope_cg_accept")) {
+            if (*val == "on") {
+                opts.cuda_slope_cg_accept = hdfe::ReducedPcgRequest::On;
+            } else if (*val == "off") {
+                opts.cuda_slope_cg_accept = hdfe::ReducedPcgRequest::Off;
+            } else {
+                throw_with_prefix("xhdfe plugin: ", "slope_cg_accept must be on or off");
+            }
+        }
         // Package D (23nov2026): the finer blocks of the tier's segment pass for
         // this fit; the ado passes reduced_pcg_fine only when reducedpcgfine() or
         // the Stata global XHDFE_REDUCED_PCG_APPLY_FINE decided; otherwise the
@@ -3677,7 +3774,7 @@ STDLL stata_call(int argc, char* argv[]) {
         }
         if (auto val = args.get_optional("slope_solver")) {
             if (!hdfe::parse_slope_solver_request(*val, opts.slope_solver)) {
-                throw_with_prefix("xhdfe plugin: ", "slope_solver must be off, schur, network or direct");
+                throw_with_prefix("xhdfe plugin: ", "slope_solver must be off, schur, network, direct or auto");
             }
             if (auto global = args.get_optional("slope_solver_from_global")) {
                 opts.slope_solver_from_global = parse_bool(*global, "slope_solver_from_global");
@@ -4319,7 +4416,7 @@ STDLL stata_call(int argc, char* argv[]) {
                         throw_with_prefix("xhdfe plugin: ",
                                           "cluster_fe_map entry out of range");
                     }
-                    c.push_back(fes[static_cast<std::size_t>(mapped_fe)]);
+                    c.push_back(copy_ids_on_read_team(parallel_read, fes[static_cast<std::size_t>(mapped_fe)]));
                     continue;
                 }
                 const int var_idx = idx_clust_start + d;
@@ -4613,6 +4710,7 @@ STDLL stata_call(int argc, char* argv[]) {
                 }
 
                 // Verify group-constant requirements (same checks as the C++ backend).
+                const bool frequency_weights = opts.weights_are_frequencies;
                 for (int i = 0; i < n; ++i) {
                     const int g = group_index[static_cast<std::size_t>(i)];
                     const int r = rep_row[static_cast<std::size_t>(g)];
@@ -4624,8 +4722,19 @@ STDLL stata_call(int argc, char* argv[]) {
                             throw_with_prefix("xhdfe plugin: ", "X is not constant within group()");
                         }
                     }
-                    if (weights && !approx_equal((*weights)(i), (*weights)(r))) {
-                        throw_with_prefix("xhdfe plugin: ", "weights are not constant within group()");
+                    if (weights) {
+                        const double w = (*weights)(i);
+                        const double reference = (*weights)(r);
+                        // Validate each frequency before copying the group representatives.
+                        if (frequency_weights &&
+                            (!hdfe::detail::ieee_finite(w) || w <= 0.0 || w >= 0x1p63 ||
+                             std::floor(w) != w)) {
+                            throw_with_prefix("xhdfe plugin: ",
+                                "Frequency weights must be positive integers representable as int64");
+                        }
+                        if (frequency_weights ? w != reference : !approx_equal(w, reference)) {
+                            throw_with_prefix("xhdfe plugin: ", "weights are not constant within group()");
+                        }
                     }
                     if (clusters) {
                         for (const auto& cvec : *clusters) {

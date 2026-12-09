@@ -148,7 +148,7 @@
 #'
 #' @references
 #' Portela, Miguel, and Tiago Tavares. 2026. "xhdfe: High-dimensional fixed
-#' effects regression via a C++ backend." Version 2.35.1.
+#' effects regression via a C++ backend." Version 2.41.0.
 #' \url{https://github.com/reisportela/xhdfe-xfe}
 #'
 #' Cornelissen, Thomas. 2008. "The Stata command felsdvreg to fit a linear
@@ -629,8 +629,8 @@ NULL
 #'   effects. The \code{reduced_pcg_*} result fields report what happened;
 #'   \code{reduced_pcg = FALSE} turns the tier off for a fit, and
 #'   \code{XHDFE_REDUCED_PCG=0} for the process. The one exception to the
-#'   condition of no CUDA request is the tier's experimental CUDA variant,
-#'   off by default (see \code{reduced_pcg_cuda}). \code{xhdfe_demean()}
+#'   condition of no CUDA request is the tier's CUDA variant, on by default
+#'   since 2.37.0 (see \code{reduced_pcg_cuda}). \code{xhdfe_demean()}
 #'   and the internal fits of the AKM and Gelbach functions never enter it.
 #'   The design follows \code{fereg} 0.6.0 (Schmieder 2026); see the
 #'   Acknowledgements of \code{\link{xhdfe-package}}.
@@ -781,13 +781,13 @@ NULL
 #' @param weighted_cpu_route Logical scalar, default \code{FALSE}. With
 #'   \code{TRUE}, request CPU for eligible weighted CUDA fits and report
 #'   \code{gpu_status_code} 7. See \emph{GPU backends}.
-#' @param reduced_pcg_cuda the experimental CUDA variant of the reduced-system
+#' @param reduced_pcg_cuda the CUDA variant (on by default since 2.37.0) of the reduced-system
 #'   tier for this fit, which acts only on a fit on CUDA (\code{backend =
 #'   "cuda"}, or \code{"default"} with \code{XHDFE_GPU_BACKEND=cuda}):
 #'   \code{TRUE} requests it, \code{FALSE} does not, \code{NULL} (default) the
 #'   process default, which is the environment variable
-#'   \code{XHDFE_REDUCED_PCG_CUDA} (read once per process; \code{1} requests
-#'   it) and otherwise off. A \code{"reghdfe-comparable"} fit that meets the
+#'   \code{XHDFE_REDUCED_PCG_CUDA} (read once per process; \code{0} keeps it off,
+#'   \code{1} requests it) and otherwise on. A \code{"reghdfe-comparable"} fit that meets the
 #'   tier's other conditions and uses no mobility profile, absorption cache or
 #'   FE-structure cache then attempts the tier with the products of the
 #'   reduced system computed on the GPU; the recurrence, the stopping rule,
@@ -842,12 +842,20 @@ NULL
 #'   Enable the reduced-system tier and use automatic absorption and convergence
 #'   in Comparable mode without saved effects or a saved group variable. Turn off
 #'   the absorption cache, FE-structure cache and mobility profile for these fits.
-#'   CUDA also requires \code{reduced_pcg_cuda = TRUE} or its environment default.
+#'   On CUDA it also needs the tier's CUDA variant, on by default since 2.37.0
+#'   (\code{reduced_pcg_cuda = FALSE} turns it off).
 #'   \code{"off"} disables the solver and both
 #'   helpers. \code{NULL} follows the per-fit environment switches
 #'   \code{XHDFE_EXPERIMENT_SLOPE_DIRECT},
 #'   \code{XHDFE_EXPERIMENT_SLOPE_NETWORK}, \code{XHDFE_EXPERIMENT_SLOPE_SCHUR}
 #'   in that order, each with value \code{1}, otherwise off.
+#'   \code{"auto"} (CPU; three fixed effects and one slope with its intercept)
+#'   starts with the standard absorber and makes at most one \code{"schur"}
+#'   attempt when a trigger read between its iterations predicts a long run; a
+#'   declined attempt leaves the absorber and its \code{maxiter} budget as they
+#'   were, an accepted one is published as \code{"schur"} would publish it. The
+#'   \code{slope_solver_tried}, \code{slope_solver_network_iters} and
+#'   \code{slope_solver_trigger_*} result fields report the attempt.
 #' @param slope_scores optional logical for eligible two-way cluster score
 #'   reuse, when the partitions match the ordinary effects. \code{NULL}
 #'   enables it with an explicit solver mode, or follows
@@ -1236,9 +1244,10 @@ NULL
 #'     version are not read, and while it is off, entries written with it on
 #'     are not read.}
 #'   \item{\code{XHDFE_REDUCED_PCG_CUDA}}{the process default of the
-#'     experimental CUDA variant of the tier (see \code{reduced_pcg_cuda}):
-#'     \code{1}, set before the first fit of the R session, requests it for
-#'     every CUDA fit that leaves \code{reduced_pcg_cuda = NULL}; it is read
+#'     CUDA variant of the tier (see \code{reduced_pcg_cuda}; on by default since
+#'     2.37.0): \code{0}, set before the first fit of the R session, keeps it off
+#'     and \code{1} requests it for every CUDA fit that leaves
+#'     \code{reduced_pcg_cuda = NULL}; it is read
 #'     once per process. The argument \code{reduced_pcg_cuda} overrides it fit
 #'     by fit.}
 #'   \item{\code{XHDFE_REDUCED_PCG_TRACE}}{\code{1} writes the tier's plan and
@@ -1529,12 +1538,22 @@ NULL
 #'     \code{slope_solver_status}, \code{slope_solver_reason},
 #'     \code{slope_solver_used}}{effective request, origin, outcome, reason and
 #'     mode of the published slope solver (\code{"none"} when unused). The
-#'     status is \code{"off"}, \code{"ineligible"}, \code{"declined"} or
-#'     \code{"accepted"}.}
+#'     status is \code{"off"}, \code{"ineligible"}, \code{"declined"},
+#'     \code{"accepted"} or, for an eligible \code{"auto"} request whose trigger
+#'     never fired, \code{"not_triggered"}.}
 #'   \item{\code{slope_solver_discarded_iters}, \code{slope_solver_scores_used},
-#'     \code{slope_solver_csr_owner_used}}{discarded iterations, whether the
-#'     published inference used the scores, and whether the owner assembly
-#'     ran successfully (including before a subsequent solver decline).}
+#'     \code{slope_solver_csr_owner_used}}{discarded iterations (under
+#'     \code{"auto"}, the absorber's iterations before an accepted attempt),
+#'     whether the published inference used the scores, and whether the owner
+#'     assembly ran successfully (including before a subsequent solver decline).}
+#'   \item{\code{slope_solver_tried}, \code{slope_solver_network_iters}}{mode and
+#'     iterations of the solver attempt made, accepted or declined
+#'     (\code{"none"} and 0 without an attempt).}
+#'   \item{\code{slope_solver_trigger_phase}, \code{slope_solver_trigger_iter},
+#'     \code{slope_solver_trigger_phase_iter}}{for \code{"auto"}: the phase of the
+#'     attempt (1 the primary solve, 2 and above its refinement stages; 0 when the
+#'     trigger did not fire) and the iterations of the fit and of that phase at
+#'     the attempt.}
 #'   \item{\code{threads_requested}, \code{threads_effective}}{raw request
 #'     (0 means auto) and the request after runtime/automatic limits.}
 #'   \item{\code{threads_used}}{largest OpenMP team observed executing a real
@@ -1642,7 +1661,7 @@ NULL
 #'
 #' @references
 #' Portela, Miguel, and Tiago Tavares. 2026. "xhdfe: High-dimensional fixed
-#' effects regression via a C++ backend." Version 2.35.1.
+#' effects regression via a C++ backend." Version 2.41.0.
 #' \url{https://github.com/reisportela/xhdfe-xfe}
 #'
 #' Correia, Sergio. 2016. "reghdfe: Estimating linear models with multi-way
@@ -1930,13 +1949,13 @@ NULL
 #' @param reduced_pcg \code{NULL} (default), \code{TRUE} or \code{FALSE}: the
 #'   reduced-system tier for this fit; see \code{\link{xhdfe}}.
 #' @param reduced_pcg_cuda \code{NULL} (default), \code{TRUE} or \code{FALSE}:
-#'   the experimental CUDA variant of that tier for this fit, on CUDA fits
-#'   only; see \code{\link{xhdfe}}.
+#'   the CUDA variant of that tier for this fit, on CUDA fits only; see
+#'   \code{\link{xhdfe}}.
 #' @param reduced_pcg_apply_fine \code{NULL} (default), \code{"auto"} or an
 #'   integer from 1 to 8: the finer blocks of that tier's segment pass for this
 #'   fit; see \code{\link{xhdfe}}.
 #' @param slope_solver \code{NULL}, \code{"off"}, \code{"schur"},
-#'   \code{"network"} or \code{"direct"}; see \code{\link{xhdfe}}.
+#'   \code{"network"}, \code{"direct"} or \code{"auto"}; see \code{\link{xhdfe}}.
 #' @param slope_scores optional logical for cluster score reuse;
 #'   see \code{\link{xhdfe}}.
 #' @param slope_csr_owner optional logical for parallel sparse assembly;

@@ -1,11 +1,12 @@
-v 2.35.1
+v 2.41.0
 d xhdfe: High-dimensional fixed effects regression via a C++ plugin
 d
 d Installs xhdfe and its companion commands (xfepout, xhdfeakm, xhdfeconnected,
-d xhdfegelbach, xhdfegpu) plus platform-specific plugin binaries.
+d xhdfegelbach, xhdfegpu, xhdfeupload) with native plugin binaries.
 d If a bundled plugin is not compatible with your platform, build it from source in the repo:
 d   `bash stata/tools/build-plugin.sh`
-d Use net get xhdfe to copy the two example do-files to your working directory.
+d Use net get xhdfe to copy the example do-files to your working directory.
+d Optional Stata frame upload uses CUDA SM90 on Linux x86-64.
 f xhdfe.ado
 f xhdfe_p.ado
 f xhdfe_estat.ado
@@ -13,6 +14,7 @@ f xhdfe.sthlp
 f xhdfe_examples.sthlp
 f xhdfe_example_cluster.do
 f xhdfe_example_partial_out.do
+f xhdfe_example_upload.do
 f xhdfeakm.ado
 f xhdfeakm.sthlp
 f xhdfeconnected.ado
@@ -35,3 +37,23 @@ f LICENSE
 f NOTICE
 f xhdfe.plugin
 f xfepout.plugin
+f xhdfeupload.ado
+f xhdfeupload.sthlp
+f _xhdfe_rgpu_load.ado
+f xhdfe_rgpu.ado
+f xhdfe_rgpu.sthlp
+f xhdfe_rgpu_post.ado
+f xhdfe_rgpu_loader.py
+f xhdfe_rgpu_bridge.py
+f xhdfe_rgpu_upload.py
+f xhdfe_rgpu_select.py
+f xhdfe_rgpu_binding.py
+f xhdfe_rgpu_binding_abi1.plugin
+f xhdfe_rgpu_binding_abi2.plugin
+f xhdfe_rgpu_absorb.py
+f xhdfe_rgpu_absorb.cu
+f xhdfe_rgpu_absorb.cuh
+F xhdfe_rgpu_absorb_sm90_v2.so
+f xhdfe_rgpu_geometry.cu
+f xhdfe_rgpu_inference.py
+F xhdfe_rgpu_inference.cu

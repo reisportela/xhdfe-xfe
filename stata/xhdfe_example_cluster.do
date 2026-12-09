@@ -1,4 +1,4 @@
-*! xhdfe example 2.35.1 25nov2026
+*! xhdfe example 2.41.0 08dec2026
 * Requires Stata 16 or later and xhdfe installed from SSC or the release.
 * nlsw88 ships with Stata. The do-file runs offline and replaces data in memory.
 

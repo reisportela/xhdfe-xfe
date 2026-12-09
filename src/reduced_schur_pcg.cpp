@@ -23,6 +23,7 @@
 #include "hdfe/deterministic_parallel.hpp"
 #include "hdfe/ieee_bits.hpp"
 #include "hdfe/parallel_work_observer.hpp"
+#include "reduced_schur_escalation.hpp"
 #include "reduced_schur_pcg.hpp"
 #include "sparse_rank.hpp"
 
@@ -68,6 +69,82 @@ bool chat_stop_switch() {
         return !(e != nullptr && e[0] == '0' && e[1] == '\0');
     }();
     return on;
+}
+
+// S1 (perf/joint-factor-20261130): the process value of the joint factor's switch,
+// XHDFE_REDUCED_PCG_JOINT: exactly "0" off, exactly "1" on, anything else or nothing the built-in
+// value (kReducedPcgJointBuiltIn, on). Read once per process, in this one place; a fit's own request
+// (HdfeOptions::reduced_pcg_joint) overrides it (reduced_pcg_joint_effective).
+bool joint_switch() {
+    static const bool on = [] {
+        const char* e = std::getenv("XHDFE_REDUCED_PCG_JOINT");
+        if (e != nullptr && e[0] == '0' && e[1] == '\0') return false;
+        if (e != nullptr && e[0] == '1' && e[1] == '\0') return true;
+        return kReducedPcgJointBuiltIn;
+    }();
+    return on;
+}
+
+// S1, tests only: XHDFE_TEST_REDUCED_PCG_JOINT, comma-separated, read once and only while S1
+// applies: "force" makes the probe at 6 accept whatever its rate and the work (the hard budgets
+// and the memory still hold; rp::Config::test_joint_force), "fail:STEP" makes the build fail at
+// STEP (admission, probe, pattern, values, order, symbolic, numeric, pivot) or the continuation
+// fail right after the restart's application (restart). With any of them the cache key carries
+// one more word (reduced_pcg_joint_hook_word).
+struct JointTestHooks {
+    bool force = false;
+    int fail_at = 0;
+    bool memory_after_build = false;  // round 02 (Astra): a memory decline in a later group after Built
+    bool count_fail = false;          // round 02 (Astra): the count fails (a transient failure)
+    bool fine_alloc_once = false;     // round 03 (Astra): the finer blocks fail in the joint attempt only
+    bool second_engine_fail = false;  // round 03 (Astra): the engine of the coarse repetition cannot be created
+    bool any = false;
+};
+
+const JointTestHooks& joint_test_hooks() {
+    static const JointTestHooks hooks = [] {
+        JointTestHooks h;
+        const char* e = std::getenv("XHDFE_TEST_REDUCED_PCG_JOINT");
+        if (e == nullptr) return h;
+        std::string rest(e);
+        while (!rest.empty()) {
+            const std::size_t comma = rest.find(',');
+            const std::string item = rest.substr(0, comma);
+            rest = comma == std::string::npos ? std::string() : rest.substr(comma + 1);
+            if (item == "force") {
+                h.force = true;
+                h.any = true;
+            } else if (item == "memory_after_build") {
+                h.memory_after_build = true;
+                h.any = true;
+            } else if (item == "count_fail") {
+                h.count_fail = true;
+                h.any = true;
+            } else if (item == "fine_alloc_once") {
+                h.fine_alloc_once = true;
+                h.any = true;
+            } else if (item == "second_engine_fail") {
+                h.second_engine_fail = true;
+                h.any = true;
+            } else if (item.rfind("fail:", 0) == 0) {
+                const std::string step = item.substr(5);
+                for (int s = static_cast<int>(rp::EscalationStep::Admission);
+                     s <= static_cast<int>(rp::EscalationStep::Restart); ++s)
+                    if (step == rp::escalation_step_name(static_cast<rp::EscalationStep>(s))) {
+                        h.fail_at = s;
+                        h.any = true;
+                    }
+            }
+        }
+        return h;
+    }();
+    return hooks;
+}
+
+// S1 reads the fit's effective tolerance (the verdict's theta); it applies only when that is
+// finite and positive.
+bool joint_tolerance_ok(double tol) {
+    return hdfe::detail::ieee_finite(tol) && tol > 0.0;
 }
 
 // XHDFE_REDUCED_PCG_PREFETCH: how many cells ahead the segment pass of the
@@ -233,10 +310,17 @@ int sorted_compact_codes(const int* src, int n, int* codes) {
 // the bitmap index of src/sparse_rank.hpp on the team when it fits its budget
 // (phase 1 of the Stata-path plan), and a sort of (id, row) pairs when it does
 // not or XHDFE_SPARSE_RANK=0. Deterministic, and independent of the team.
-CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team& team, int blocks) {
+// `presized`, when the caller sized it to n beforehand (on the team, beside the
+// other effects' vectors: see the caller), becomes the code vector instead of
+// a vector value-initialised here, in series.
+CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team& team, int blocks,
+                           std::vector<int>* presized = nullptr) {
     CompactCodes out;
     const int n = static_cast<int>(raw.size());
-    out.codes.resize(static_cast<std::size_t>(n));
+    if (presized != nullptr && presized->size() == static_cast<std::size_t>(n))
+        out.codes = std::move(*presized);
+    else
+        out.codes.resize(static_cast<std::size_t>(n));
     if (n == 0) return out;
     const int* src = raw.data();
     const int parts = std::max(1, std::min(blocks, n));
@@ -260,7 +344,16 @@ CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team&
     if (range > 0 && range <= 2LL * n) {
         const std::size_t size = static_cast<std::size_t>(range);
         std::unique_ptr<std::atomic<unsigned char>[]> seen(new std::atomic<unsigned char>[size]);
-        for (std::size_t i = 0; i < size; ++i) seen[i].store(0, std::memory_order_relaxed);
+        // The flags, the ranks and the remap over [min, max] in `parts` fixed
+        // ranges of ids on the team (30nov2026; serial before): the counts of
+        // the ranges, their prefix, then the ranks of each range in increasing
+        // order of the ids, the remap the serial loop formed.
+        const long long id_range = static_cast<long long>(size);
+        team.run(parts, [&](int b) {
+            const std::size_t g0 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b, parts));
+            const std::size_t g1 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b + 1, parts));
+            for (std::size_t i = g0; i < g1; ++i) seen[i].store(0, std::memory_order_relaxed);
+        });
         team.run(parts, [&](int b) {
             const int i0 = static_cast<int>(rp::internal::part_begin(n, b, parts));
             const int i1 = static_cast<int>(rp::internal::part_begin(n, b + 1, parts));
@@ -269,10 +362,25 @@ CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team&
                 if (flag.load(std::memory_order_relaxed) == 0) flag.store(1, std::memory_order_relaxed);
             }
         });
-        std::vector<int> remap(size, -1);
-        int next = 0;
-        for (std::size_t g = 0; g < size; ++g)
-            if (seen[g].load(std::memory_order_relaxed) != 0) remap[g] = next++;
+        std::unique_ptr<int[]> remap(new int[size]);
+        std::vector<int> first_rank(static_cast<std::size_t>(parts) + 1U, 0);
+        team.run(parts, [&](int b) {
+            const std::size_t g0 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b, parts));
+            const std::size_t g1 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b + 1, parts));
+            int present = 0;
+            for (std::size_t g = g0; g < g1; ++g) present += seen[g].load(std::memory_order_relaxed) != 0 ? 1 : 0;
+            first_rank[static_cast<std::size_t>(b) + 1U] = present;
+        });
+        for (int b = 0; b < parts; ++b)
+            first_rank[static_cast<std::size_t>(b) + 1U] += first_rank[static_cast<std::size_t>(b)];
+        team.run(parts, [&](int b) {
+            const std::size_t g0 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b, parts));
+            const std::size_t g1 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b + 1, parts));
+            int rank = first_rank[static_cast<std::size_t>(b)];
+            for (std::size_t g = g0; g < g1; ++g)
+                remap[g] = seen[g].load(std::memory_order_relaxed) != 0 ? rank++ : -1;
+        });
+        const int next = first_rank[static_cast<std::size_t>(parts)];
         team.run(parts, [&](int b) {
             const int i0 = static_cast<int>(rp::internal::part_begin(n, b, parts));
             const int i1 = static_cast<int>(rp::internal::part_begin(n, b + 1, parts));
@@ -363,6 +471,46 @@ bool reduced_pcg_chat_stop_applies(const HdfeOptions& options, double accept_tri
     const double certificate_limit = std::max(8.0 * std::max(0.0, effective_tolerance(options)),
                                               64.0 * std::numeric_limits<double>::epsilon());
     return accept_trigger > 0.0 && certificate_limit >= accept_trigger;
+}
+
+bool reduced_pcg_split_effective(const HdfeOptions& options) noexcept {
+    if (options.reduced_pcg_split != ReducedPcgRequest::Default)
+        return options.reduced_pcg_split == ReducedPcgRequest::On;
+    static const bool enabled = [] {
+        const char* value = std::getenv("XHDFE_REDUCED_PCG_SPLIT");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+bool reduced_pcg_joint_enabled() {
+    return joint_switch();
+}
+
+bool reduced_pcg_joint_effective(const HdfeOptions& options) {
+    switch (options.reduced_pcg_joint) {
+        case ReducedPcgRequest::On:
+            return true;
+        case ReducedPcgRequest::Off:
+            return false;
+        case ReducedPcgRequest::Default:
+        default:
+            return joint_switch();
+    }
+}
+
+bool reduced_pcg_joint_applies(const HdfeOptions& options, double accept_trigger) {
+    return reduced_pcg_joint_effective(options) && reduced_pcg_chat_stop_applies(options, accept_trigger) &&
+           joint_tolerance_ok(effective_tolerance(options));
+}
+
+std::uint64_t reduced_pcg_joint_hook_word() {
+    // "JOINT" in the high bytes; the force flag and the failing step in the low ones.
+    const JointTestHooks& h = joint_test_hooks();
+    if (!h.any) return 0;
+    return 0x4a4f494e54000000ULL | (h.force ? 0x100ULL : 0ULL) | (h.memory_after_build ? 0x200ULL : 0ULL) |
+           (h.count_fail ? 0x400ULL : 0ULL) | (h.fine_alloc_once ? 0x800ULL : 0ULL) |
+           (h.second_engine_fail ? 0x1000ULL : 0ULL) | static_cast<std::uint64_t>(h.fail_at);
 }
 
 int reduced_pcg_apply_fine_request(const HdfeOptions& options) {
@@ -494,6 +642,12 @@ void reduced_pcg_record_cuda_observation(int team, int workers) noexcept {
 
 namespace {
 
+// S1: what the joint attempt hands back to absorb_reduced_pcg (round 02, Astra).
+struct JointAttempt {
+    bool retry = false;      // discarded whole: the tier runs once more without S1, from the original data
+    bool transient = false;  // S1 met a failure a fresh fit might not meet (memory, exception): no cache entry
+};
+
 // The attempt itself. Whatever it throws, the setup included, reaches the
 // handlers of absorb_reduced_pcg below. Invariant: a value is returned if and
 // only if the outcome says accepted (status 1).
@@ -504,8 +658,14 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     const HdfeOptions& options,
     double accept_trigger,
     ReducedPcgOutcome* outcome,
-    int& declined_iterations) {
+    int& declined_iterations,
+    bool joint,
+    JointAttempt* joint_info,
+    bool allow_split = true) {
     const auto start = std::chrono::steady_clock::now();
+    // S1: whether the attempt was asked to use it (`joint` turns false if its engine cannot be created).
+    const bool joint_requested = joint;
+    bool engine_creation_failed = false;
     const int trace = reduced_pcg_trace_level();
     const int n = static_cast<int>(y.size());
     const int p = static_cast<int>(X.cols());
@@ -528,6 +688,9 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     std::ostringstream lines;
     lines.precision(10);
     rp::Report report;
+    // S1: the joint factor of this attempt (only when `joint`); it lives as long as the attempt so
+    // that the trace can read it after a decline.
+    std::unique_ptr<rp::escalation::FactorEscalation> escalation;
     // Package D: the finer blocks this fit asks for (automatic or a factor from 1
     // to 8), and the repetition on the coarse blocks after a memory decline.
     const int fine_request = reduced_pcg_apply_fine_request(options);
@@ -541,13 +704,17 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     std::vector<int> levels(static_cast<std::size_t>(k), 0);
     auto phases = [&]() {
         if (trace <= 0) return;
+        const double iterate = report.split_seconds > 0.0
+            ? std::max(0.0, report.iterate_seconds - report.split_seconds) : report.iterate_seconds;
         const std::pair<const char*, double> phase[] = {
             {"codes", compact_seconds},           {"geometry", report.geometry_seconds},
-            {"rhs", report.rhs_seconds},          {"iterate", report.iterate_seconds},
+            {"rhs", report.rhs_seconds},          {"iterate", iterate},
             {"recover", report.recover_seconds},  {"residuals", report.residual_seconds},
             {"certificate", certificate_seconds}};
         for (const auto& entry : phase)
             lines << "xhdfe reduced_pcg event=phase name=" << entry.first << " seconds=" << entry.second << '\n';
+        if (report.split_seconds > 0.0)
+            lines << "xhdfe reduced_pcg event=phase name=split_build seconds=" << report.split_seconds << '\n';
     };
     auto plan = [&]() {
         if (trace <= 0) return;
@@ -586,6 +753,12 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             lines << " fine_retry=1 fine_retry_reason=memory fine_retry_factor=" << retry.first_factor
                   << " fine_retry_parts=" << retry.first_parts << " fine_retry_iterations=" << retry.discarded_iterations
                   << " fine_retry_hinted_applies=" << retry.discarded_hinted_applies;
+        if (report.split_reason != rp::kSplitOff)
+            lines << " split=" << rp::split_reason_name(report.split_reason)
+                  << " split_cells=" << report.split_cells << " split_cost=" << report.split_cost
+                  << " split_applies=" << report.split_applies << " split_bytes=" << report.split_bytes
+                  << " split_seconds=" << report.split_seconds << " split_geometry=" << report.split_geometry_seconds
+                  << " split_border=" << report.split_border_seconds << " split_block=" << report.split_block_seconds;
         lines << '\n';
     };
     auto column_lines = [&](const std::vector<double>* rel) {
@@ -597,7 +770,110 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
                   << " tau=" << col.tau << " chat=" << col.chat << " s_rel=" << col.s_rel
                   << " formed_checks=" << col.formed_checks;
             if (rel != nullptr) lines << " rel=" << (*rel)[static_cast<std::size_t>(c)];
+            if (joint && c < static_cast<int>(report.escalation.columns.size())) {
+                const rp::JointColumn& jc = report.escalation.columns[static_cast<std::size_t>(c)];
+                lines << " escalated=" << (jc.escalated ? 1 : 0) << " reopened=" << (jc.reopened ? 1 : 0)
+                      << " exit=" << jc.exit << " restarted=" << jc.restarted << " energy=" << jc.energy
+                      << " t=" << jc.t << " l=" << jc.l << " evaluations=" << jc.evaluations;
+            }
             lines << '\n';
+        }
+    };
+    // S1 (round 02, Astra): a failure a fresh fit might not meet: the count's or the engine's allocation, an
+    // exception in the engine, the restarted recurrence's q_z, or the engine that could not be created. A refusal by
+    // a budget, a cost or an admission in bytes is deterministic and is not one.
+    bool earlier_transient = false;  // in a first attempt that the coarse repetition replaced
+    auto s1_transient_of = [&](const rp::Report& r) {
+        if (!escalation) return false;
+        const rp::EscalationReport& er = r.escalation;
+        const bool engine_failed = escalation->status() == rp::escalation::Status::Failed &&
+                                   (std::strcmp(escalation->reason(), "memory") == 0 ||
+                                    std::strcmp(escalation->reason(), "exception") == 0);
+        return std::strcmp(er.probe_decision, "memory") == 0 || engine_failed ||
+               (er.failed && std::strcmp(er.failure, "memory") == 0);
+    };
+    auto s1_transient = [&]() {
+        return joint_requested && (engine_creation_failed || earlier_transient || s1_transient_of(report));
+    };
+    // S1: what the probe and the joint factor did (trace only; nothing when S1 is off).
+    auto joint_lines = [&]() {
+        if (trace <= 0 || !joint_requested) return;
+        if (!escalation) {
+            // Round 03: the engine could not be created (at the start, or for the coarse repetition).
+            lines << "xhdfe reduced_pcg event=joint engine=unavailable transient=" << (s1_transient() ? 1 : 0) << '\n';
+            return;
+        }
+        const rp::EscalationReport& er = report.escalation;
+        const auto& u = escalation->units();
+        const auto& s = escalation->sizes();
+        lines << "xhdfe reduced_pcg event=joint decision=" << er.probe_decision << " probes=" << er.probes
+              << " probe_k=" << er.probe_iteration << " rate=" << er.probe_rate << " remaining=" << er.probe_remaining
+              << " seg_work=" << er.seg_work << " seg_sum=" << er.seg_sum << " seg_over=" << (er.seg_over ? 1 : 0)
+              << " count_seconds=" << er.count_seconds << " budget_units=" << er.budget_units
+              << " status=" << rp::escalation::status_name(escalation->status())
+              << " step=" << rp::escalation_step_name(escalation->step()) << " reason=" << escalation->reason()
+              << " guard=" << (escalation->guarded() ? 1 : 0) << " paid_passes=" << escalation->paid_passes()
+              << " u_iteration=" << u.iteration << " u_construction=" << u.construction << " u_solve=" << u.solve
+              << " u_route=" << u.route << " u_debited=" << u.debited << " builds=" << escalation->builds()
+              << " reuses=" << escalation->reuses() << " reuse_refusals=" << escalation->reuse_refusals()
+              << " available_bytes=" << escalation->available_bytes()
+              << " admitted_bytes=" << escalation->peak_admitted() << " build_seconds=" << er.build_seconds
+              << " precondition_seconds=" << er.precondition_seconds << " transient=" << (s1_transient() ? 1 : 0);
+        // G1: the values pass's team (trace level 2 only: the level-1 lines are compared with frozen modules by
+        // tests/reduced_pcg_trace_final_contract.py and stay as they were).
+        if (trace >= 2)
+            lines << " values_team=" << escalation->values_team() << " values_workers=" << escalation->values_workers()
+                  << " values_areas=" << escalation->values_areas() << " values_units=" << escalation->values_units()
+                  << " values_bytes=" << escalation->values_bytes() << " values_room=" << escalation->values_room();
+        // G2: the probe's and the pattern's teams, and the probe's three phases (trace level 2 only, as the G1's).
+        if (trace >= 2) {
+            const auto team_fields = [&](const char* pass, const rp::escalation::TeamReport& r) {
+                lines << ' ' << pass << "_team=" << r.team << ' ' << pass << "_workers=" << r.workers << ' ' << pass
+                      << "_areas=" << r.areas << ' ' << pass << "_units=" << r.units << ' ' << pass
+                      << "_bytes=" << r.bytes << ' ' << pass << "_room=" << r.room << ' ' << pass
+                      << "_weight=" << r.weight << ' ' << pass << "_heaviest=" << r.heaviest << ' ' << pass
+                      << "_busy_seconds=" << r.busy_seconds << ' ' << pass << "_longest_seconds=" << r.longest_seconds;
+            };
+            const rp::escalation::TeamReport& probe = escalation->probe_report();
+            team_fields("probe", probe);
+            lines << " probe_reserve_seconds=" << probe.reserve_seconds << " probe_loop_seconds=" << probe.loop_seconds
+                  << " probe_transpose_seconds=" << probe.transpose_seconds;
+            team_fields("pattern", escalation->pattern_report());
+        }
+        // P1: the gate at the values admission, its left side and the paid units it was set against (trace level 2
+        // only, as the G1's).
+        if (trace >= 2) lines << " u_ahead=" << u.ahead << " u_ahead_paid=" << u.ahead_paid;
+        lines << " steps=";
+        // Every step of the build the engine admitted, with its seconds (where a refusal's time went).
+        bool first_step = true;
+        for (const auto& step : escalation->steps()) {
+            if (!step.ran) continue;
+            lines << (first_step ? "" : ",") << rp::escalation_step_name(step.step) << ':' << step.seconds;
+            first_step = false;
+        }
+        if (first_step) lines << "none";
+        lines << '\n';
+        if (s.m > 0)
+            lines << "xhdfe reduced_pcg event=joint_factor m=" << s.m << " live=" << s.live << " lanes=" << s.lanes
+                  << " operator_segments=" << s.segments << " cells=" << s.cells << " widest=" << s.widest
+                  << " upper=" << s.upper << " full=" << s.full << " dense=" << s.dense << " nnz_l=" << s.nnz_l
+                  << " flops=" << s.flops << " min_pivot=" << s.min_pivot << " max_pivot=" << s.max_pivot
+                  << " delta=" << escalation->delta() << '\n';
+        lines << "xhdfe reduced_pcg event=joint_restart groups=" << er.groups << " k=" << er.restart_iteration
+              << " theta=" << er.theta << " ceiling=" << er.ceiling << " steps=" << er.steps
+              << " applications=" << er.applications << " operator_passes=" << er.operator_passes
+              << " energy_passes=" << er.verdict_passes << " reopened=" << er.reopened << " kept=" << er.kept
+              << " failed=" << (er.failed ? 1 : 0) << " failure=" << er.failure
+              << " failure_column=" << er.failure_column << " failure_iteration=" << er.failure_iteration
+              << " records=" << er.record_count << " records_dropped=" << er.records_dropped
+              << " columns_lost=" << (er.columns_lost ? 1 : 0) << '\n';
+        for (int i = 0; i < er.record_count; ++i) {
+            const rp::VerdictRecord& v = er.records[i];
+            lines << "xhdfe reduced_pcg event=joint_verdict col=" << v.column << " k=" << v.iteration
+                  << " restart=" << (v.restart ? 1 : 0) << " replaced=" << (v.replaced ? 1 : 0)
+                  << " candidate=" << (v.candidate ? 1 : 0) << " operator_pass=" << (v.operator_pass ? 1 : 0)
+                  << " passed=" << (v.passed ? 1 : 0) << " chat=" << v.chat << " s=" << v.s << " rz=" << v.rz
+                  << " energy=" << v.energy << " t=" << v.t << " l=" << v.l << '\n';
         }
     };
     auto finish = [&](const std::string& fields) {
@@ -607,17 +883,51 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         }
         reduced_pcg_final_line(fields + " seconds=" + std::to_string(since(start)));
     };
+    // S1: an attempt whose joint factor was built and that does not end accepted is discarded
+    // whole (no outcome, no final line); absorb_reduced_pcg repeats it once without S1, from the
+    // original data. Only the trace keeps what it did and why it was discarded.
+    auto discard_joint = [&](const char* reason, double rel) -> std::optional<AbsorptionResult> {
+        declined_iterations = report.iterations;
+        joint_info->retry = true;
+        if (std::strcmp(reason, "memory") == 0 || std::strcmp(reason, "exception") == 0 || s1_transient())
+            joint_info->transient = true;
+        if (trace > 0) {
+            try {  // the repetition is already asked for: the trace never stops it
+                plan();
+                phases();
+                column_lines(nullptr);
+                joint_lines();
+                lines << "xhdfe reduced_pcg event=joint_discarded reason=" << reason
+                      << " column=" << report.decline_column << " iterations=" << report.iterations << " rel=" << rel
+                      << " seconds=" << since(start) << '\n';
+                std::cerr << lines.str();
+                lines.str("");
+            } catch (...) {
+            }
+        }
+        return std::nullopt;
+    };
+    // The factor existed (the probe took it, or the engine holds it after an exception left solve()):
+    // a refused or failed build changed nothing the recurrence reads and held no memory after it.
+    auto joint_built = [&]() {
+        return joint && joint_info != nullptr &&
+               (report.escalation.built ||
+                (escalation && escalation->status() == rp::escalation::Status::Built));
+    };
     // The outcome is recorded first, without allocating; the trace after it.
     auto decline = [&](const char* reason, double rel) -> std::optional<AbsorptionResult> {
+        if (joint_built()) return discard_joint(reason, rel);
         declined_iterations = report.iterations;
         if (outcome != nullptr) {
             outcome->status = 2;
             outcome->reason = reason;
             outcome->iterations = report.iterations;
+            if (joint_requested) outcome->joint_transient = s1_transient();
         }
         plan();
         phases();
         if (report.decline != rp::Decline::None || report.solved) column_lines(nullptr);
+        joint_lines();
         std::ostringstream fields;
         fields.precision(10);
         fields << "status=declined reason=" << reason << " column=" << report.decline_column
@@ -630,8 +940,28 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         auto t0 = std::chrono::steady_clock::now();
         std::vector<CompactCodes> compact(static_cast<std::size_t>(k));
         std::vector<const int*> code_ptrs(static_cast<std::size_t>(k));
+        // Every effect's code vector sized at once, one per worker (30nov2026):
+        // std::vector value-initialises in series, and on fresh pages that was
+        // most of this phase on long panels (0.34-0.41 s of each effect's
+        // 0.41-0.51 s at 173 M rows). The codes are formed as before. Team::run
+        // does not carry exceptions out of its region: a failed allocation is
+        // marked there and thrown here, where it was thrown before.
+        std::vector<std::vector<int>> presized(static_cast<std::size_t>(k));
+        {
+            std::vector<char> failed(static_cast<std::size_t>(k), 0);
+            team.run(k, [&](int b) {
+                try {
+                    presized[static_cast<std::size_t>(b)].resize(
+                        static_cast<std::size_t>(fes[static_cast<std::size_t>(b)].size()));
+                } catch (...) {
+                    failed[static_cast<std::size_t>(b)] = 1;
+                }
+            });
+            if (std::find(failed.begin(), failed.end(), 1) != failed.end()) throw std::bad_alloc();
+        }
         for (int b = 0; b < k; ++b) {
-            compact[static_cast<std::size_t>(b)] = compact_codes(fes[static_cast<std::size_t>(b)], team, blocks);
+            compact[static_cast<std::size_t>(b)] =
+                compact_codes(fes[static_cast<std::size_t>(b)], team, blocks, &presized[static_cast<std::size_t>(b)]);
             levels[static_cast<std::size_t>(b)] = compact[static_cast<std::size_t>(b)].levels;
             code_ptrs[static_cast<std::size_t>(b)] = compact[static_cast<std::size_t>(b)].codes.data();
         }
@@ -681,7 +1011,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         config.hooks = hooks;
         config.force_decline_geometry = stage == 1;
         config.force_decline_iterate = stage == 2;
-        config.test_fail_fine_alloc = stage == 6;
+        config.test_fail_fine_alloc = stage == 6 || (joint && joint_test_hooks().fine_alloc_once);
         config.test_fine_memory = stage == 7 || stage == 8;
         config.test_throw_retry_start = stage == 8;
 
@@ -695,7 +1025,37 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         // starts (`retry` is filled by then), so that an exception inside it
         // still reports it: the fit writes no cache entry, and e() and the trace
         // agree. The copies after the call repeat the same values.
-        report = rp::solve_with_coarse_retry(problem, config, retry, [&observer, &retry, outcome]() {
+        if (joint) {
+            try {
+                // P1: the product's prices of the gate at the values admission.
+                escalation.reset(new rp::escalation::FactorEscalation(rp::escalation::product_constants()));
+                escalation->set_team(threads, hooks);  // G1: the values pass on the attempt's team
+            } catch (const std::bad_alloc&) {
+                // Round 02 (Astra): the tier runs without S1, as without the switch; the fit writes no cache entry.
+                escalation.reset();
+                joint = false;
+                engine_creation_failed = true;
+            }
+        }
+        if (joint) {
+            const JointTestHooks& test = joint_test_hooks();
+            config.escalation = escalation.get();
+            config.escalation_tol = effective_tolerance(options);
+            config.test_joint_force = test.force;
+            config.test_joint_fail = test.fail_at;
+            config.test_joint_memory_after_build = test.memory_after_build;
+            config.test_joint_count_fail = test.count_fail;
+        }
+        config.split_short = allow_split && k == 3 && (!joint_requested || joint) &&
+                             !options.retain_fixed_effects && reduced_pcg_split_effective(options);
+        // S1 (round 02, Astra): no repetition on the coarse blocks once the joint factor existed; the memory decline
+        // then discards the attempt and the tier runs once more without S1, from the original data.
+        auto allow_coarse = [&](const rp::Report& first) {
+            if (!escalation) return true;
+            earlier_transient = earlier_transient || s1_transient_of(first);
+            return !(first.escalation.built || escalation->status() == rp::escalation::Status::Built);
+        };
+        report = rp::solve_with_coarse_retry(problem, config, retry, [&]() {
             if (outcome != nullptr) {
                 outcome->fine_retry = true;
                 outcome->fine_retry_factor = retry.first_factor;
@@ -703,17 +1063,35 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
                 outcome->fine_retry_iterations = retry.discarded_iterations;
             }
             observer.reset();
-        });
+            // S1: the repetition on the coarse blocks (only when no factor existed) starts with an engine of its own
+            // (solve_with_coarse_retry copies the config after this call). Round 03 (Astra): published first; if the
+            // engine cannot be created the repetition runs without S1 and the fit writes no cache entry.
+            if (escalation) {
+                try {
+                    if (joint_test_hooks().second_engine_fail) throw std::bad_alloc();  // tests only
+                    escalation.reset(new rp::escalation::FactorEscalation(rp::escalation::product_constants()));
+                    escalation->set_team(threads, hooks);
+                    config.escalation = escalation.get();
+                } catch (const std::bad_alloc&) {
+                    escalation.reset();
+                    config.escalation = nullptr;
+                    config.split_short = false;
+                    engine_creation_failed = true;
+                }
+            }
+        }, allow_coarse);
         if (outcome != nullptr) {
             outcome->fine_used = report.apply_parts > 0 ? report.apply_fine_used : 0;
             outcome->fine_parts = report.apply_parts;
             outcome->hinted_applies = report.hinted_applies;
             outcome->fine_alloc_failed = report.apply_fine_alloc_failed;
+            outcome->split_transient = report.split_reason == rp::kSplitMemory || report.split_reason == rp::kSplitAlloc;
             outcome->fine_retry = retry.ran;
             outcome->fine_retry_factor = retry.first_factor;
             outcome->fine_retry_parts = retry.first_parts;
             outcome->fine_retry_iterations = retry.discarded_iterations;
         }
+        if (escalation) escalation->free_factor();  // the factor and its workspace, before the certificate
         if (!report.solved) return decline(rp::decline_name(report.decline), -1.0);
         if (stage == 3) return decline("forced", -1.0);
 
@@ -769,6 +1147,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         plan();
         phases();
         column_lines(trace >= 2 ? &per_column : nullptr);
+        joint_lines();
         std::ostringstream fields;
         fields.precision(10);
         fields << "status=accepted reason=none iterations=" << report.iterations << " rel=" << rel;
@@ -781,6 +1160,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             outcome->status = 1;
             outcome->reason = "none";
             outcome->iterations = report.iterations;
+            if (joint_requested) outcome->joint_transient = s1_transient();
         }
         return result;
     } catch (const std::bad_alloc&) {
@@ -803,11 +1183,44 @@ std::optional<AbsorptionResult> absorb_reduced_pcg(
     const std::vector<Eigen::VectorXi>& fes,
     const HdfeOptions& options,
     double accept_trigger,
-    ReducedPcgOutcome* outcome) {
+    ReducedPcgOutcome* outcome,
+    bool allow_joint) {
     // Iterations of the attempt as its last decline recorded them.
     int declined_iterations = 0;
     try {
-        return attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations);
+        // S1: where it applies, the attempt may continue with the joint factor; if it fails once the
+        // factor exists, it is discarded whole and the tier runs once more without S1, from the
+        // original data, so the fit gets the tier's result without S1, bit for bit.
+        const bool joint = allow_joint && reduced_pcg_joint_applies(options, accept_trigger);
+        if (!joint)
+            return attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations, false, nullptr);
+        JointAttempt info;
+        std::optional<AbsorptionResult> result;
+        try {
+            result = attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations, true, &info);
+        } catch (...) {
+            if (!info.retry) throw;  // the handlers below, as without S1
+            info.transient = true;   // the discard was asked for: the repetition still runs
+        }
+        if (!info.retry) return result;
+        // Round 03 (Astra): a transient fallback of the discarded attempt's partition (the finer blocks not
+        // reserved, or the repetition on the coarse blocks) keeps the fit out of the cache as well.
+        const bool fine_transient = outcome != nullptr && (outcome->fine_retry || outcome->fine_alloc_failed);
+        if (outcome != nullptr) {
+            *outcome = ReducedPcgOutcome{};
+            outcome->joint_transient = info.transient || fine_transient;  // kept through the repetition
+        }
+        if (reduced_pcg_trace_level() > 0) {
+            try {
+                std::cerr << "xhdfe reduced_pcg event=joint_retry transient="
+                          << (info.transient || fine_transient ? 1 : 0) << '\n';
+            } catch (...) {
+            }
+        }
+        declined_iterations = 0;
+        // A discarded joint continuation repeats the original tier with the full operator.
+        return attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations, false, nullptr,
+                                   /*allow_split=*/false);
     } catch (const std::bad_alloc&) {
         return decline_last_resort(outcome, "memory", declined_iterations);
     } catch (const std::exception&) {

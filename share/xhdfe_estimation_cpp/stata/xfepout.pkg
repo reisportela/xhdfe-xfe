@@ -1,4 +1,4 @@
-v 1.14.7
+v 1.14.9
 d xfepout: Partial-out variables with multiple fixed effects via a C++ plugin
 d
 d This package ships the `xfepout` command plus a platform-specific plugin binary.

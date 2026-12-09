@@ -1,4 +1,4 @@
-*! version 2.35.1 25nov2026
+*! version 2.41.0 08dec2026
 program define xhdfe, eclass
     version 16.0
 
@@ -32,6 +32,32 @@ program define xhdfe, eclass
     // version queries above intentionally preserve their historical behavior.
     ereturn clear
     local output = cond(c(noisily), "noisily", "quietly")
+    if (strpos(`"`0'"', "rgpu")) {
+        _parse comma rgpu_prefix rgpu_options : 0
+        local command : copy local 0
+        local 0 : copy local rgpu_options
+        capture syntax [, RGPU *]
+        local explicit_rgpu = (!_rc & "`rgpu'" != "")
+        local 0 : copy local command
+    }
+    else local explicit_rgpu 0
+
+    // The session flag is set only after xhdfeupload publishes its snapshot.
+    if (`explicit_rgpu' | "$XHDFE_UPLOAD_ACTIVE" == "1") {
+        local route
+        if (!`explicit_rgpu') local route ":xhdfeupload:"
+        capture `output' xhdfe_rgpu `route' `0'
+        local rc = _rc
+        if (!`rc' & "`rgpu_fallback'" == "") {
+            quietly _xhdfe_package_version
+            ereturn local version "`r(package_version)'"
+            capture `output' xhdfe_display `rgpu_display' ereturndisplay
+            local rc = _rc
+        }
+        if (`rc') ereturn clear
+        if (`rc' | "`rgpu_fallback'" == "") exit `rc'
+        di as txt "(xhdfeupload | `rgpu_fallback_detail'. Using the conventional estimator.)"
+    }
     // sortpreserve builds an index of every observation on each call, and an
     // estimation never reorders the data: egen restores its own sort, string
     // identifiers are sorted in a separate frame (_xhdfe_string_group), and
@@ -55,6 +81,26 @@ program define xhdfe, eclass
         ereturn clear
         exit `rc'
     }
+    if ("`rgpu_fallback'" != "") {
+        ereturn local upload_route conventional
+        ereturn local upload_reason "`rgpu_fallback'"
+        if ("`e(gpu_backend)'" == "" & e(gpu_used) == 0) ereturn local gpu_backend cpu
+    }
+end
+
+// quiet_ok in the caller: 1 when the quiet display may replace ereturn
+// display at all (see xhdfe_display): output suppressed; Stata keeping the
+// results of its coefficient tables (set coeftabresults off leaves r() empty
+// after a suppressed ereturn display); not under Stata's collect machinery,
+// whose ereturn display also hands the confidence level to the collection:
+// c(prefix) holds collect under the collect prefix and CollectTable under
+// table's command(), for every command those run and the programs they call,
+// whatever an earlier command did to s(); and on a Stata build where
+// tests/stata/quiet_display_contract.sh showed the results identical.
+program define _xhdfe_quiet_ok
+    version 16.0
+    c_local quiet_ok = (!c(noisily) & c(stata_version) == 19.5 & "`c(born_date)'" == "04 Nov 2026" ///
+        & "`c(coeftabresults)'" == "on" & !strpos(lower("`c(prefix)'"), "collect"))
 end
 
 program define _xhdfe_estimate_sortpreserve, eclass sortpreserve
@@ -71,11 +117,14 @@ end
 
 program define _xhdfe_package_version, rclass
     version 16.0
-    return local package_version "2.35.1 25nov2026"
+    return local package_version "2.41.0 08dec2026"
 end
 
 program define _xhdfe_estimate, eclass
     version 16.0
+    // Stata's collect machinery runs the command with s(command) set, which
+    // the syntax below clears: tell xhdfe_display now.
+    mata: st_local("collect_prefix", st_global("s(command)") != "" ? "ereturndisplay" : "")
 
     local __xhdfe_profile_env : environment XHDFE_PROFILE_CPU
     local __xhdfe_profile 0
@@ -216,6 +265,7 @@ program define _xhdfe_estimate, eclass
         VSQUISH ///
         NOLSTRetch ///
         NOFVLABEL ///
+        QUIETDISPLAY(string) ///
         NOConstant ///
         CONStant ///
         TOLerance(real 1e-8) ///
@@ -256,6 +306,11 @@ program define _xhdfe_estimate, eclass
         REDUCEDPCG(string) ///
         REDUCEDPCGCUDA(string) ///
         REDUCEDPCGFINE(string) ///
+        REDUCEDPCGJOINT(string) ///
+        REDUCEDPCGSPLIT(string) ///
+        REDUCEDPCGDEVICE(string) ///
+        TILEDNORMAL(string) ///
+        SLOPECGACCEPT(string) ///
         SLOPESOLVER(passthru) ///
         SLOPESCORES(passthru) ///
         SLOPECSROWNER(passthru) ///
@@ -298,7 +353,7 @@ program define _xhdfe_estimate, eclass
     // on a fit on CUDA: reducedpcgcuda(on|off), else the Stata global
     // XHDFE_REDUCED_PCG_CUDA (0 off, 1 on). Undecided leaves the plugin's
     // process default (the environment variable XHDFE_REDUCED_PCG_CUDA, else
-    // off). Validated here, like reducedpcg().
+    // on since 2.37.0). Validated here, like reducedpcg().
     local reduced_pcg_cuda_request ""
     if (`"`reducedpcgcuda'"' != "") {
         local reduced_pcg_cuda_request = lower(strtrim(`"`reducedpcgcuda'"'))
@@ -309,6 +364,75 @@ program define _xhdfe_estimate, eclass
     }
     else if (`"${XHDFE_REDUCED_PCG_CUDA}"' == "0") local reduced_pcg_cuda_request "off"
     else if (`"${XHDFE_REDUCED_PCG_CUDA}"' == "1") local reduced_pcg_cuda_request "on"
+    // The joint factor of the CPU tier for this fit (30nov2026): reducedpcgjoint(on|off),
+    // else the Stata global XHDFE_REDUCED_PCG_JOINT (0 off, 1 on). Undecided leaves the
+    // plugin's process value (the environment variable XHDFE_REDUCED_PCG_JOINT, else on).
+    // Validated here, like reducedpcg().
+    local reduced_pcg_joint_request ""
+    if (`"`reducedpcgjoint'"' != "") {
+        local reduced_pcg_joint_request = lower(strtrim(`"`reducedpcgjoint'"'))
+        if (!inlist(`"`reduced_pcg_joint_request'"', "on", "off")) {
+            di as err "reducedpcgjoint() must be on or off"
+            exit 198
+        }
+    }
+    else if (`"${XHDFE_REDUCED_PCG_JOINT}"' == "0") local reduced_pcg_joint_request "off"
+    else if (`"${XHDFE_REDUCED_PCG_JOINT}"' == "1") local reduced_pcg_joint_request "on"
+    // The short effect apart from the cells in the CPU tier for this fit
+    // (experimental, 30nov2026): reducedpcgsplit(on|off), else the Stata global
+    // XHDFE_REDUCED_PCG_SPLIT (0 off, 1 on). Undecided leaves the plugin's
+    // process default (the environment variable XHDFE_REDUCED_PCG_SPLIT, else
+    // off). Validated here, like reducedpcg().
+    local reduced_pcg_split_request ""
+    if (`"`reducedpcgsplit'"' != "") {
+        local reduced_pcg_split_request = lower(strtrim(`"`reducedpcgsplit'"'))
+        if (!inlist(`"`reduced_pcg_split_request'"', "on", "off")) {
+            di as err "reducedpcgsplit() must be on or off"
+            exit 198
+        }
+    }
+    else if (`"${XHDFE_REDUCED_PCG_SPLIT}"' == "0") local reduced_pcg_split_request "off"
+    else if (`"${XHDFE_REDUCED_PCG_SPLIT}"' == "1") local reduced_pcg_split_request "on"
+    // The device PCG controller of the CUDA tier for this fit (2.37.1): reducedpcgdevice(on|off),
+    // else the Stata global XHDFE_READY_RESIDENT_TEST (device or 1 on, off or 0 off). Undecided
+    // leaves the plugin's process value (the environment variable XHDFE_READY_RESIDENT_TEST, else off).
+    local reduced_pcg_device_request ""
+    if (`"`reducedpcgdevice'"' != "") {
+        local reduced_pcg_device_request = lower(strtrim(`"`reducedpcgdevice'"'))
+        if (!inlist(`"`reduced_pcg_device_request'"', "on", "off")) {
+            di as err "reducedpcgdevice() must be on or off"
+            exit 198
+        }
+    }
+    else if (inlist(`"${XHDFE_READY_RESIDENT_TEST}"', "device", "1")) local reduced_pcg_device_request "on"
+    else if (inlist(`"${XHDFE_READY_RESIDENT_TEST}"', "off", "0")) local reduced_pcg_device_request "off"
+    // The tiled normal equations of the OLS moments for this fit (2.37.1): tilednormal(on|off),
+    // else the Stata global XHDFE_ORIGINAL_NORMAL_TILED (1 on, 0 off). Undecided leaves the
+    // plugin's process value (the environment variable XHDFE_ORIGINAL_NORMAL_TILED, else off).
+    local tiled_normal_request ""
+    if (`"`tilednormal'"' != "") {
+        local tiled_normal_request = lower(strtrim(`"`tilednormal'"'))
+        if (!inlist(`"`tiled_normal_request'"', "on", "off")) {
+            di as err "tilednormal() must be on or off"
+            exit 198
+        }
+    }
+    else if (`"${XHDFE_ORIGINAL_NORMAL_TILED}"' == "1") local tiled_normal_request "on"
+    else if (`"${XHDFE_ORIGINAL_NORMAL_TILED}"' == "0") local tiled_normal_request "off"
+    // The acceptance of a stalled CG stage's iterate in the CUDA heterogeneous-slope continuation for
+    // this fit (2.38.1): slopecgaccept(on|off), else the Stata global XHDFE_SLOPE_CG_ACCEPT (1 or on,
+    // 0 or off). Undecided leaves the plugin's process value (the environment variable
+    // XHDFE_CUDA_SLOPE_CG_ACCEPT, 0 off, else on).
+    local slope_cg_accept_request ""
+    if (`"`slopecgaccept'"' != "") {
+        local slope_cg_accept_request = lower(strtrim(`"`slopecgaccept'"'))
+        if (!inlist(`"`slope_cg_accept_request'"', "on", "off")) {
+            di as err "slopecgaccept() must be on or off"
+            exit 198
+        }
+    }
+    else if (inlist(`"${XHDFE_SLOPE_CG_ACCEPT}"', "1", "on")) local slope_cg_accept_request "on"
+    else if (inlist(`"${XHDFE_SLOPE_CG_ACCEPT}"', "0", "off")) local slope_cg_accept_request "off"
     // The finer blocks of the tier's segment pass for this fit:
     // reducedpcgfine(auto|#), # from 1 to 8 (1: the blocks of 2.34.2), else the
     // Stata global XHDFE_REDUCED_PCG_APPLY_FINE (auto or 1 to 8; anything else
@@ -341,7 +465,7 @@ program define _xhdfe_estimate, eclass
         }
         local value = lower(strtrim(`"`value'"'))
         local choices "on|off"
-        if ("`opt'" == "slopesolver") local choices "off|schur|network|direct"
+        if ("`opt'" == "slopesolver") local choices "off|schur|network|direct|auto"
         if (!regexm(`"`value'"', "^(`choices')$")) {
             di as err "`opt'() must be `choices'"
             exit 198
@@ -349,9 +473,21 @@ program define _xhdfe_estimate, eclass
         local `opt'_request "`value'"
     }
     local slope_solver_global 0
-    if ("`slopesolver_request'" == "" & regexm(`"${XHDFE_SLOPE_SOLVER}"', "^(off|schur|network|direct)$")) {
+    if ("`slopesolver_request'" == "" & regexm(`"${XHDFE_SLOPE_SOLVER}"', "^(off|schur|network|direct|auto)$")) {
         local slopesolver_request `"${XHDFE_SLOPE_SOLVER}"'
         local slope_solver_global 1
+    }
+    // The factory value (2.40.0): slopesolver(auto) when neither the option, the global nor an
+    // XHDFE_EXPERIMENT_SLOPE_* switch of the environment (which the plugin reads only when no mode is passed)
+    // requests a mode; such a fit reports e(slope_solver_source) builtin.
+    local slope_solver_builtin 0
+    if ("`slopesolver_request'" == "") {
+        local slope_solver_builtin 1
+        foreach switch in DIRECT NETWORK SCHUR {
+            local slope_switch : environment XHDFE_EXPERIMENT_SLOPE_`switch'
+            if ("`slope_switch'" == "1") local slope_solver_builtin 0
+        }
+        if (`slope_solver_builtin') local slopesolver_request "auto"
     }
     // Who touches first the pages the parallel read writes: readpretouch(on)
     // the calling thread, before the parallel pass (2.34.2); readpretouch(off)
@@ -382,6 +518,21 @@ program define _xhdfe_estimate, eclass
         di as err "weightedcpuroute() must be on or off"
         exit 198
     }
+    // The display of a fit with its output suppressed (xhdfe_display):
+    // quietdisplay(on), the default, computes the results that ereturn display
+    // would leave; quietdisplay(off) runs ereturn display. Validated here, like
+    // reducedpcg().
+    local quietdisplay = lower(strtrim(`"`quietdisplay'"'))
+    if (!inlist(`"`quietdisplay'"', "", "on", "off")) {
+        di as err "quietdisplay() must be on or off"
+        exit 198
+    }
+    // level() is read as a real number (default 95) and its text is handed
+    // to the cilevel options of xhdfe_display and estat firststage, which
+    // accept at most two decimals: hand over the shortest text of the number
+    // typed (99.9, not the 99.90000000000001 that syntax can leave), so that
+    // cilevel judges that number as Stata's estimation commands do.
+    local level = strtrim(string(`level', "%15.0g"))
 
     // Validate formats before estimating or displaying any fit statistics.
     if ("`noabsorb'" != "" & "`absorb'" != "") {
@@ -2087,7 +2238,8 @@ program define _xhdfe_estimate, eclass
         sFeRecConv sFeRecIter sFeRecMaxDelta sRpcgStatus sRpcgDisc ///
         sRpcgFineUsed sRpcgFineParts sRpcgHinted sRpcgFineAllocFail sRpcgFineRetry ///
         sRpcgFineRetryFactor sRpcgFineRetryParts sRpcgFineRetryIter sRpcgCacheHit ///
-        sReadParallel sReadFallback sReadPretouch sSlopeSolverDiscard sSlopeSolverScores sSlopeSolverCsr
+        sReadParallel sReadFallback sReadPretouch sSlopeSolverDiscard sSlopeSolverScores sSlopeSolverCsr ///
+        sSlopeSolverNetIter sSlopeSolverTrigPhase sSlopeSolverTrigIter sSlopeSolverTrigPhaseIter
     scalar `sGpuUsed' = 0
     scalar `sGpuStatus' = 0
     scalar `sSat' = 0
@@ -2118,10 +2270,11 @@ program define _xhdfe_estimate, eclass
     // plugin did not report (a plugin older than this ado).
     foreach s in sRpcgFineUsed sRpcgFineParts sRpcgHinted sRpcgFineAllocFail sRpcgFineRetry ///
         sRpcgFineRetryFactor sRpcgFineRetryParts sRpcgFineRetryIter sRpcgCacheHit ///
-        sReadParallel sReadFallback sReadPretouch sSlopeSolverDiscard sSlopeSolverScores sSlopeSolverCsr {
+        sReadParallel sReadFallback sReadPretouch sSlopeSolverDiscard sSlopeSolverScores sSlopeSolverCsr ///
+        sSlopeSolverNetIter sSlopeSolverTrigPhase sSlopeSolverTrigIter sSlopeSolverTrigPhaseIter {
         scalar ``s'' = .
     }
-    foreach field in request source used status reason {
+    foreach field in request source used status reason tried {
         local xhdfe_slope_solver_`field' ""
     }
     local xhdfe_rpcg_fine_request ""
@@ -2160,6 +2313,11 @@ program define _xhdfe_estimate, eclass
     local cfg "`cfg'absorption_method=`absorptionmethod';jacobi_relaxation=`jacobirelaxation';level=`level';"
     if ("`reduced_pcg_request'" != "") local cfg "`cfg'reduced_pcg=`reduced_pcg_request';"
     if ("`reduced_pcg_cuda_request'" != "") local cfg "`cfg'reduced_pcg_cuda=`reduced_pcg_cuda_request';"
+    if ("`reduced_pcg_joint_request'" != "") local cfg "`cfg'reduced_pcg_joint=`reduced_pcg_joint_request';"
+    if ("`reduced_pcg_split_request'" != "") local cfg "`cfg'reduced_pcg_split=`reduced_pcg_split_request';"
+    if ("`reduced_pcg_device_request'" != "") local cfg "`cfg'reduced_pcg_device=`reduced_pcg_device_request';"
+    if ("`tiled_normal_request'" != "") local cfg "`cfg'tiled_normal=`tiled_normal_request';"
+    if ("`slope_cg_accept_request'" != "") local cfg "`cfg'slope_cg_accept=`slope_cg_accept_request';"
     if ("`reduced_pcg_fine_request'" != "") local cfg "`cfg'reduced_pcg_fine=`reduced_pcg_fine_request';"
     if ("`slopesolver_request'" != "") local cfg "`cfg'slope_solver=`slopesolver_request';"
     if (`slope_solver_global') local cfg "`cfg'slope_solver_from_global=1;"
@@ -2201,11 +2359,13 @@ program define _xhdfe_estimate, eclass
     local cfg "`cfg's_reduced_pcg_fine_retry_parts=`sRpcgFineRetryParts';s_reduced_pcg_fine_retry_iterations=`sRpcgFineRetryIter';"
     local cfg "`cfg's_reduced_pcg_cache_hit=`sRpcgCacheHit';"
     local cfg "`cfg'm_reduced_pcg_fine_request=xhdfe_rpcg_fine_request;m_reduced_pcg_fine_source=xhdfe_rpcg_fine_source;"
-    foreach field in request source used status reason {
+    foreach field in request source used status reason tried {
         local cfg "`cfg'm_slope_solver_`field'=xhdfe_slope_solver_`field';"
     }
     local cfg "`cfg's_slope_solver_discarded_iters=`sSlopeSolverDiscard';s_slope_solver_scores_used=`sSlopeSolverScores';"
-    local cfg "`cfg's_slope_solver_csr_owner_used=`sSlopeSolverCsr';"
+    local cfg "`cfg's_slope_solver_csr_owner_used=`sSlopeSolverCsr';s_slope_solver_network_iters=`sSlopeSolverNetIter';"
+    local cfg "`cfg's_slope_solver_trigger_phase=`sSlopeSolverTrigPhase';s_slope_solver_trigger_iter=`sSlopeSolverTrigIter';"
+    local cfg "`cfg's_slope_solver_trigger_phase_iter=`sSlopeSolverTrigPhaseIter';"
     local cfg "`cfg's_read_parallel=`sReadParallel';s_read_fallback=`sReadFallback';s_read_pretouch=`sReadPretouch';"
     local cfg "`cfg'm_read_pretouch_source=xhdfe_read_pretouch_source;m_read_parallel_reason=xhdfe_read_parallel_reason;"
     local cfg "`cfg's_gpu_status_code=`sGpuStatus';s_gpu_attempted=`sGpuAttempted';"
@@ -2735,6 +2895,8 @@ program define _xhdfe_estimate, eclass
     else {
         ereturn post `b' `V', `esample_postopt' obs(`=scalar(`sN')') `dof_arg' depname(`depvar') buildfvinfo
     }
+    // obs() can leave e(N) missing for large frequency totals.
+    if ("`weight'" == "fweight") ereturn scalar N = scalar(`sN')
     if (!missing(`dof_raw') & `dof_raw' < 0) {
         ereturn scalar df_r = `dof_raw'
     }
@@ -2998,12 +3160,17 @@ program define _xhdfe_estimate, eclass
     ereturn scalar reduced_pcg_fine_retry_parts = scalar(`sRpcgFineRetryParts')
     ereturn scalar reduced_pcg_fine_retry_iters = scalar(`sRpcgFineRetryIter')
     ereturn scalar reduced_pcg_cache_hit = scalar(`sRpcgCacheHit')
-    foreach field in request source used status reason {
+    if (`slope_solver_builtin') local xhdfe_slope_solver_source "builtin"
+    foreach field in request source used status reason tried {
         ereturn local slope_solver_`field' "`xhdfe_slope_solver_`field''"
     }
     ereturn scalar slope_solver_discarded_iters = scalar(`sSlopeSolverDiscard')
     ereturn scalar slope_solver_scores_used = scalar(`sSlopeSolverScores')
     ereturn scalar slope_solver_csr_owner_used = scalar(`sSlopeSolverCsr')
+    ereturn scalar slope_solver_network_iters = scalar(`sSlopeSolverNetIter')
+    ereturn scalar slope_solver_trigger_phase = scalar(`sSlopeSolverTrigPhase')
+    ereturn scalar slope_solver_trigger_iter = scalar(`sSlopeSolverTrigIter')
+    ereturn scalar slope_solver_trigger_phase_iter = scalar(`sSlopeSolverTrigPhaseIter')
     ereturn scalar read_parallel = scalar(`sReadParallel')
     ereturn scalar read_fallback = scalar(`sReadFallback')
     ereturn scalar read_pretouch = scalar(`sReadPretouch')
@@ -3168,6 +3335,7 @@ program define _xhdfe_estimate, eclass
     if ("`pformat'" != "") local display_opts `"`display_opts' pformat(`pformat')"'
     if ("`sformat'" != "") local display_opts `"`display_opts' sformat(`sformat')"'
     if (`fvwrap' > 0) local display_opts "`display_opts' fvwrap(`fvwrap')"
+    if ("`quietdisplay'" == "off") local display_opts "`display_opts' quietdisplay(off)"
     // ereturn display in supported Stata versions accepts fvwrap() but not
     // fvwrapon(); parse fvwrapon() for compatibility and leave display stable.
 
@@ -3215,7 +3383,7 @@ program define _xhdfe_estimate, eclass
         }
     }
 
-    xhdfe_display, level(`level') `display_opts'
+    xhdfe_display, level(`level') `display_opts' `collect_prefix'
     if (`__xhdfe_profile') {
         timer off 99
         quietly timer list 99
@@ -3326,14 +3494,25 @@ end
 
 program define xhdfe__footnote
     version 16.0
+    args table
     if (!missing(e(drop_singletons)) & e(drop_singletons) == 0 & !missing(e(num_singletons)) & e(num_singletons) > 0 & "`e(nowarn)'" == "") {
         di as err "WARNING: Singleton observations not dropped: statistical significance is biased (http://scorreia.com/reghdfe/nested_within_cluster.pdf)"
     }
+    // xhdfe_display passes notable when the output is suppressed: the warning
+    // above shows even under quietly, the table below would not.
+    if ("`table'" == "notable") exit 0
     capture confirm matrix e(dof_table)
     if (!_rc) {
         xhdfe_footnote
     }
     exit 0
+end
+
+// The two hidden e() labels that ereturn display adds for t statistics.
+program define _xhdfe_quiet_elabels, eclass
+    version 16.0
+    ereturn hidden local _r_z__CL "t"
+    ereturn hidden local _r_z_abs__CL "|t|"
 end
 
 program define xhdfe_display, rclass
@@ -3346,7 +3525,13 @@ program define xhdfe_display, rclass
     syntax [, Level(cilevel) NOHeader NOTABle NOFOOTnote NOOMITTED NOEMPty ///
         NOCI NOPVALUES BASElevels ALLBASElevels CFORMAT(string asis) ///
         PFORMAT(string asis) SFORMAT(string asis) FVWrap(integer 0) ///
-        FVWON(string asis) VSQUISH NOLSTRetch NOFVLABEL FIRST FFIRST]
+        FVWON(string asis) VSQUISH NOLSTRetch NOFVLABEL FIRST FFIRST ERETURNDISPLAY ///
+        QUIETDISPLAY(string)]
+    local quietdisplay = lower(strtrim(`"`quietdisplay'"'))
+    if (!inlist(`"`quietdisplay'"', "", "on", "off")) {
+        di as err "quietdisplay() must be on or off"
+        exit 198
+    }
 
     if ("`first'`ffirst'" != "") {
         xhdfe_estat firststage, `first' level(`level')
@@ -3513,17 +3698,71 @@ program define xhdfe_display, rclass
     if (`fvwrap' > 0) local display_opts "`display_opts' fvwrap(`fvwrap')"
     // ereturn display in supported Stata versions rejects fvwrapon().
 
+    // Output suppressed (quietly, capture): ereturn display shows nothing,
+    // and its first use in a Stata process costs tens of milliseconds. By
+    // default, quietdisplay(on), on the Stata build where
+    // tests/stata/quiet_display_contract.sh showed them identical
+    // (_xhdfe_quiet_ok), the r(), e() and s() results it leaves are computed
+    // directly (_xhdfe_quiet_table, which also confines the estimates to the
+    // domain tested; s() at the end) and the absorbed-DoF table of the
+    // footnote is not built;
+    // display as error still runs, as it shows under quietly. Not under
+    // Stata's collect machinery (the collect prefix, table's command()),
+    // where ereturn display also hands the confidence level to the
+    // collection: _xhdfe_quiet_ok reads c(prefix), and a command run with
+    // s(command) set keeps ereturn display as well (the fit path reads
+    // s(command) before its syntax clears it and passes ereturndisplay). Only
+    // at level() = c(level): collect computes the interval of results
+    // gathered without that hand-over at c(level). Nor on the GPU upload
+    // route (xhdfe_rgpu, xhdfeupload), not tested. quietdisplay(off) runs
+    // ereturn display in every case.
+    local quiet 0
+    _xhdfe_quiet_ok
+    if (`quiet_ok' & `level' == c(level) & `"`first'`ffirst'`noomitted'`noempty'`noci'`nopvalues'`baselevels'`allbaselevels'`vsquish'`nolstretch'`nofvlabel'`cformat'`pformat'`sformat'`fvwon'`ereturndisplay'"' == "" ///
+        & "`quietdisplay'" != "off" & `fvwrap' == 0 & inlist("`e(footnote)'", "", "xhdfe__footnote") & "$XHDFE_UPLOAD_ACTIVE" != "1") {
+        mata: st_local("quiet", strofreal(st_global("s(command)") == ""))
+    }
+    local quiet_table 0
+
     if ("`notable'" == "") {
         capture confirm matrix e(b)
         if (!_rc) {
             if ("`noheader'" == "") di as txt ""
-            ereturn display, level(`level') `display_opts'
-            return add
+            if (`quiet') {
+                tempname table
+                mata: st_local("quiet", strofreal(_xhdfe_quiet_table("`table'", "`level'")))
+            }
+            if (`quiet') {
+                local quiet_table 1
+                // In the order in which ereturn display leaves them.
+                return hidden local _collect_prefix_get "ignore"
+                if (`quiet' == 1) {
+                    return hidden local _r_z__CL "t"
+                    return hidden local _r_z_abs__CL "|t|"
+                    _xhdfe_quiet_elabels
+                }
+                return hidden local citype "normal"
+                return hidden scalar k_eform = 1
+                return hidden scalar level = `level'
+                return matrix table = `table'
+            }
+            else {
+                ereturn display, level(`level') `display_opts'
+                return add
+            }
         }
     }
 
     if ("`nofootnote'" == "") {
-        if ("`e(footnote)'" != "") {
+        if (`quiet') {
+            // The branches below that can show anything under quietly: the
+            // footnote program only when confirm program finds it.
+            if ("`e(footnote)'" == "xhdfe__footnote") {
+                capture confirm program xhdfe__footnote
+                if (!_rc) xhdfe__footnote notable
+            }
+        }
+        else if ("`e(footnote)'" != "") {
             capture confirm program `e(footnote)'
             if (!_rc) {
                 `e(footnote)'
@@ -3544,6 +3783,22 @@ program define xhdfe_display, rclass
                 di as txt "Absorbed degrees of freedom:" _col(30) %10.0f e(df_a)
             }
         }
+    }
+
+    // The quiet display leaves in s() what ereturn display and the footnote
+    // leave there (quietdisplay(off), measured on the build of _xhdfe_quiet_ok).
+    // The table of absorbed degrees of freedom (xhdfe_footnote) clears s() and
+    // leaves s(result) = "1", the width of its last column, the last value its
+    // ._tab reads. Without that table, ereturn display clears s() and leaves
+    // s(level) and s(k) = "0". With neither, s() is left as it was.
+    if (`quiet') {
+        local quiet_dof 0
+        if ("`nofootnote'" == "" & `"`e(absvars)'"' != "_cons") {
+            capture confirm matrix e(dof_table)
+            local quiet_dof = !_rc
+        }
+        if (`quiet_dof') mata: st_sclear(); st_global("s(result)", "1")
+        else if (`quiet_table') mata: st_sclear(); st_global("s(level)", "`level'"); st_global("s(k)", "0")
     }
 end
 
@@ -3655,6 +3910,60 @@ void _xhdfe_fix_v(string scalar Vname)
         st_matrixrowstripe(Vname, rowstripe)
         st_matrixcolstripe(Vname, colstripe)
     }
+}
+end
+
+capture mata drop _xhdfe_quiet_table()
+mata:
+// r(table) of a suppressed ereturn display, level(level), computed from e(b),
+// e(V) and e(df_r) and stored in matrix name: returns 1 (t statistics) or 2
+// (z statistics). Returns 0 and stores nothing outside the domain where the
+// expressions were compared bit for bit with ereturn display: one equation,
+// plain names (no factor-variable or time-series operator, so no base, empty
+// or o.-omitted cell), every coefficient nonzero (a zero one with a zero
+// variance is labelled omitted), every variance zero or positive, e(df_r)
+// absent (z) or nonmissing (t), and no first-stage results (first, ffirst).
+// A zero variance gives a missing standard error, as there.
+real scalar _xhdfe_quiet_table(string scalar name, string scalar level)
+{
+    real rowvector b, v, se, st, p
+    string matrix stripe
+    real scalar k, df, tdist, crit, a
+
+    if (rows(st_matrix("e(first)")) > 0) return(0)
+    b = st_matrix("e(b)")
+    stripe = st_matrixcolstripe("e(b)")
+    k = cols(b)
+    if (rows(b) != 1 | k == 0) return(0)
+    if (any(stripe[., 1] :!= "") | any(strpos(stripe[., 2], ".")) | any(strpos(stripe[., 2], "#"))) {
+        return(0)
+    }
+    if (hasmissing(b) | any(b :== 0)) return(0)
+    v = diagonal(st_matrix("e(V)"))'
+    if (cols(v) != k | hasmissing(v) | any(v :< 0)) return(0)
+    df = st_numscalar("e(df_r)")
+    tdist = (rows(df) > 0)
+    if (tdist) {
+        if (df >= .) return(0)
+    }
+    se = sqrt(v) :/ (v :> 0)
+    st = b :/ se
+    a = (100 - strtoreal(level)) / 200
+    if (tdist) {
+        p = 2 * ttail(df, abs(st))
+        crit = invttail(df, a)
+    }
+    else {
+        df = .
+        p = 2 * normal(-abs(st))
+        crit = -invnormal(a)
+    }
+    st_matrix(name, (b \ se \ st \ p \ (b - crit :* se) \ (b + crit :* se) \
+        J(1, k, df) \ J(1, k, crit) \ J(1, k, 0)))
+    st_matrixrowstripe(name, (J(9, 1, ""),
+        ("b", "se", (tdist ? "t" : "z"), "pvalue", "ll", "ul", "df", "crit", "eform")'))
+    st_matrixcolstripe(name, stripe)
+    return(tdist ? 1 : 2)
 }
 end
 

@@ -1,6 +1,6 @@
 # xhdfe Python help
 
-Package documentation version: 2.35.1.20261125. Use `python -m xhdfe --version`
+Package documentation version: 2.41.0.20261208. Use `python -m xhdfe --version`
 to inspect the installed package rather than relying on this static document.
 
 Version 2.32.0 adds the reduced-system tier, on by default for eligible CPU
@@ -379,6 +379,10 @@ xhdfe.HdfeRegressor(
     slope_solver=None,
     slope_scores=None,
     slope_csr_owner=None,
+    reduced_pcg_joint=None,
+    reduced_pcg_device=None,
+    tiled_normal=None,
+    slope_cg_accept=None,
 )
 ```
 
@@ -430,10 +434,37 @@ Main options:
 - `reduced_pcg`: the reduced-system tier for the fits of this regressor:
   `True` on, `False` off, `None` (default) the process default (see
   "Reduced-system tier" below). Any other value raises `TypeError`.
-- `reduced_pcg_cuda`: the experimental CUDA variant of that tier for the fits
+- `reduced_pcg_cuda`: the CUDA variant (on by default since 2.37.0) of that tier for the fits
   of this regressor that run on CUDA: `True` requests it, `False` does not,
   `None` (default) the process default (see "Reduced-system tier" below). It
   has no effect on CPU fits. Any other value raises `TypeError`.
+- `reduced_pcg_joint`: the joint factor of the CPU tier for the fits of this
+  regressor (on by default since 2.37.0): `True` on, `False` off, `None`
+  (default) the process value (see "Joint factor of the tier" below). Any other
+  value raises `TypeError`.
+- `reduced_pcg_device`: the device PCG controller of the CUDA tier for the fits of
+  this regressor (new in 2.37.1): `True` on, `False` off, `None` (default) the
+  environment variable `XHDFE_READY_RESIDENT_TEST` (`device` on), else off. It is
+  the controller of the resident Ready study and acts only in builds with that API
+  (the private Stata plugin); the CMake Python modules ignore it. Any other value
+  raises `TypeError`.
+- `tiled_normal`: tiled accumulation of the normal equations of the OLS moments for
+  the fits of this regressor (new in 2.37.1): `True` on, `False` off, `None`
+  (default) the environment variable `XHDFE_ORIGINAL_NORMAL_TILED` (`1` on), else
+  off. Any other value raises `TypeError`.
+- `slope_cg_accept`: in the automatic refinement of a `reghdfe-comparable` CUDA
+  fit with heterogeneous slopes, when the slow-mode stall rule stops a stage's
+  block conjugate-gradient stage, the iterate it left is accepted if the stage's
+  certificate (the checks every stage passes) and the slope-block target (normally
+  1e-9) pass, and if budget is left after the work done so far, which counts the
+  sweeps that the reported iterations leave out and charges a failed GPU attempt
+  its whole budget; only the conjugate-gradient stopping rule at the stage's
+  internal tolerance is waived (new in 2.38.1). Any other breakdown, an exhausted
+  budget, the first solve, an explicit `convergence`, weights and fits with
+  retained effects keep the path of earlier versions (a restart, or a refusal when
+  no budget is left). `True` on, `False` off (2.38.0's decision), `None` (default)
+  the environment variable `XHDFE_CUDA_SLOPE_CG_ACCEPT` (`0` off), else on. Any
+  other value raises `TypeError`.
 - `reduced_pcg_apply_fine`: the finer blocks of the segment pass of the tier's
   operator for the fits of this regressor: an integer from 1 to 8 (1 keeps the
   blocks of 2.34.2), `"auto"` (the automatic rule of the data), or `None`
@@ -444,7 +475,16 @@ Main options:
   `weighted_cpu_route`; the property of the same name reads it and sets it
   between fits, so that one regressor can fit under several requests.
 - `tolerance_mode`: `reghdfe-comparable` (default), `xhdfe-fast`, or
-  `strict-residual`. `strict-residual` treats a final absolute check as
+  `strict-residual`. Since 2.38.0, in `reghdfe-comparable` fits the
+  collinearity check of the clustered path accumulates its moments in fixed
+  local arrays with the same expressions, which can matter only for a
+  regressor at the boundary of the check; the coefficients, the covariance,
+  the fit statistics and `xhdfe-fast` fits are unchanged.
+  `XHDFE_COLLINEARITY_FIXED=0`, read once per process, restores the former
+  accumulation (diagnostic); `XHDFE_FIT_STATS_CHUNKED=1` sums the fit
+  statistics in fixed blocks of rows on the thread team instead (diagnostic,
+  off by default: the last bits of `r2_` and `r2_within_` can then differ).
+  `strict-residual` treats a final absolute check as
   authoritative, may use additional iterations up to `max_iter`, and raises a
   non-convergence error if that check is not met. On the CPU the check is the
   largest absolute group mean of the absorbed outcome and of every absorbed
@@ -615,8 +655,8 @@ the forest preconditioner and `"direct"` sparse direct factorisation, both CPU
 only. The route requires the reduced-system tier to be on, automatic absorption
 and convergence in `reghdfe-comparable` mode, and no retained effects or saved
 group variable. Turn off the absorption cache, FE-structure cache and mobility
-profile for these fits. CUDA also needs `reduced_pcg_cuda=True` or its environment
-setting. Accepted fits report method code 9 and pass the slope certificate.
+profile for these fits. On CUDA it also needs the tier's CUDA variant, on by
+default since 2.37.0 (`reduced_pcg_cuda=False` turns it off). Accepted fits report method code 9 and pass the slope certificate.
 
 Set the option in the `HdfeRegressor` constructor or set its `slope_solver`
 property between fits. Supply slope terms to the array `fit` method as above.
@@ -625,6 +665,27 @@ The `feols` formula interface accepts ordinary fixed-effect terms.
 checks the per-fit environment switches `XHDFE_EXPERIMENT_SLOPE_DIRECT=1`,
 `XHDFE_EXPERIMENT_SLOPE_NETWORK=1`, then `XHDFE_EXPERIMENT_SLOPE_SCHUR=1`, and
 otherwise leaves the solver off.
+
+`"auto"` applies on the CPU to three effects and one slope with its intercept,
+with the same conditions. The standard absorber starts, and the fit makes at
+most one `"schur"` attempt when a trigger read between its iterations predicts
+a long run: every 12 iterations it reads the update error over the tolerance,
+and with three falling readings above 1 it predicts the remaining iterations
+from the faster observed contraction; the attempt starts when that prediction
+and the remaining budget both reach the iterations already spent in the phase
+and at least 16 iterations remain (with two flat intervals there is no
+prediction, and the remaining budget alone decides). An accepted attempt is
+published as `"schur"` would publish it, with `num_iterations_` the solver's
+iterations and the absorber's earlier iterations in
+`slope_solver_discarded_iters_`; a declined one, including a decline for
+memory (`memory`) or for any other error of the solver (`network_error`),
+leaves the absorber's iterates, stopping rule and `max_iter` budget as they
+were. The decision reads no
+environment variable, timing or machine load. `slope_solver_tried_` and
+`slope_solver_network_iters_` report the attempt, and
+`slope_solver_trigger_phase_`, `slope_solver_trigger_iter_` and
+`slope_solver_trigger_phase_iter_` where it started; an eligible fit whose
+trigger never fired reports status `not_triggered`.
 
 `slope_scores` and `slope_csr_owner` are optional booleans for two-way cluster
 score reuse (when the cluster partitions match the ordinary effects) and
@@ -739,7 +800,7 @@ declines because an allocation failed, the tier repeats it once on the coarse
 blocks and publishes that second result, and the fit writes no absorption-cache
 entry. `None` follows the process value: the environment variable
 `XHDFE_REDUCED_PCG_APPLY_FINE`, read once per process (`auto` or an integer
-from 0 to 8, `0` read as 1), otherwise the built-in value, `1`. The fit
+from 0 to 8, `0` read as 1), otherwise the built-in value, `auto` (since 2.37.0; `1` before). The fit
 reports the request in force (`reduced_pcg_fine_request_`, `"auto"` or `"1"`
 to `"8"`), its source (`reduced_pcg_fine_source_`: `"request"`,
 `"environment"` or `"built-in"`), the factor the attempt chose and its blocks
@@ -757,7 +818,27 @@ say which blocks the attempt chose, not that the kernel ran on them;
 went through the kernel, and it is 0 when the chosen blocks were applied in
 none.
 
-The tier has an experimental CUDA variant, off by default and the one
+Joint factor of the tier. When the tier's Jacobi recurrence is slow on the CPU
+(sparse mobility networks: long chains of firms, few movers), a read-only probe
+at its iterations 6 and 12 projects the work left and, where an exact factor of
+the reduced system pays for itself within hard budgets, builds it once for the
+fit and finishes every column with it; each column then leaves only when an
+energy verdict on the factor confirms its convergence. Where the probe declines
+(for example on large, well-connected panels, where the budgets refuse the
+factor in a few hundredths of a second), the tier runs as without the factor,
+bit for bit. The result stays within the precision contract either way; the
+certificate and the acceptance trigger of the tier are unchanged, and a failure
+of the factor repeats the tier without it. The constructor argument
+`reduced_pcg_joint` sets it for the fits of one regressor: `True` on, `False`
+off, `None` (default) the process value, the environment variable
+`XHDFE_REDUCED_PCG_JOINT` (`0` off, `1` on; read once per process), and
+otherwise on (since 2.37.0). It acts only where the CPU tier takes the fit
+(`reghdfe-comparable` mode, unweighted, no slopes, two to five absorbed
+effects); it is ignored on CUDA and in `xhdfe-fast`. The idea of a joint factor
+decided by an early probe, the probe's iterations and its hard budgets follow
+Leo Liu's [fereg](https://github.com/leoliu0/fereg).
+
+The tier has a CUDA variant, on by default since 2.37.0 and the one
 exception to the condition of no CUDA request above. A fit that runs on CUDA
 (`XHDFE_GPU_BACKEND=cuda`), meets the other conditions, requests the variant
 and uses no mobility profile, absorption cache or FE-structure cache attempts
@@ -767,7 +848,7 @@ those described above, computed on the CPU. The constructor argument
 `reduced_pcg_cuda` requests it for the fits of one regressor: `True` requests
 it and `False` does not, whatever the process default; `None` (the default)
 follows the process default, the environment variable `XHDFE_REDUCED_PCG_CUDA`
-(`1` requests the variant; read once per process), and otherwise off. It has
+(`1` requests the variant, `0` keeps it off; read once per process), and otherwise on. It has
 no effect on CPU fits, and `reduced_pcg=False` (or `XHDFE_REDUCED_PCG=0` with
 `reduced_pcg=None`) keeps both the tier and its CUDA variant off. The
 regressor has no backend argument: each fit follows the value of

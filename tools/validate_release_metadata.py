@@ -173,12 +173,12 @@ def validate(expected_version: str) -> None:
         "stata/xhdfe.pkg version is not aligned",
     )
     _require(
-        _capture("stata/xfepout.pkg", r"^v\s+(\S+)") == "1.14.7",
-        "stata/xfepout.pkg must record version 1.14.7",
+        _capture("stata/xfepout.pkg", r"^v\s+(\S+)") == "1.14.9",
+        "stata/xfepout.pkg must record version 1.14.9",
     )
     _require(
         _capture("stata/xfepout.ado", r'^\s*return local package_version\s+"([^"]+)"')
-        == f"1.14.7 {stata_date}",
+        == f"1.14.9 {stata_date}",
         "xfepout's shared estimation/version-query identity is stale",
     )
     for retired in (
@@ -224,6 +224,12 @@ def validate(expected_version: str) -> None:
     # remain mandatory here; the staged net-install validator checks the actual
     # CI-built binaries after platform assembly.
     generated_plugins = {"stata/xhdfe.plugin", "stata/xfepout.plugin"}
+    # Optional Linux resident binaries (xhdfeupload, rgpu): the public tree omits
+    # them, and the site stager leaves their directives out when they are absent.
+    optional_resident = {
+        relative for relative in package_files
+        if re.fullmatch(r"stata/xhdfe_rgpu_[A-Za-z0-9_.+-]+\.(?:plugin|so)", relative)
+    }
     cuda_helpers = ("xhdfegpu-install.sh", "xhdfegpu-smoke.do")
     xhdfe_manifest = set(_read("stata/xhdfe.pkg").splitlines())
     for name in cuda_helpers:
@@ -240,7 +246,7 @@ def validate(expected_version: str) -> None:
         generated_plugins.issubset(package_files),
         "Stata package manifests must reference both generated plugins",
     )
-    for relative in sorted(package_files - generated_plugins):
+    for relative in sorted(package_files - generated_plugins - optional_resident):
         _require(
             (ROOT / relative).is_file(),
             f"required Stata package file is missing: {relative}",

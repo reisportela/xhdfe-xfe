@@ -126,6 +126,22 @@ pairs=(
   "src/reduced_schur_pcg.hpp:r/xhdfe/src/reduced_schur_pcg.hpp"
   "src/reduced_schur_pcg.hpp:share/xhdfe_estimation_cpp/src/reduced_schur_pcg.hpp"
   "stata/src/reduced_schur_pcg.hpp:share/xhdfe_estimation_cpp/stata/src/reduced_schur_pcg.hpp"
+  "src/reduced_schur_escalation.cpp:stata/src/reduced_schur_escalation.cpp"
+  "src/reduced_schur_escalation.cpp:r/xhdfe/src/reduced_schur_escalation.cpp"
+  "src/reduced_schur_escalation.cpp:share/xhdfe_estimation_cpp/src/reduced_schur_escalation.cpp"
+  "stata/src/reduced_schur_escalation.cpp:share/xhdfe_estimation_cpp/stata/src/reduced_schur_escalation.cpp"
+  "src/reduced_schur_escalation.hpp:stata/src/reduced_schur_escalation.hpp"
+  "src/reduced_schur_escalation.hpp:r/xhdfe/src/reduced_schur_escalation.hpp"
+  "src/reduced_schur_escalation.hpp:share/xhdfe_estimation_cpp/src/reduced_schur_escalation.hpp"
+  "stata/src/reduced_schur_escalation.hpp:share/xhdfe_estimation_cpp/stata/src/reduced_schur_escalation.hpp"
+  "src/reduced_schur_joint.cpp:stata/src/reduced_schur_joint.cpp"
+  "src/reduced_schur_joint.cpp:r/xhdfe/src/reduced_schur_joint.cpp"
+  "src/reduced_schur_joint.cpp:share/xhdfe_estimation_cpp/src/reduced_schur_joint.cpp"
+  "stata/src/reduced_schur_joint.cpp:share/xhdfe_estimation_cpp/stata/src/reduced_schur_joint.cpp"
+  "src/reduced_schur_joint.hpp:stata/src/reduced_schur_joint.hpp"
+  "src/reduced_schur_joint.hpp:r/xhdfe/src/reduced_schur_joint.hpp"
+  "src/reduced_schur_joint.hpp:share/xhdfe_estimation_cpp/src/reduced_schur_joint.hpp"
+  "stata/src/reduced_schur_joint.hpp:share/xhdfe_estimation_cpp/stata/src/reduced_schur_joint.hpp"
   "src/sparse_rank.hpp:stata/src/sparse_rank.hpp"
   "src/sparse_rank.hpp:r/xhdfe/src/sparse_rank.hpp"
   "src/sparse_rank.hpp:share/xhdfe_estimation_cpp/src/sparse_rank.hpp"
@@ -206,12 +222,13 @@ pairs=(
   "stata/xhdfe.sthlp:share/xhdfe_estimation_cpp/stata/xhdfe.sthlp"
 )
 
-# Every installed Stata helper/help must accompany the mirrored command.
-# Checking only xhdfe.ado/sthlp missed an old xhdfe_estat without firststage.
+# Every Stata frontend and its runtime sources accompany the mirrored command.
 while read -r marker name rest; do
-  [[ "${marker}" == "f" ]] || continue
+  [[ "${marker}" == "f" || "${marker}" == "F" ]] || continue
   case "${name}" in
-    *.ado|*.sthlp) pairs+=("stata/${name}:share/xhdfe_estimation_cpp/stata/${name}") ;;
+    *.ado|*.sthlp|*.do|*.sh|*.py|*.cu|*.cuh)
+      pairs+=("stata/${name}:share/xhdfe_estimation_cpp/stata/${name}")
+      ;;
   esac
 done < "stata/xhdfe.pkg"
 while read -r marker name rest; do
@@ -230,11 +247,17 @@ for source in reduced_schur_pcg_cuda.cu \
               reduced_schur_pcg_cuda.hpp reduced_schur_pcg_cuda_controller.cpp \
               reduced_schur_pcg_cuda_controller.hpp reduced_schur_pcg_cuda_layout.hpp \
               reduced_schur_pcg_cuda_memory.hpp \
-              mixed_network.hpp mixed_network_impl.hpp network_device.hpp network_cuda.cu; do
+              mixed_network.hpp mixed_network_impl.hpp network_device.hpp network_cuda.cu \
+              slope_auto.hpp; do
   for mirror in stata/src r/xhdfe/src share/xhdfe_estimation_cpp/src \
                 share/xhdfe_estimation_cpp/stata/src; do
     pairs+=("src/${source}:${mirror}/${source}")
   done
+done
+# The opt-in Stata resident build needs this guarded dependency closure.
+for source in cuda_support.hpp lockstep_controller.hpp shadow_controller.hpp \
+              shadow_iteration.cu shadow_iteration.hpp; do
+  pairs+=("stata/src/${source}:share/xhdfe_estimation_cpp/stata/src/${source}")
 done
 status=0
 for pair in "${pairs[@]}"; do

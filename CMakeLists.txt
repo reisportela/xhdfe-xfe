@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(xhdfe VERSION 2.35.1.20261125 LANGUAGES CXX)
+project(xhdfe VERSION 2.41.0.20261208 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -46,6 +46,9 @@ option(XHDFE_ENABLE_METAL "Enable Metal backend for GPU acceleration." OFF)
 option(XHDFE_REQUIRE_OPENMP
        "Require OpenMP for production builds; OFF is for local diagnostics only."
        ON)
+# Test builds only: the controls of slopesolver(auto)'s hand-over (src/slope_auto.hpp) and the module's
+# _slope_auto_test_hooks(), for tests/analytic_precision/slope_auto_contract.py. Never on in a production build.
+option(XHDFE_SLOPE_AUTO_TEST_HOOKS "Compile the slopesolver(auto) test controls (tests only)." OFF)
 set(XHDFE_GPU_BACKEND_DEFAULT "cpu" CACHE STRING "Default GPU backend (cpu|cuda|metal).")
 
 function(xhdfe_enable_native_tuning target_name)
@@ -166,6 +169,8 @@ set(XHDFE_SOURCES
     src/auto_team_registry.cpp
     src/fe_absorption.cpp
     src/reduced_schur_pcg.cpp
+    src/reduced_schur_escalation.cpp
+    src/reduced_schur_joint.cpp
     src/schwarz_demean.cpp
     src/akm_kss.cpp
     src/akm_projection.cpp
@@ -214,6 +219,9 @@ add_library(xhdfe ${XHDFE_SOURCES})
 target_include_directories(xhdfe PUBLIC include)
 target_link_libraries(xhdfe PUBLIC Eigen3::Eigen)
 target_compile_definitions(xhdfe PUBLIC HDFE_GPU_BACKEND_DEFAULT="${XHDFE_GPU_BACKEND_DEFAULT}")
+if(XHDFE_SLOPE_AUTO_TEST_HOOKS)
+    target_compile_definitions(xhdfe PUBLIC XHDFE_SLOPE_AUTO_TEST_HOOKS)
+endif()
 if(MSVC)
     target_compile_options(xhdfe PRIVATE /bigobj)
 elseif(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -386,11 +394,29 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME ${_target} COMMAND $<TARGET_FILE:${_target}>)
     endforeach()
+    # perf/fora-iteracoes-20261206, candidate 2 (7dec2026): run_ols_fast_from_xtx_moments repeats the prelude of
+    # run_ols_fast_from_xtx; on the same inputs both take the same branch (origin shift, wide normal equations, the
+    # normal one) and leave the same bits (tests/ols_moments_prelude_unit.cpp), with the production flags.
+    add_executable(xhdfe_ols_moments_prelude_unit tests/ols_moments_prelude_unit.cpp)
+    target_include_directories(xhdfe_ols_moments_prelude_unit PRIVATE src)
+    target_link_libraries(xhdfe_ols_moments_prelude_unit PRIVATE xhdfe)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(xhdfe_ols_moments_prelude_unit PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        xhdfe_enable_native_tuning(xhdfe_ols_moments_prelude_unit)
+        target_compile_options(xhdfe_ols_moments_prelude_unit PRIVATE -O3 -ffast-math
+            -fno-finite-math-only -funroll-loops -ftree-vectorize
+            -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math
+            -fassociative-math -freciprocal-math)
+    endif()
+    add_test(NAME xhdfe_ols_moments_prelude_unit COMMAND $<TARGET_FILE:xhdfe_ols_moments_prelude_unit>)
     # Point 19 (17nov2026): the reduced tier's sum of the remaining levels, formed in 64
     # bits before anything reads it (build_geometry). Header-level; the signed-overflow
     # sanitizer in trap mode (no sanitizer runtime needed) stops the test on any int sum
     # that overflows, on top of the production flags.
-    add_executable(xhdfe_reduced_pcg_level_sum_contract tests/reduced_pcg_level_sum_contract.cpp)
+    add_executable(xhdfe_reduced_pcg_level_sum_contract tests/reduced_pcg_level_sum_contract.cpp
+                   src/reduced_schur_joint.cpp)
     target_include_directories(xhdfe_reduced_pcg_level_sum_contract PRIVATE src)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(xhdfe_reduced_pcg_level_sum_contract PRIVATE OpenMP::OpenMP_CXX)
@@ -409,6 +435,110 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME xhdfe_reduced_pcg_level_sum_contract
              COMMAND $<TARGET_FILE:xhdfe_reduced_pcg_level_sum_contract>)
+    # S1 (perf/joint-factor-20261130): the joint factor's probe and continuation on P2a's synthetic systems,
+    # against exact least squares (tests/reduced_pcg_joint_unit.cpp), with the production flags.
+    add_executable(xhdfe_reduced_pcg_joint_unit tests/reduced_pcg_joint_unit.cpp src/reduced_schur_escalation.cpp
+                   src/reduced_schur_joint.cpp)
+    target_include_directories(xhdfe_reduced_pcg_joint_unit PRIVATE src include tests)
+    target_link_libraries(xhdfe_reduced_pcg_joint_unit PRIVATE Eigen3::Eigen)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(xhdfe_reduced_pcg_joint_unit PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        xhdfe_enable_native_tuning(xhdfe_reduced_pcg_joint_unit)
+        target_compile_options(xhdfe_reduced_pcg_joint_unit PRIVATE -O3 -ffast-math
+            -fno-finite-math-only -funroll-loops -ftree-vectorize
+            -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math
+            -fassociative-math -freciprocal-math)
+    endif()
+    add_test(NAME xhdfe_reduced_pcg_joint_unit COMMAND $<TARGET_FILE:xhdfe_reduced_pcg_joint_unit>)
+    # P1 (pacote/2410-20261207): the gate with prices at the values admission of the joint factor's build
+    # (src/reduced_schur_escalation.cpp, BuildContext::run), on P2a's synthetic systems, with the product's prices and
+    # without them (tests/reduced_pcg_price_gate_unit.cpp), with the production flags and the library's OpenMP
+    # definition (its teams of 8).
+    add_executable(xhdfe_reduced_pcg_price_gate_unit tests/reduced_pcg_price_gate_unit.cpp
+                   src/reduced_schur_escalation.cpp src/reduced_schur_joint.cpp)
+    target_include_directories(xhdfe_reduced_pcg_price_gate_unit PRIVATE src include tests)
+    target_link_libraries(xhdfe_reduced_pcg_price_gate_unit PRIVATE Eigen3::Eigen)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(xhdfe_reduced_pcg_price_gate_unit PRIVATE OpenMP::OpenMP_CXX)
+        target_compile_definitions(xhdfe_reduced_pcg_price_gate_unit PRIVATE HDFE_USE_OPENMP)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        xhdfe_enable_native_tuning(xhdfe_reduced_pcg_price_gate_unit)
+        target_compile_options(xhdfe_reduced_pcg_price_gate_unit PRIVATE -O3 -ffast-math
+            -fno-finite-math-only -funroll-loops -ftree-vectorize
+            -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math
+            -fassociative-math -freciprocal-math)
+    endif()
+    add_test(NAME xhdfe_reduced_pcg_price_gate_unit COMMAND $<TARGET_FILE:xhdfe_reduced_pcg_price_gate_unit>)
+    # G7 stage 3 (perf/g7-auto-20261206): slopesolver(auto)'s trigger rule (src/slope_auto.hpp) replayed on the
+    # update_error readings of the four G7 cells (tests/fixtures/slope_auto_trigger_g7.txt, from the trace of
+    # Verifications/g7_declives_20261205/etapa3/traco_01): every decision, h and q as recorded there, with the
+    # production flags.
+    add_executable(xhdfe_slope_auto_trigger_unit tests/slope_auto_trigger_unit.cpp)
+    target_include_directories(xhdfe_slope_auto_trigger_unit PRIVATE src include)
+    target_link_libraries(xhdfe_slope_auto_trigger_unit PRIVATE Eigen3::Eigen)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        xhdfe_enable_native_tuning(xhdfe_slope_auto_trigger_unit)
+        target_compile_options(xhdfe_slope_auto_trigger_unit PRIVATE -O3 -ffast-math
+            -fno-finite-math-only -funroll-loops -ftree-vectorize
+            -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math
+            -fassociative-math -freciprocal-math)
+    endif()
+    add_test(NAME xhdfe_slope_auto_trigger_unit COMMAND $<TARGET_FILE:xhdfe_slope_auto_trigger_unit>
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/slope_auto_trigger_g7.txt)
+    # G1 (perf/g1-joint-values-20261204): the joint factor's values pass on the fit's team against the serial
+    # assembly, bit for bit, with reduced teams, injected reservation failures, the fallback inside an active
+    # region, the switch and a negative control (tests/reduced_pcg_values_team_unit.cpp), with the production
+    # flags. POSIX hosts: the switch and the thread limit run in spawned children.
+    if(NOT WIN32)
+        add_executable(xhdfe_reduced_pcg_values_team_unit tests/reduced_pcg_values_team_unit.cpp
+                       src/reduced_schur_escalation.cpp)
+        target_include_directories(xhdfe_reduced_pcg_values_team_unit PRIVATE src include tests)
+        target_link_libraries(xhdfe_reduced_pcg_values_team_unit PRIVATE Eigen3::Eigen)
+        if(OpenMP_CXX_FOUND)
+            target_link_libraries(xhdfe_reduced_pcg_values_team_unit PRIVATE OpenMP::OpenMP_CXX)
+            # The observer behind threads_used reads the team only in OpenMP builds.
+            target_compile_definitions(xhdfe_reduced_pcg_values_team_unit PRIVATE HDFE_USE_OPENMP)
+        endif()
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            xhdfe_enable_native_tuning(xhdfe_reduced_pcg_values_team_unit)
+            target_compile_options(xhdfe_reduced_pcg_values_team_unit PRIVATE -O3 -ffast-math
+                -fno-finite-math-only -funroll-loops -ftree-vectorize
+                -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math
+                -fassociative-math -freciprocal-math)
+        endif()
+        add_test(NAME xhdfe_reduced_pcg_values_team_unit COMMAND $<TARGET_FILE:xhdfe_reduced_pcg_values_team_unit>)
+    endif()
+    # G2 (perf/g2-probe-pattern-20261206): the joint factor's probe and pattern on the fit's team against a frozen
+    # copy of the serial passes of f8bef61b2 and against the serial path, vector by vector, with teams of 1 to 48,
+    # reduced teams, injected reservation failures, short rooms, the fallback inside an active region, the decisions
+    # of the build at the admission boundaries, the switches and the negative controls
+    # (tests/reduced_pcg_probe_pattern_team_unit.cpp), with the production flags. Its copy of the engine is compiled
+    # with XHDFE_JOINT_TEAM_TEST_HOOKS (the negative controls), which no production build defines. POSIX hosts: the
+    # switches and the thread limit run in spawned children.
+    if(NOT WIN32)
+        add_executable(xhdfe_reduced_pcg_probe_pattern_team_unit tests/reduced_pcg_probe_pattern_team_unit.cpp
+                       src/reduced_schur_escalation.cpp)
+        target_include_directories(xhdfe_reduced_pcg_probe_pattern_team_unit PRIVATE src include tests)
+        target_link_libraries(xhdfe_reduced_pcg_probe_pattern_team_unit PRIVATE Eigen3::Eigen)
+        target_compile_definitions(xhdfe_reduced_pcg_probe_pattern_team_unit PRIVATE XHDFE_JOINT_TEAM_TEST_HOOKS)
+        if(OpenMP_CXX_FOUND)
+            target_link_libraries(xhdfe_reduced_pcg_probe_pattern_team_unit PRIVATE OpenMP::OpenMP_CXX)
+            # The observer behind threads_used reads the team only in OpenMP builds.
+            target_compile_definitions(xhdfe_reduced_pcg_probe_pattern_team_unit PRIVATE HDFE_USE_OPENMP)
+        endif()
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            xhdfe_enable_native_tuning(xhdfe_reduced_pcg_probe_pattern_team_unit)
+            target_compile_options(xhdfe_reduced_pcg_probe_pattern_team_unit PRIVATE -O3 -ffast-math
+                -fno-finite-math-only -funroll-loops -ftree-vectorize
+                -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math
+                -fassociative-math -freciprocal-math)
+        endif()
+        add_test(NAME xhdfe_reduced_pcg_probe_pattern_team_unit
+                 COMMAND $<TARGET_FILE:xhdfe_reduced_pcg_probe_pattern_team_unit>)
+    endif()
     if(XHDFE_ENABLE_CUDA)
         # The CUDA operator's device smoke (package 2): it compiles the operator source
         # itself with XHDFE_REDUCED_CUDA_TEST_HOOKS (the source cells of the device-built
@@ -655,6 +785,17 @@ if(XHDFE_BUILD_PYTHON)
                         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cg_breakdown.py)
             set_tests_properties(xhdfe_cg_breakdown PROPERTIES
                 ENVIRONMENT "XHDFE_GPU_BACKEND=cpu;XHDFE_TEST_BUILD_DIR=$<TARGET_FILE_DIR:py_hdfe_v11>")
+            # S1 (30nov2026): run_group_joint is run_group plus one block; the adapter's contract on synthetic data
+            # (memory after the factor, transient failures, the absorption cache across fresh processes).
+            add_test(
+                NAME xhdfe_reduced_pcg_joint_source_contract
+                COMMAND ${Python3_EXECUTABLE} -B
+                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/reduced_pcg_joint_source_contract.py)
+            add_test(
+                NAME xhdfe_reduced_pcg_joint_adapter_contract
+                COMMAND ${Python3_EXECUTABLE} -B
+                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/reduced_pcg_joint_adapter_contract.py
+                        --module $<TARGET_FILE:py_hdfe_v11>)
             foreach(contract cg_restart_budget cg_projection_full_covariance cg_final_step)
                 add_test(
                     NAME xhdfe_${contract}
@@ -671,6 +812,41 @@ if(XHDFE_BUILD_PYTHON)
                         --module-dir $<TARGET_FILE_DIR:py_hdfe_v11>)
             set_tests_properties(xhdfe_audit_20260804_contracts PROPERTIES
                 ENVIRONMENT "XHDFE_GPU_BACKEND=cpu")
+            # perf/fora-iteracoes-20261206 (7dec2026): contracts that compare, bit for bit, two code paths of one
+            # build (the switch restores the earlier path). The equality is proven for the reference build, GCC with
+            # -march=native as on the development host; other compilers give the new paths their own last bits, and
+            # the public CI compares against oracles. Candidate 2: the collinearity Gram and the cross-products in
+            # local tables and the Gram formed once give the dynamic code that XHDFE_COLLINEARITY_FIXED=0 restores
+            # (with --base-module the scripts also compare against a frozen main).
+            if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND XHDFE_ENABLE_MARCH_NATIVE)
+                foreach(contract gram_once collinearity_fixed)
+                    add_test(
+                        NAME xhdfe_${contract}_contract
+                        COMMAND ${Python3_EXECUTABLE} -I -B
+                                ${CMAKE_CURRENT_SOURCE_DIR}/tests/${contract}_contract.py
+                                --module $<TARGET_FILE:py_hdfe_v11>)
+                    set_tests_properties(xhdfe_${contract}_contract PROPERTIES
+                        ENVIRONMENT "XHDFE_GPU_BACKEND=cpu")
+                endforeach()
+                # perf/fora-iteracoes-20261206, candidate 3 (7dec2026): the components team pass for one pair (two effects), against
+                # counts known by construction, today's function at one thread and the verify mode (synthetic designs).
+                add_test(
+                    NAME xhdfe_dof_single_pair_team_contract
+                    COMMAND ${Python3_EXECUTABLE} -I -B
+                            ${CMAKE_CURRENT_SOURCE_DIR}/tests/dof_single_pair_team_contract.py
+                            --module $<TARGET_FILE:py_hdfe_v11>)
+                set_tests_properties(xhdfe_dof_single_pair_team_contract PROPERTIES
+                    ENVIRONMENT "XHDFE_GPU_BACKEND=cpu")
+                # perf/fora-iteracoes-20261206, candidate 4 (7dec2026): the clustered scores on the team above eight regressors give,
+                # bit for bit, the serial loop that XHDFE_OLS_FUSED_CLUSTER=0 restores.
+                add_test(
+                    NAME xhdfe_cluster_runs_team_contract
+                    COMMAND ${Python3_EXECUTABLE} -I -B
+                            ${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster_runs_team_contract.py
+                            --module $<TARGET_FILE:py_hdfe_v11>)
+                set_tests_properties(xhdfe_cluster_runs_team_contract PROPERTIES
+                    ENVIRONMENT "XHDFE_GPU_BACKEND=cpu")
+            endif()
         endif()
     endif()
 endif()

@@ -991,6 +991,12 @@ jobs:
             stata/xhdfegelbachcoefplot.ado stata/xhdfegelbachcoefplot.sthlp
             stata/xhdfegpu.ado stata/xhdfegpu.sthlp
             stata/xhdfegpu-install.sh stata/xhdfegpu-smoke.do
+            stata/xhdfe_example_upload.do stata/xhdfeupload.ado stata/xhdfeupload.sthlp
+            stata/_xhdfe_rgpu_load.ado stata/xhdfe_rgpu.ado stata/xhdfe_rgpu.sthlp stata/xhdfe_rgpu_post.ado
+            stata/xhdfe_rgpu_loader.py stata/xhdfe_rgpu_bridge.py stata/xhdfe_rgpu_upload.py
+            stata/xhdfe_rgpu_select.py stata/xhdfe_rgpu_binding.py stata/xhdfe_rgpu_absorb.py
+            stata/xhdfe_rgpu_inference.py stata/xhdfe_rgpu_absorb.cu stata/xhdfe_rgpu_absorb.cuh
+            stata/xhdfe_rgpu_geometry.cu stata/xhdfe_rgpu_inference.cu
             stata/xfepout.ado stata/xfepout.sthlp stata/xfepout.pkg
             stata/stata.toc
           )
@@ -1023,8 +1029,22 @@ jobs:
             local stage; stage="$(mktemp -d)"
             cp "$xhdfe_src" "$stage/xhdfe.plugin"
             cp "$xfe_src"   "$stage/xfepout.plugin"
-            local s license_name
+            local s license_name resident
             for s in "${SHARED[@]}"; do cp "$s" "$stage/"; done
+            # Optional Linux resident binaries declared by stata/xhdfe.pkg: staged in a
+            # Linux bundle when present, as tools/stage_stata_netinstall_site.sh does;
+            # otherwise their directives are left out of the staged descriptor.
+            while read -r resident; do
+              if [[ "$zipname" == xhdfe_xfe-stata-linux-* && -f "stata/$resident" ]]; then
+                cp "stata/$resident" "$stage/"
+                continue
+              fi
+              [[ "$zipname" != xhdfe_xfe-stata-linux-* ]] ||
+                echo "Optional Linux resident binary unavailable: $resident" >&2
+              awk -v name="$resident" '!(($1 == "f" || $1 == "F") && $2 == name)' \
+                "$stage/xhdfe.pkg" > "$stage/xhdfe.pkg.kept"
+              mv "$stage/xhdfe.pkg.kept" "$stage/xhdfe.pkg"
+            done < <(awk '($1 == "f" || $1 == "F") && $2 ~ /^xhdfe_rgpu_.*\.(plugin|so)$/ { print $2 }' stata/xhdfe.pkg)
             for s in "${LICENSE_MATERIALS[@]}"; do
               if [[ "$s" == third_party/eigen-3.4.0/* ]]; then
                 license_name="Eigen-3.4.0-$(basename "$s")"

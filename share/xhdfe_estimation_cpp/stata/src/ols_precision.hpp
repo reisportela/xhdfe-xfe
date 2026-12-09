@@ -6,6 +6,20 @@
 
 namespace hdfe { namespace detail {
 
+// The installed OLS declarations retain their original signatures.
+OlsResult run_ols_fast_from_xtx(const Eigen::VectorXd& y,
+    const Eigen::Ref<const Eigen::MatrixXd>& X, const Eigen::VectorXd* weights,
+    StandardErrorType se_type, double total_sum_squares, double within_sum_squares,
+    const Eigen::MatrixXd& xtx, const Eigen::VectorXd& xty,
+    double n_effective, bool weights_are_frequencies, bool num_threads_explicit,
+    ParallelWorkObserver* parallel_observer, bool centre_response);
+
+OlsResult run_ols_cluster_with_response_origin(const Eigen::VectorXd& y,
+    const Eigen::Ref<const Eigen::MatrixXd>& X, const std::vector<Eigen::VectorXi>& clusters,
+    double total_sum_squares, double within_sum_squares, ClusterDofMethod g_df, bool g_adj,
+    double n_effective, bool num_threads_explicit, ParallelWorkObserver* observer,
+    ClusterPasses* passes);
+
 OlsResult precise_classical_reference(const Eigen::VectorXd& y,
     const Eigen::Ref<const Eigen::MatrixXd>& X,const Eigen::VectorXd* weights,
     bool frequency,ParallelWorkObserver* observer);

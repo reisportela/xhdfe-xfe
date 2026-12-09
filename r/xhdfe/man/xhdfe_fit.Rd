@@ -174,15 +174,15 @@ reduced-system tier for this fit; see \code{\link{xhdfe}}.}
 \code{TRUE}, request CPU for eligible weighted CUDA fits. See \code{\link{xhdfe}}.}
 
 \item{reduced_pcg_cuda}{\code{NULL} (default), \code{TRUE} or \code{FALSE}:
-the experimental CUDA variant of that tier for this fit, on CUDA fits
-only; see \code{\link{xhdfe}}.}
+the CUDA variant of that tier for this fit, on CUDA fits only; see
+\code{\link{xhdfe}}.}
 
 \item{reduced_pcg_apply_fine}{\code{NULL} (default), \code{"auto"} or an
 integer from 1 to 8: the finer blocks of that tier's segment pass for this
 fit; see \code{\link{xhdfe}}.}
 
 \item{slope_solver}{\code{NULL}, \code{"off"}, \code{"schur"},
-\code{"network"} or \code{"direct"}; see \code{\link{xhdfe}}.}
+\code{"network"}, \code{"direct"} or \code{"auto"}; see \code{\link{xhdfe}}.}
 
 \item{slope_scores}{optional logical for cluster score reuse;
 see \code{\link{xhdfe}}.}

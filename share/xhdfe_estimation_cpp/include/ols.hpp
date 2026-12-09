@@ -71,6 +71,29 @@ struct ClusterPasses {
 
 bool cluster_shared_passes_enabled();
 
+// CPU overheads C1 (perf/cpu-overheads-20261130): while an OlsComparableScope opened with `on` lives on this
+// thread, the contiguous cluster path of compute_covariance (non-decreasing identifiers, at most 8 columns) forms
+// the meat in one pass over request-independent blocks of rows, combined in block order: each cluster's score is
+// accumulated as before, only the association of the meat's sum changes (last bits of V, within the contract).
+// The regressor opens it for reghdfe-comparable fits only, so xhdfe-fast keeps its bits.
+// XHDFE_OLS_FUSED_CLUSTER=0, read once per process, keeps the former passes (diagnostic).
+class OlsComparableScope {
+public:
+    explicit OlsComparableScope(bool on) noexcept;
+    ~OlsComparableScope();
+    OlsComparableScope(const OlsComparableScope&) = delete;
+    OlsComparableScope& operator=(const OlsComparableScope&) = delete;
+
+private:
+    bool on_;
+};
+
+bool ols_fused_cluster_active() noexcept;
+
+// True while an OlsComparableScope opened with `on` lives on this thread (a reghdfe-comparable fit): the gate of
+// the CPU-overheads changes that move last bits (F1, the chunked fit statistics), each with its own switch.
+bool ols_comparable_scope_active() noexcept;
+
 // X_for_residuals: when set (2SLS), the coefficients are solved on X (the
 // instrumented second-stage design) but residuals/rss/sigma2/R2 and the robust
 // or clustered meat use u = y - X_for_residuals * beta (the actual regressors),

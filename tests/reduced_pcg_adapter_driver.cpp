@@ -1,5 +1,6 @@
 // Driver of the R1 adapter (src/reduced_schur_pcg.cpp) on synthetic data,
-// linked against its object with a stub certify_absorption_result that
+// linked against its object (since 2.37.0 also those of src/reduced_schur_joint.cpp
+// and src/reduced_schur_escalation.cpp, which solve() reaches) with a stub certify_absorption_result that
 // computes the certificate measure for unit weights (raw ids, the
 // dominant-origin scale, the limit 8 min(tol, 1e-9)). Gate A only: it checks
 // the adapter's plumbing (code compaction with both paths, acceptance, the

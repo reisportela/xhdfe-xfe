@@ -53,6 +53,22 @@ import tempfile
 
 import numpy as np
 
+
+def run_child(*args, **kwargs):
+    """subprocess.run of one child fit; with XHDFE_TEST_LOCK naming a lock file (read by this parent only), the
+    child runs holding that file's flock, one hold per child (package D, 24nov2026: a machine shared with timing
+    measurements)."""
+    path = os.environ.get("XHDFE_TEST_LOCK")
+    if not path:
+        return subprocess.run(*args, **kwargs)
+    import fcntl
+    with open(path) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return subprocess.run(*args, **kwargs)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
 REQUIRED = (
     "absorption_method_used", "abs_residual_", "abs_residual_rel_", "coef_", "conf_int_",
     "converged_", "covariance_", "df_a_", "df_m_", "df_resid_", "fe_num_levels_", "nobs_",
@@ -236,12 +252,17 @@ def launch(script, module, out, label, scenario, step="", extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("XHDFE_")}
     env.update({"XHDFE_GPU_BACKEND": "cpu", "XHDFE_ABSORPTION_CACHE_MODE": "off", "XHDFE_FE_STRUCTURE_MODE": "off",
                 "XHDFE_MOBILITY_MODE": "off", "XHDFE_REDUCED_PCG_TRACE": "2", "XHDFE_DEBUG_SOLVER": "1",
-                "OMP_WAIT_POLICY": "passive"})
+                "OMP_WAIT_POLICY": "passive",
+                # package D (24nov2026): the blocks of the frozen module, whatever the built-in value
+                "XHDFE_REDUCED_PCG_APPLY_FINE": "1",
+                # 1dec2026: bit identity is checked with these off; the comparable-only class (ii) levers of 2.38.0 (C1, F1, I1a) change the last bits of V by design and have their own contracts with limits
+                # (ols_fused_cluster, fit_stats_chunked, collinearity_fixed).
+                "XHDFE_OLS_FUSED_CLUSTER": "0", "XHDFE_FIT_STATS_CHUNKED": "0", "XHDFE_COLLINEARITY_FIXED": "0"})
     if extra:
         env.update(extra)
     command = [sys.executable, "-B", "-I", str(script), "--child", "--module", str(module), "--scenario", scenario,
                "--label", label, "--out", str(out), "--step", step]
-    done = subprocess.run(command, env=env, capture_output=True, text=True)
+    done = run_child(command, env=env, capture_output=True, text=True)
     if done.returncode != 0:
         raise RuntimeError(f"{label}: child failed ({done.returncode}): {done.stderr[-2000:]}")
     return out / label
@@ -324,10 +345,12 @@ def parent(args) -> int:
 
     def three(scenario, extra=None, tag=""):
         arms = {}
-        for arm, env in (("on", {}), ("off", {"XHDFE_REDUCED_PCG_CHAT_STOP": "0"}), ("base", None)):
-            module = args.frozen_module if env is None else args.module
+        # The frozen arm runs with the D10 state of "off" (1dec2026, Astra round 03): the phase chain
+        # SP2 ignores the switch, and a frozen module with D10 (2.37.x) then gives its former rule.
+        for arm, module, env in (("on", args.module, {}), ("off", args.module, {"XHDFE_REDUCED_PCG_CHAT_STOP": "0"}),
+                                 ("base", args.frozen_module, {"XHDFE_REDUCED_PCG_CHAT_STOP": "0"})):
             arms[arm] = records(launch(script, module, out, f"{scenario}{tag}_{arm}", scenario,
-                                       extra={**(extra or {}), **(env or {})}))
+                                       extra={**(extra or {}), **env}))
         on, off, base = arms["on"], arms["off"], arms["base"]
         if not on:
             fail(f"{scenario}{tag}: no records")

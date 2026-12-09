@@ -12,6 +12,7 @@ namespace hdfe {
 
 namespace detail {
 class ParallelWorkObserver;
+struct AbsorptionResult;  // fe_absorption.hpp
 struct StrictSweepExitRequest;  // package B, stage 2a' (fe_absorption.hpp)
 
 /** \brief Internal (F2-A): the CPU automatic route selector's answer for one fit. */
@@ -64,7 +65,7 @@ enum class ToleranceMode { XhdfeFast, ReghdfeComparable, StrictResidual };
  *  HdfeOptions::reduced_pcg_cuda uses the same three states for the CUDA
  *  variant of the tier, whose process switch is the environment variable
  *  XHDFE_REDUCED_PCG_CUDA when it is exactly 1 (on) or 0 (off), otherwise
- *  the built-in value (detail::kReducedPcgCudaBuiltIn, off). */
+ *  the built-in value (detail::kReducedPcgCudaBuiltIn, on since 2.37.0). */
 enum class ReducedPcgRequest { Default, On, Off };
 
 /** \brief The two values of HdfeOptions::reduced_pcg_apply_fine besides an
@@ -76,10 +77,13 @@ enum class ReducedPcgRequest { Default, On, Off };
 constexpr int kReducedPcgApplyFineUnset = 0;
 constexpr int kReducedPcgApplyFineAuto = -1;
 
-/** \brief Request for the separate mixed-network slope solver. */
-enum class SlopeSolverRequest { Unset, Off, Schur, Network, Direct };
+/** \brief Request for the separate mixed-network slope solver. Auto (G7 stage 3): the CPU sweeps first, and one
+ *  attempt of the network (schur) when a trigger read between their iterations predicts a long run (slope_auto.hpp).
+ *  Appended last, so that no existing value moves. */
+enum class SlopeSolverRequest { Unset, Off, Schur, Network, Direct, Auto };
 enum class SlopeSolverSource { Builtin, Environment, Global, Option };
-enum class SlopeSolverStatus { Off, Ineligible, Declined, Accepted };
+/** NotTriggered: an eligible slopesolver(auto) fit whose trigger never fired (appended last). */
+enum class SlopeSolverStatus { Off, Ineligible, Declined, Accepted, NotTriggered };
 
 constexpr SlopeSolverRequest kSlopeSolverBuiltIn = SlopeSolverRequest::Off;
 
@@ -90,13 +94,14 @@ inline const char* slope_solver_request_name(SlopeSolverRequest request) noexcep
     case SlopeSolverRequest::Schur: return "schur";
     case SlopeSolverRequest::Network: return "network";
     case SlopeSolverRequest::Direct: return "direct";
+    case SlopeSolverRequest::Auto: return "auto";
     }
     return "invalid";
 }
 
 inline bool parse_slope_solver_request(std::string_view value, SlopeSolverRequest& request) noexcept {
     for (auto mode : {SlopeSolverRequest::Off, SlopeSolverRequest::Schur,
-                      SlopeSolverRequest::Network, SlopeSolverRequest::Direct}) {
+                      SlopeSolverRequest::Network, SlopeSolverRequest::Direct, SlopeSolverRequest::Auto}) {
         if (value == slope_solver_request_name(mode)) {
             request = mode;
             return true;
@@ -121,6 +126,7 @@ inline const char* slope_solver_status_name(SlopeSolverStatus status) noexcept {
     case SlopeSolverStatus::Ineligible: return "ineligible";
     case SlopeSolverStatus::Declined: return "declined";
     case SlopeSolverStatus::Accepted: return "accepted";
+    case SlopeSolverStatus::NotTriggered: return "not_triggered";
     }
     return "invalid";
 }
@@ -135,6 +141,14 @@ struct SlopeSolverDiagnostics {
     bool scores_used = false;
     // Actual assembly, even on a subsequently declined attempt.
     bool csr_owner_used = false;
+    // The arm of the network attempt actually made (accepted or declined), or Unset; its iterations.
+    SlopeSolverRequest tried = SlopeSolverRequest::Unset;
+    int network_iters = 0;
+    // slopesolver(auto): the trigger's phase (1 the primary solve, 2 and above its refinement stages; 0 when it did
+    // not fire), the iterations of the fit (P) and of that phase (k) at the trigger.
+    int trigger_phase = 0;
+    int trigger_iter = 0;
+    int trigger_phase_iter = 0;
 
     void reset_outcome(const char* not_attempted = "not_reached") noexcept {
         used = SlopeSolverRequest::Unset;
@@ -143,6 +157,11 @@ struct SlopeSolverDiagnostics {
         discarded_iters = 0;
         scores_used = false;
         csr_owner_used = false;
+        tried = SlopeSolverRequest::Unset;
+        network_iters = 0;
+        trigger_phase = 0;
+        trigger_iter = 0;
+        trigger_phase_iter = 0;
     }
 };
 
@@ -222,7 +241,7 @@ struct HdfeOptions {
     ReducedPcgRequest reduced_pcg = ReducedPcgRequest::Default; //!< The reduced-system tier for this fit: Default follows the process switch, On and Off override it. The resulting effective switch (detail::reduced_pcg_effective) decides the tier's entry, the absorption-cache tag, the fold of the tier's observation and the tier's diagnostics; with it off every output and the cache key are those of the tier switched off for the process. Last member, so that no existing member moves.
     int fe_collinear_omission_cols = 0;                    //!< Internal (E2, 16nov2026): the leading columns of the absorbed X that the regressor's fit omits when the absorption annihilates them (its FE-collinearity rule, detail::kFeCollinearTol). The heterogeneous-slope block certificate judges such an annihilated column in its input scale, not in its absorbed scale (rounding noise). 0, the default, keeps the absorbed scale for every column. Set by the regressor's fit only; appended so that no existing member moves. Not user-facing.
     bool fe_collinear_centred = false;                     //!< Internal (E2, 16nov2026): the model of that fit has a constant (explicit or absorbed), so its FE-collinearity rule also tests the centred sum of squares; the certificate applies the same variant. Set with fe_collinear_omission_cols. Not user-facing.
-    ReducedPcgRequest reduced_pcg_cuda = ReducedPcgRequest::Default; //!< The experimental CUDA variant of the reduced-system tier for this fit: Default follows the process switch (off unless the environment variable XHDFE_REDUCED_PCG_CUDA is exactly 1, read once per process), On and Off override it (detail::reduced_pcg_cuda_effective). Read only by the tier's entry of a reghdfe-comparable fit that requests CUDA, which still needs the effective reduced_pcg switch and no mobility profile, absorption cache or FE-structure cache; inert for every other fit. Appended so that no existing member moves.
+    ReducedPcgRequest reduced_pcg_cuda = ReducedPcgRequest::Default; //!< The experimental CUDA variant of the reduced-system tier for this fit: Default follows the process switch (on since 2.37.0 unless the environment variable XHDFE_REDUCED_PCG_CUDA is exactly 0, read once per process), On and Off override it (detail::reduced_pcg_cuda_effective). Read only by the tier's entry of a reghdfe-comparable fit that requests CUDA, which still needs the effective reduced_pcg switch and no mobility profile, absorption cache or FE-structure cache; inert for every other fit. Appended so that no existing member moves.
     detail::StrictSweepExitRequest* strict_sweep_exit = nullptr; //!< Internal (package B, stage 2a', 18nov2026): the request of a strict-residual fit in scope of the CUDA acceptance, set by the regressor on its primary absorption only; the CUDA sweep route reads it once, after the polish of a sweep exit (fe_absorption.hpp). Appended so that no existing member moves. Not user-facing.
     bool weighted_cpu_route = false;                       //!< Explicit request to run an eligible weighted CUDA fit on CPU.
     bool partial_out_allow_mlsmr_repair = false;            //!< xfepout delegated the solver for an analytically weighted partial-out.
@@ -233,6 +252,13 @@ struct HdfeOptions {
     bool slope_solver_from_global = false;                 //!< Stata adapter provenance for a recognised global request.
     std::optional<bool> slope_scores;                      //!< Per-fit override of eligible cluster score reuse.
     std::optional<bool> slope_csr_owner;                   //!< Per-fit override of sparse assembly by firm.
+    ReducedPcgRequest reduced_pcg_joint = ReducedPcgRequest::Default; //!< S1 (perf/joint-factor-20261130): the joint factor of the CPU reduced-system tier for this fit (a read-only probe of the recurrence asks for it where it pays; Verifications/fator_conjunto_20261130/). Default follows the process value (the environment variable XHDFE_REDUCED_PCG_JOINT: exactly 0 off, exactly 1 on, read once per process; otherwise the built-in value, on), On and Off override it (detail::reduced_pcg_joint_effective). Read only by the CPU tier's attempt of an eligible reghdfe-comparable fit where D10 applies; inert for every other fit. Appended so that no existing member moves.
+    ReducedPcgRequest reduced_pcg_device = ReducedPcgRequest::Default; //!< 2.37.1: the device PCG controller of the CUDA reduced tier for this fit (On/Off; Default reads XHDFE_READY_RESIDENT_TEST). Acts only in builds with the resident Ready study API (XHDFE_READY_RESIDENT_TEST_API, the private Stata plugin); other builds ignore it.
+    ReducedPcgRequest tiled_normal = ReducedPcgRequest::Default;       //!< 2.37.1: tiled accumulation of the normal equations of the OLS moments for this fit (On/Off; Default reads XHDFE_ORIGINAL_NORMAL_TILED). Builds without the x87 tiling ignore it.
+    ReducedPcgRequest cuda_slope_cg_accept = ReducedPcgRequest::Default; //!< 2.38.1: in an automatic refinement stage of the CUDA heterogeneous-slope continuation of a reghdfe-comparable, unweighted fit without retained effects, when the slow-mode stall rule stops the block CG, its iterate is accepted if the stage's certificate and the slope-block target pass and budget is left after all the work done (HdfeOptions::slope_stage_work); any other exit keeps the restarts (On/Off; Default reads XHDFE_CUDA_SLOPE_CG_ACCEPT, exactly 0 off, else on). Appended so that no existing member moves.
+    const std::function<bool(detail::AbsorptionResult&)>* slope_stage_accept = nullptr; //!< Internal (2.38.1): the stage acceptance that the heterogeneous-slope continuation hands to absorb_fixed_effects_cuda for a CG stage stopped by the slow-mode stall rule (it certifies its argument in place and says whether the stage accepts it). Never set by callers.
+    long long* slope_stage_work = nullptr; //!< Internal (2.38.1): the work ledger of the heterogeneous-slope continuation, which the acceptance of a stalled CG stage's iterate reads so that it never relies on work that `iterations` leaves out: the CUDA path adds the Irons-Tuck sweeps before each hand-off to the CG (before the CG starts), the uncounted polishing sweeps of a converged attempt, the sweeps of the optional Schwarz probe, and the whole budget of a GPU attempt that the mixed absorber discards (which exhausts the balance available to the acceptance). Set only by absorb_fixed_effects_v6; null elsewhere.
+    ReducedPcgRequest reduced_pcg_split = ReducedPcgRequest::Default; //!< Experimental CPU short-effect operator for a fit without retained effects. Default follows XHDFE_REDUCED_PCG_SPLIT (exactly 1 on, else off); On and Off override it.
 };
 
 /**

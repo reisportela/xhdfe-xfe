@@ -81,7 +81,7 @@ def worker(args):
 
 
 def y_offset(data):
-    assert data[:32].startswith(b"xhdfe_absorption_cache_v5")
+    assert data[:32].rstrip(b"\0") in (b"xhdfe_absorption_cache_v5", b"xhdfe_absorption_cache_v6")
     # Fixed fields are emitted individually; no C++ struct padding is stored.
     position = 32 + 32 + struct.calcsize("<6i4d3?3idi2d")
     for _ in range(2):

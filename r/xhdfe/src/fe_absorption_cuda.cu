@@ -4,6 +4,7 @@
 #include "n1_continuation.hpp"
 
 #include <cuda_runtime.h>
+#include <new>
 #include "weighted_two_by_two.hpp"
 #include "additive_cell_projection.hpp"
 #include <cub/cub.cuh>
@@ -2813,6 +2814,9 @@ int64_t gpu_cg_probe_cap() {
     return v;
 }
 
+// 2.38.1: the sweeps of the Schwarz probe below (K0 + W), which the slope continuation's work ledger charges.
+constexpr int kSchwarzProbeSweeps = 9;
+
 // Plain-Gauss-Seidel MAP-difficulty probe on a COPY of host y. Identical in form to the CPU
 // schwarz_probe_projected_iters so the projected-iters scale and the mswitch calibration carry
 // over unchanged. Returns +inf when not contracting. Does NOT mutate the caller's y.
@@ -2820,6 +2824,7 @@ double schwarz_probe_projected_iters_cuda(const std::vector<const int*>& g,
                                           const std::vector<int>& ng,
                                           const double* y, int n, double tol) {
     const int K0 = 5, W = 4, NS = K0 + W;
+    static_assert(5 + 4 == kSchwarzProbeSweeps, "the slope work ledger charges the probe's sweeps");
     const int D = static_cast<int>(g.size());
     std::vector<std::vector<double>> cnt(D), sum(D);
     for (int d = 0; d < D; ++d) {
@@ -2927,6 +2932,11 @@ bool should_use_cuda_adaptive_cg(const std::vector<GpuFeInput>& fe_inputs,
         yptr = ys.data();
     }
     const double proj = schwarz_probe_projected_iters_cuda(gp, ng, yptr, m, eff_tol);
+    // 2.38.1: the probe's sweeps (on at most n rows) go to the slope continuation's work ledger, charged as full
+    // sweeps (HdfeOptions::slope_stage_work; Astra round 03).
+    if (options.slope_stage_work != nullptr) {
+        *options.slope_stage_work += kSchwarzProbeSweeps;
+    }
     const bool go = proj > schwarz_auto_mswitch_cuda();
     if (gpu_cg_diag_enabled()) {
         std::fprintf(stderr,
@@ -3868,12 +3878,15 @@ bool complete_cuda_tail_on_host(const Eigen::VectorXd& warm_y,
 // process): XHDFE_TEST_CUDA_CG_BREAKDOWN=<k> (k >= 1) breaks down the first
 // CUDA block-CG stage of the process that reaches its iteration k, before that
 // iteration's step, as a real breakdown would; "<k>:all" breaks down every CG
-// stage of the process at its iteration k. Any other value leaves the hook
-// off. It lets tests/analytic_precision/cuda_fast_restart_contract.py exercise
+// stage of the process at its iteration k; "<k>:stall" (2.38.1) breaks down the
+// first one as the slow-mode stall rule would, so that the acceptance of a
+// stalled stage's iterate can be tested on demand, and "<k>:stall:all" every one.
+// Any other value leaves the hook off. It lets tests/analytic_precision/cuda_fast_restart_contract.py exercise
 // the restart on demand; nothing else reads it.
 struct CudaCgTestBreakdown {
     int iteration = 0;  // 0: off
     bool every_stage = false;
+    bool as_stall = false;  // 2.38.1: reported as the slow-mode stall
 };
 
 const CudaCgTestBreakdown& cuda_cg_test_breakdown() {
@@ -3889,6 +3902,13 @@ const CudaCgTestBreakdown& cuda_cg_test_breakdown() {
         } else if (std::strcmp(end, ":all") == 0) {
             out.iteration = static_cast<int>(k);
             out.every_stage = true;
+        } else if (std::strcmp(end, ":stall") == 0) {
+            out.iteration = static_cast<int>(k);
+            out.as_stall = true;
+        } else if (std::strcmp(end, ":stall:all") == 0) {
+            out.iteration = static_cast<int>(k);
+            out.every_stage = true;
+            out.as_stall = true;
         }
         return out;
     }();
@@ -3896,6 +3916,26 @@ const CudaCgTestBreakdown& cuda_cg_test_breakdown() {
 }
 
 std::atomic<int> g_cuda_cg_test_breakdowns{0};
+
+// Test hook, tests and diagnostics only (inert unless set, read once per process; 2.38.1, Astra round 03):
+// XHDFE_TEST_CUDA_THROW_AT_HANDOFF=<n> (n >= 1) throws std::bad_alloc once, at the n-th hand-off of the process from
+// the Irons-Tuck sweeps to a block-CG stage, after those sweeps and before the CG, as an allocation failure would;
+// absorb_fixed_effects_cuda_impl then reports a failed attempt. It lets tests/cuda_slope_handover_contract.py check
+// that the heterogeneous-slope continuation's work ledger keeps the work of an attempt that fails half-way.
+int cuda_test_throw_at_handoff() {
+    static const int n = [] {
+        const char* e = std::getenv("XHDFE_TEST_CUDA_THROW_AT_HANDOFF");
+        if (e == nullptr || *e == '\0') return 0;
+        char* end = nullptr;
+        const long k = std::strtol(e, &end, 10);
+        return (end != e && *end == '\0' && k >= 1 && k <= std::numeric_limits<int>::max())
+                   ? static_cast<int>(k)
+                   : 0;
+    }();
+    return n;
+}
+
+std::atomic<int> g_cuda_test_handoffs{0};
 
 // Test hook, tests and diagnostics only (inert unless set, read once per process):
 // XHDFE_TEST_CUDA_STRICT_LSMR_REJECT=1 rejects the state that the strict device
@@ -6259,6 +6299,8 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                         static_cast<std::size_t>(cg_width), 0.0);
                     bool any_deferred = false;
                     int slow_mode_deferrals = 0;
+                    // 2.38.1: the stage stopped by the slow-mode stall rule (result.cuda_cg_breakdown_reason).
+                    bool slow_mode_stalled = false;
                     // F1 rev. 2: a genuine slow mode keeps shrinking the step geometrically
                     // (CG), so progress, not a count, stops the deferrals: a lane breaks down
                     // when its step has not fallen by 10 % in kSlowModeStallWindow consecutive
@@ -6366,7 +6408,10 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                         cg_iters = iter;
                         if (!cg_breakdown && iter == test_breakdown_iteration &&
                             cuda_cg_test_breakdown_due(iter)) {
-                            report_cg_breakdown("test-forced", iter, -1, 0.0, 0.0, 0.0);
+                            report_cg_breakdown(cuda_cg_test_breakdown().as_stall ? "test-forced-stall"
+                                                                                   : "test-forced",
+                                                iter, -1, 0.0, 0.0, 0.0);
+                            slow_mode_stalled = cuda_cg_test_breakdown().as_stall;
                             cg_breakdown = true;
                         }
                         if (cg_breakdown) {
@@ -6421,6 +6466,7 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                                         }
                                         if (deferrals_since_progress[lane] >= kSlowModeStallWindow) {
                                             defer = false;
+                                            slow_mode_stalled = true;
                                             event = "breakdown stage=slow-mode-stalled";
                                         } else if (lane_deferrals[lane] >= kSlowModeMaxDeferrals) {
                                             defer = false;
@@ -6584,6 +6630,7 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                     }
                     result.iterations = counted_before + cg_iters;
                     result.cg_restart_required = !converged;
+                    result.cuda_cg_breakdown_reason = converged ? 0 : (slow_mode_stalled ? 1 : 2);
                     have_cg_iteration_count = true;
                     if (normalized_small_cg) {
                         cuda_check(
@@ -6652,6 +6699,16 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                                          : (accel_handoff_reason == 2 ? "cap" : "other"),
                                      preceding_iterations, it_seconds, uncounted,
                                      options.max_iter, cg_budget);
+                    }
+                    // 2.38.1: the sweeps before this hand-off go to the slope continuation's work ledger
+                    // (HdfeOptions::slope_stage_work) before the CG starts, so that a failure inside the CG cannot
+                    // lose them (Astra round 03).
+                    if (options.slope_stage_work != nullptr) {
+                        *options.slope_stage_work += uncounted;
+                    }
+                    if (after_sweeps && cuda_test_throw_at_handoff() > 0 &&
+                        g_cuda_test_handoffs.fetch_add(1) + 1 == cuda_test_throw_at_handoff()) {
+                        throw std::bad_alloc();
                     }
                     run_cuda_cg(sweep_order, preceding_iterations, budget_charge);
                     if (f2_stage_trace) {
@@ -7191,6 +7248,10 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                 }
             }
             published_polish_sweeps = polish_done;
+            // 2.38.1: sweeps that `iterations` leaves out go to the slope continuation's work ledger.
+            if (!strict_tolerance && options.slope_stage_work != nullptr) {
+                *options.slope_stage_work += polish_done;
+            }
             if (strict_tolerance) {
                 result.iterations += polish_done;
                 if (final_max > polish_tol) {
@@ -7834,7 +7895,9 @@ static bool restart_three_fe_after_cg(const Eigen::Ref<const Eigen::VectorXd>& y
 //    MLSMR with the caller's options (hdfe_regressor_v11.cpp,
 //    primary.cg_restart_required). The caller certifies the result like any
 //    CUDA absorption and applies its acceptance gates unchanged.
-// A broken attempt is never reused (AbsorptionResult::cg_restart_required),
+// A broken attempt is never reused (AbsorptionResult::cg_restart_required; 2.38.1's one exception: an automatic
+// refinement stage of the heterogeneous-slope continuation may accept the iterate of a slow-mode stall that passes
+// the stage's certificate and slope-block target, HdfeOptions::slope_stage_accept, absorb_fixed_effects_cuda),
 // and the 2.30.1 cold MAP never runs in this shape. `iterations` counts the
 // broken stage, every attempt and the LSMR, never more than max_iter; with no
 // budget left the fit is refused with all of it counted. One trace line
@@ -8125,6 +8188,36 @@ bool absorb_fixed_effects_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
         solver_fe_tolerance, true);
     if (!ok || !result.cg_restart_required) return ok;
 
+    // 2.38.1: in an automatic refinement stage of the heterogeneous-slope continuation (HdfeOptions::slope_stage_accept,
+    // set by absorb_fixed_effects_v6 in unweighted reghdfe-comparable fits), the iterate a CG stage left when the
+    // slow-mode stall rule stopped it (cuda_cg_breakdown_reason 1; never another breakdown or the budget) goes to the
+    // stage's acceptance rule (its certificate and the slope-block target) before any restart, and is returned when it
+    // passes; otherwise every restart below runs exactly as before. On akm_v02_secondreg_small the block CG broke down by its slow-mode
+    // stall rule in about half of the fits (GPU nondeterminism near the roundoff floor), with an iterate whose
+    // slope-block residual (4e-11 to 2e-10) already met the stage's 1e-9 target, and the cold MAP below then cost
+    // 1,700 to 4,800 iterations without meeting it.
+    // The rule certifies the result in place (no copy, no move), so any exception inside it (an allocation in the
+    // certificate) leaves the iterate's data intact and counts as a declined stage: the flags the rule set are put
+    // back and the restarts run, which read only the result's counters before replacing it. The rule also declines
+    // when no budget is left after all the work done so far, counting what `iterations` leaves out
+    // (HdfeOptions::slope_stage_work): then the budget guard below decides, as in 2.38.0 (Astra round 02).
+    if (options.slope_stage_accept != nullptr && result.cuda_cg_breakdown_reason == 1 &&
+        std::any_of(fe_inputs.begin(), fe_inputs.end(),
+                    [](const GpuFeInput& fe) { return fe.is_slope; })) {
+        bool accepted = false;
+        try {
+            accepted = (*options.slope_stage_accept)(result);
+        } catch (...) {
+            accepted = false;
+        }
+        if (accepted) {
+            return ok;
+        }
+        result.converged = false;
+        result.precision_certified = false;
+        result.cg_restart_required = true;
+    }
+
     const bool ordinary_comparable =
         options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
         !options.retain_fixed_effects &&
@@ -8163,6 +8256,10 @@ bool absorb_fixed_effects_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
     // Restart on the GPU from the original RHS: a broken CG recurrence can
     // lose null-space components which a warm repair cannot recover.
     // (2.30.1, unchanged; for the three-FE family also under the switch at 0.)
+    // 2.38.1: the slow-mode stall of an automatic slope refinement stage may
+    // instead be accepted above (slope_stage_accept): its deferred steps passed
+    // the lambda_p rule, which bounds the roundoff the CG can carry out of the
+    // effects' span, and a permanent test grades such iterates against dense OLS.
     const int cg_iterations = result.iterations;
     if (cg_iterations >= options.max_iter) {
         result.converged = false;

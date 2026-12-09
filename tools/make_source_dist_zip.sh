@@ -65,7 +65,8 @@ copy_tree "${ROOT_DIR}/examples" "${PKG}/examples"
 copy_tree "${ROOT_DIR}/stata/src"     "${PKG}/stata/src"
 copy_tree "${ROOT_DIR}/stata/include" "${PKG}/stata/include"
 mkdir -p "${PKG}/stata/tools/_deps"
-for f in build-plugin.sh build-xfepout-plugin.sh cuda-common.sh macos-openmp.sh mingw_stdio_shim.h; do
+for f in build-plugin.sh build-xfepout-plugin.sh build-rgpu-absorb.sh build-rgpu-binding.sh \
+         cuda-common.sh macos-openmp.sh mingw_stdio_shim.h; do
   cp -a "${ROOT_DIR}/stata/tools/${f}" "${PKG}/stata/tools/${f}"
 done
 # Vendored Stata plugin dependencies (offline): Eigen tarball + stplugin SDK.
@@ -78,18 +79,24 @@ cp -a "${ROOT_DIR}/stata/tools/_deps/stplugin.c" "${PKG}/stata/tools/_deps/"
 cp -a "${ROOT_DIR}/tools/build_macos_stata.sh" "${PKG}/build_macos.sh"
 chmod +x "${PKG}/build_macos.sh"
 
-# Installable Stata surface. Plugins are intentionally excluded here because
-# the autonomous release bundle combines this source tree with the native
-# Linux/Windows/macOS binaries from the generated net-install site.
+# Stata source and runtime inputs. Native binaries are built separately.
 for f in "${ROOT_DIR}"/stata/*.ado "${ROOT_DIR}"/stata/*.sthlp \
-         "${ROOT_DIR}/stata/xhdfe_example_cluster.do" \
-         "${ROOT_DIR}/stata/xhdfe_example_partial_out.do" \
-         "${ROOT_DIR}/stata/xhdfegpu-install.sh" \
-         "${ROOT_DIR}/stata/xhdfegpu-smoke.do" \
          "${ROOT_DIR}"/stata/*.pkg "${ROOT_DIR}"/stata/stata.toc; do
   cp -a "$f" "${PKG}/stata/"
 done
-cp -a "${ROOT_DIR}/stata/LICENSE" "${ROOT_DIR}/stata/NOTICE" "${PKG}/stata/"
+package_payload="$(awk '
+  $1 == "f" || $1 == "F" {
+    if (NF != 2 || $2 !~ /^[[:alnum:]_.+-]+$/ || $2 == "." || $2 == "..") {
+      print "Invalid package file directive: " $0 > "/dev/stderr"
+      exit 1
+    }
+    if ($2 !~ /\.(ado|sthlp|plugin|so)$/ && !seen[$2]++) print $2
+  }
+' "${ROOT_DIR}/stata/xhdfe.pkg" "${ROOT_DIR}/stata/xfepout.pkg")"
+while IFS= read -r name; do
+  [[ -n "$name" ]] || continue
+  cp -a "${ROOT_DIR}/stata/$name" "${PKG}/stata/"
+done <<< "$package_payload"
 
 # ---- Python package -------------------------------------------------------
 copy_tree "${ROOT_DIR}/python" "${PKG}/python"
@@ -182,6 +189,14 @@ XHDFE_ENABLE_CUDA=auto bash stata/tools/build-xfepout-plugin.sh --linux --openmp
 
 Produces \`stata/xhdfe.plugin\` and \`stata/xfepout.plugin\`. Put them on the Stata
 adopath (next to \`xhdfe.ado\`). The \`xhdfegpu\` command automates the GPU case.
+
+The optional Stata resident upload path is for Linux x86-64 with CUDA SM90.
+Build its absorption library with \`bash stata/tools/build-rgpu-absorb.sh\`.
+Stata's Python environment needs NumPy and CuPy with their CUDA libraries.
+The Stata Python interface reads and checks the frame. For optional SPI
+capture, run \`bash stata/tools/build-rgpu-binding.sh\` with the local CPython
+development headers available. Add the complete \`stata/\` folder to Stata's
+ado-path.
 
 On a native macOS host, \`bash build_macos.sh [--stata /path/to/StataMP]\`
 performs every step below for this host's architecture, verifies the runtime's

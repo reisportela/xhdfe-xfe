@@ -41,6 +41,22 @@ import subprocess
 import sys
 from pathlib import Path
 
+
+def run_child(*args, **kwargs):
+    """subprocess.run of one child fit; with XHDFE_TEST_LOCK naming a lock file (read by this parent only), the
+    child runs holding that file's flock, one hold per child (package D, 24nov2026: a machine shared with timing
+    measurements)."""
+    path = os.environ.get("XHDFE_TEST_LOCK")
+    if not path:
+        return subprocess.run(*args, **kwargs)
+    import fcntl
+    with open(path) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return subprocess.run(*args, **kwargs)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
 FINAL = "xhdfe reduced_pcg event=final "
 TRACE = "xhdfe reduced_pcg "
 SECONDS = re.compile(r"seconds=\S+")
@@ -54,6 +70,9 @@ SCENARIOS = {
     "lowmob_plain": ([("lowmob", False, None)], {}, ["plain"], "cpu"),
     "pathlike_savefe": ([("pathlike", True, None)], {}, ["published"], "cpu"),
     "pathlike_plain": ([("pathlike", False, None)], {}, ["plain"], "cpu"),
+    # E1's projection runs without the joint factor (S1, 2.37.0) by design; its pair is the plain fit with S1 off.
+    "lowmob_plain_nojoint": ([("lowmob", False, None)], {"XHDFE_REDUCED_PCG_JOINT": "0"}, ["plain"], "cpu"),
+    "pathlike_plain_nojoint": ([("pathlike", False, None)], {"XHDFE_REDUCED_PCG_JOINT": "0"}, ["plain"], "cpu"),
     "weighted_savefe": ([("lowmob", True, "aweights")], {}, ["untouched"], "cpu"),
     "weighted_plain": ([("lowmob", False, "aweights")], {}, ["plain"], "cpu"),
     "zero_weights_savefe": ([("lowmob", True, "zeros")], {}, ["untouched"], "cpu"),
@@ -71,8 +90,12 @@ SCENARIOS = {
     "cuda_tier_fatal": ([("cuda_panel", True, None)], {"XHDFE_TEST_REDUCED_PCG_CUDA_FATAL": "1"},
                         ["refused"], "cuda"),
 }
-# The fit without saved effects whose final line a published fit must print.
-PLAIN_OF = {"lowmob_savefe": "lowmob_plain", "pathlike_savefe": "pathlike_plain",
+# The fit without saved effects whose final line a published fit must print. Since the joint factor became the
+# default (2.37.0) the plain fit of the tier escalates to it while E1's projection never does (the rule in
+# publish_savefe_projection), so the pair of a published fit is the plain fit with the joint factor off; the plain
+# fits by default stay compared with the frozen module (harness correction of 1dec2026, Astra round 02:
+# Verifications/sobrecustos_cpu_20261130/c6/trace_final_main_vs_main_savefe.txt).
+PLAIN_OF = {"lowmob_savefe": "lowmob_plain_nojoint", "pathlike_savefe": "pathlike_plain_nojoint",
             "krylov_savefe": "krylov_plain"}
 
 
@@ -194,9 +217,11 @@ def run(script, module, scenario):
     env = {k: v for k, v in os.environ.items() if not k.startswith("XHDFE_") and k != "LD_LIBRARY_PATH"}
     env.update(XHDFE_GPU_BACKEND=backend, XHDFE_MOBILITY_MODE="off", XHDFE_ABSORPTION_CACHE_MODE="off",
                XHDFE_FE_STRUCTURE_MODE="off", XHDFE_AUTO_TEAM_COORDINATION="0", XHDFE_REDUCED_PCG_TRACE="1",
-               XHDFE_AUTO_ROUTING_RETRY_DIAG="1", OMP_WAIT_POLICY="passive")
+               XHDFE_AUTO_ROUTING_RETRY_DIAG="1", OMP_WAIT_POLICY="passive",
+               # package D (24nov2026): the blocks of the frozen module, whatever the built-in value
+               XHDFE_REDUCED_PCG_APPLY_FINE="1")
     env.update(extra)
-    done = subprocess.run([sys.executable, "-B", "-I", str(script), "--child", str(module), "--scenario", scenario],
+    done = run_child([sys.executable, "-B", "-I", str(script), "--child", str(module), "--scenario", scenario],
                           env=env, capture_output=True, text=True)
     results = [json.loads(l[7:]) for l in done.stdout.splitlines() if l.startswith("RESULT ")]
     # Split stderr at the markers: the lines of each fit.
@@ -211,8 +236,16 @@ def run(script, module, scenario):
             "tail": done.stderr[-1500:] if len(results) != len(fits) else ""}
 
 
+# The joint factor's line (S1, 2.37.0) times each of its steps inside steps=name:seconds,...; the names and their
+# order stay compared, the times are masked like seconds= (harness error found on 1dec2026: the module 2.37.1
+# against itself failed, Verifications/sobrecustos_cpu_20261130/c6/trace_final_main_vs_main.txt).
+STEPS = re.compile(r"steps=\S+")
+STEP_TIME = re.compile(r"(\w+):[-+0-9.eE]+")
+
+
 def masked(lines):
-    return [SECONDS.sub("seconds=*", l) for l in lines if l.startswith(TRACE)]
+    return [STEPS.sub(lambda m: STEP_TIME.sub(r"\1:*", m.group(0)), SECONDS.sub("seconds=*", l))
+            for l in lines if l.startswith(TRACE)]
 
 
 def finals(lines):

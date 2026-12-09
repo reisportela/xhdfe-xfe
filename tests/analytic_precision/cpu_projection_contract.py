@@ -17,7 +17,7 @@ from cuda_weighted_cpu_route_contract import cov240k, grade, weight_vector, weig
 
 def cached_projection(path, n, p):
     data = path.read_bytes()
-    assert data[:32].rstrip(b"\0") == b"xhdfe_absorption_cache_v5"
+    assert data[:32].rstrip(b"\0") in (b"xhdfe_absorption_cache_v5", b"xhdfe_absorption_cache_v6")
     assert struct.unpack_from("<3i", data, 64) == (n, p, p)
     offset = 64 + struct.calcsize("<6i4d3?3idi2d")
     for _ in range(2):
@@ -81,7 +81,7 @@ def strict(core, output):
             print(method, name, "pass", model.num_iterations_, float(reading))
 
 
-def gauss_seidel(core, output):
+def gauss_seidel(core, output, legacy_cache=None):
     y, x, fes = cov240k(3)
     w = weight_vector("aw", len(y))
     oracle = weighted_oracle(y, x, fes, w, False)
@@ -111,6 +111,21 @@ def gauss_seidel(core, output):
     np.testing.assert_array_equal(warm.covariance_, model.covariance_)
     print("weighted gauss-seidel cache pass", flags)
 
+    if legacy_cache is not None:
+        legacy_bytes = legacy_cache.read_bytes()
+        assert legacy_bytes[:32].rstrip(b"\0") == b"xhdfe_absorption_cache_v5"
+        assert struct.unpack_from("<i", legacy_bytes, 84)[0] == 5
+        os.environ["XHDFE_ABSORPTION_CACHE"] = str(legacy_cache)
+        legacy = core.HdfeRegressor(**opts)
+        legacy.fit(y, x, fes=fes, weights=w, clusters=[fes[0]])
+        assert legacy.reduced_pcg_cache_hit_
+        assert legacy.num_iterations_ == model.num_iterations_
+        np.testing.assert_array_equal(legacy.coef_, model.coef_)
+        np.testing.assert_array_equal(legacy.covariance_, model.covariance_)
+        np.testing.assert_array_equal(legacy.residuals_, model.residuals_)
+        assert legacy_cache.read_bytes() == legacy_bytes
+        print("weighted gauss-seidel legacy refined cache pass", flags)
+
     # Nine RHS cross the width of the prototype's batches. A single block
     # projection must preserve proportional columns and their identified fit.
     os.environ["XHDFE_ABSORPTION_CACHE_MODE"] = "off"
@@ -128,7 +143,7 @@ def gauss_seidel(core, output):
     print("weighted gauss-seidel aliased pass", wide.num_iterations_, error, "scaled V", covariance)
 
 
-def run(module, output):
+def run(module, output, legacy_cache=None, only_weighted=False):
     for key in tuple(os.environ):
         if key.startswith("XHDFE_"):
             del os.environ[key]
@@ -139,8 +154,9 @@ def run(module, output):
     core = importlib.util.module_from_spec(load)
     load.loader.exec_module(core)
     print("module", core.__file__)
-    strict(core, output)
-    gauss_seidel(core, output)
+    if not only_weighted:
+        strict(core, output)
+    gauss_seidel(core, output, legacy_cache)
     print("cpu_projection_contract PASS")
 
 
@@ -148,5 +164,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("module", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--legacy-refined-cache", type=Path)
+    parser.add_argument("--only-weighted", action="store_true")
     args = parser.parse_args()
-    run(args.module, args.output)
+    run(args.module, args.output, args.legacy_refined_cache, args.only_weighted)

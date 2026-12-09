@@ -26,6 +26,7 @@
 #define XHDFE_SPARSE_RANK_HPP
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -563,12 +564,119 @@ inline void profile_line(const char* site, const char* path, const char* reason,
     std::cerr << line.str();
 }
 
+inline constexpr std::int64_t kComponentBitmapMaxCells = 1LL << 28;
+inline constexpr int kComponentBitmapMinRows = 1 << 20;
+inline constexpr int kComponentPrefixShortLimit = 64;
+inline constexpr int kComponentPrefixRowLimit = 1 << 15;
+
+inline bool component_prefix_size_eligible(int base_levels, int other_levels,
+                                           std::int64_t rows) noexcept {
+    const int short_levels = std::min(base_levels, other_levels);
+    return short_levels >= 2 && short_levels <= kComponentPrefixShortLimit &&
+           rows >= kComponentBitmapMinRows &&
+           static_cast<std::int64_t>(base_levels) * other_levels >
+               kComponentBitmapMaxCells;
+}
+
+// If the prefix joins all the short levels, every observed long level belongs
+// to the same component: it has an edge to some short level in the full graph.
+// The caller must establish that there are no empty levels on the long side.
+// Return the number of rows needed for the proof, or zero if inconclusive.
+template <typename ShortCode>
+inline int connected_prefix_rows(const int* long_ids, int rows, int short_levels,
+                                 ShortCode short_code) noexcept {
+    if (short_levels < 2 || short_levels > kComponentPrefixShortLimit) {
+        return 0;
+    }
+    // A collision can evict a witness. Only equal long identifiers supply an edge.
+    struct Witness {
+        int long_id = 0;
+        int short_level = -1;
+    };
+    std::array<Witness, 1 << 12> witnesses;
+    std::array<int, kComponentPrefixShortLimit> parent;
+    for (int level = 0; level < short_levels; ++level) {
+        parent[level] = level;
+    }
+    const auto root = [&parent](int level) {
+        while (parent[level] != level) {
+            level = parent[level];
+        }
+        return level;
+    };
+
+    int components = short_levels;
+    const int limit = std::min(rows, kComponentPrefixRowLimit);
+    for (int row = 0; row < limit; ++row) {
+        const int id = long_ids[row];
+        const int code = short_code(row);
+        if (code < 0 || code >= short_levels) {
+            return 0;
+        }
+        const auto bits = static_cast<std::uint32_t>(id);
+        auto& witness = witnesses[(bits ^ (bits >> 16)) & (witnesses.size() - 1)];
+        if (witness.short_level < 0 || witness.long_id != id) {
+            witness = {id, code};
+            continue;
+        }
+        if (witness.short_level == code) {
+            continue;
+        }
+        const int a = root(witness.short_level);
+        const int b = root(code);
+        if (a != b) {
+            parent[b] = a;
+            if (--components == 1) {
+                return row + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+inline int connected_dense_prefix_rows(const int* long_ids, const int* short_ids,
+                                       int rows, int short_min, int short_levels) noexcept {
+    return connected_prefix_rows(long_ids, rows, short_levels, [&](int row) noexcept {
+        const std::int64_t level = static_cast<std::int64_t>(short_ids[row]) - short_min;
+        return level >= 0 && level < short_levels ? static_cast<int>(level) : -1;
+    });
+}
+
+// The caller authenticates the number of distinct short IDs on these rows.
+// A positive result needs enough witnessed unions to connect all of them.
+// No ordering, dense ID span or observed degree is assumed.
+inline int connected_observed_prefix_rows(const int* long_ids, const int* short_ids,
+                                          int rows, int short_levels) noexcept {
+    struct Label {
+        int id = 0;
+        int code = -1;
+    };
+    std::array<Label, 2 * kComponentPrefixShortLimit> labels;
+    int seen = 0;
+    return connected_prefix_rows(long_ids, rows, short_levels, [&](int row) noexcept {
+        const int id = short_ids[row];
+        const auto bits = static_cast<std::uint32_t>(id);
+        std::size_t slot = (bits ^ (bits >> 16)) & (labels.size() - 1);
+        while (labels[slot].code >= 0 && labels[slot].id != id) {
+            slot = (slot + 1U) & (labels.size() - 1);
+        }
+        if (labels[slot].code < 0) {
+            if (seen == short_levels) {
+                return -1;
+            }
+            labels[slot] = {id, seen++};
+        }
+        return labels[slot].code;
+    });
+}
+
 // The component counter's own line under XHDFE_PROFILE_CPU (the marking test
-// of phase 1): which path formed the unions (marking or serial) and the modes
+// of phase 1): which path proved the count or formed the unions and the modes
 // of the two lookups. It may be written from inside a parallel region.
 inline void components_line(const char* path, const char* base_mode, const char* other_mode,
                             long long rows, long long cells,
-                            const std::chrono::steady_clock::time_point& start) {
+                            const std::chrono::steady_clock::time_point& start,
+                            int proof_rows = 0) {
     if (!profile_enabled()) {
         return;
     }
@@ -577,7 +685,11 @@ inline void components_line(const char* path, const char* base_mode, const char*
     std::ostringstream line;
     line << "cpu_profile label=sparse_rank site=components path=" << path
          << " base=" << base_mode << " other=" << other_mode << " n=" << rows
-         << " cells=" << cells << " ms=" << elapsed.count() << '\n';
+         << " cells=" << cells;
+    if (proof_rows > 0) {
+        line << " proof_rows=" << proof_rows;
+    }
+    line << " ms=" << elapsed.count() << '\n';
     std::cerr << line.str();
 }
 

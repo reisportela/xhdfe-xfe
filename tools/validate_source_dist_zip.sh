@@ -60,6 +60,8 @@ required_entries=(
   "xhdfe-src/third_party/pybind11-2.11.1/include/pybind11/pybind11.h"
   "xhdfe-src/stata/tools/build-plugin.sh"
   "xhdfe-src/stata/tools/build-xfepout-plugin.sh"
+  "xhdfe-src/stata/tools/build-rgpu-absorb.sh"
+  "xhdfe-src/stata/tools/build-rgpu-binding.sh"
   "xhdfe-src/stata/tools/cuda-common.sh"
   "xhdfe-src/stata/tools/macos-openmp.sh"
   "xhdfe-src/stata/xhdfegpu-install.sh"
@@ -72,6 +74,10 @@ required_entries=(
   "xhdfe-src/stata/NOTICE"
   "xhdfe-src/stata/xhdfe_example_cluster.do"
   "xhdfe-src/stata/xhdfe_example_partial_out.do"
+  "xhdfe-src/stata/xhdfe_example_upload.do"
+  "xhdfe-src/stata/xhdfeupload.ado"
+  "xhdfe-src/stata/xhdfeupload.sthlp"
+  "xhdfe-src/stata/src/xhdfe_rgpu_binding.cpp"
   "xhdfe-src/tools/check_no_raw_isfinite.cmake"
   "xhdfe-src/tools/check_verifier_device_fma.sh"
   "xhdfe-src/tools/validate_python_release_artifacts.py"
@@ -115,16 +121,25 @@ offline_doc="${TMP_DIR}/unpacked/xhdfe-src/BUILD_OFFLINE.md"
 notice="${TMP_DIR}/unpacked/xhdfe-src/NOTICE"
 source_root="${TMP_DIR}/unpacked/xhdfe-src"
 bash -n "${source_root}/stata/xhdfegpu-install.sh"
-for helper in xhdfegpu-install.sh xhdfegpu-smoke.do; do
+for helper in xhdfegpu-install.sh xhdfegpu-smoke.do xhdfe_rgpu_inference.cu xhdfe_rgpu_absorb_sm90_v2.so; do
   grep -Fxq "F ${helper}" "${source_root}/stata/xhdfe.pkg" || {
     echo "source archive descriptor does not install ${helper} as a runtime file" >&2
     exit 1
   }
 done
+while IFS= read -r name; do
+  [[ -f "${source_root}/stata/$name" ]] || {
+    echo "source archive is missing Stata package file $name" >&2
+    exit 1
+  }
+done < <(awk '($1 == "f" || $1 == "F") && $2 !~ /\.(plugin|so)$/ { print $2 }' \
+  "${source_root}/stata/xhdfe.pkg" "${source_root}/stata/xfepout.pkg")
 
 bash -n \
   "${source_root}/stata/tools/build-plugin.sh" \
   "${source_root}/stata/tools/build-xfepout-plugin.sh" \
+  "${source_root}/stata/tools/build-rgpu-absorb.sh" \
+  "${source_root}/stata/tools/build-rgpu-binding.sh" \
   "${source_root}/stata/tools/cuda-common.sh" \
   "${source_root}/stata/tools/macos-openmp.sh" \
   "${source_root}/tools/build_macos_openmp_runtime.sh" \

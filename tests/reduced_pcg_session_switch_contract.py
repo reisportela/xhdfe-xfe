@@ -10,13 +10,16 @@ each child process; nothing is read from disk except the modules.
         --module build_c232b_cpu/py_hdfe_v11....so \
         --base-module <2.31.1 build>/py_hdfe_v11....so \
         --candidate-module build_c232_cpu/py_hdfe_v11....so \
-        [--interop-ref-module <2.31.1 module> --interop-candidate-module <committed candidate module>]
+        [--interop-ref-module <2.31.1 module> --interop-candidate-module <committed candidate module>
+         --interop-current-module <published 2.34.2 module>]
 
 Every result is compared on the REQUIRED set of properties (a missing property is a
 failure) by dtype, shape and the raw bytes of its value, so +0.0 and -0.0 differ;
 timings and scheduling-dependent counters are left out (EXCLUDED).
 
-Checks (each failure prints one FAIL line; the last line is PASS or the count):
+Checks (each failure prints one FAIL line; the last line is PASS, PARTIAL or the count; round 11 of package D,
+24nov2026: a run that skipped a step never prints a bare PASS, it prints "PARTIAL (step 7 not run: ...)" and
+exits with 77, the code of a skipped test; with the step run and every check met it prints PASS and exits 0):
   1. ONE process, four regressors on the same data, in the order default, off,
      on, off: off == the base module (2.31.1) bit for bit, both offs equal,
      status 0, reason "off", 0 discarded, no final trace line; on == the
@@ -32,23 +35,37 @@ Checks (each failure prints one FAIL line; the last line is PASS or the count):
   5. reduced_pcg given as a string or an integer raises TypeError;
   6. XHDFE_REDUCED_PCG_TRACE set to the empty string: no trace line and no fault
      (an empty value is trace level 0), the on fit unchanged;
-  7. (optional, with both --interop modules) absorption-cache interoperability
+  7. (optional, with all three --interop modules) absorption-cache interoperability
      across versions for a fit, one cache file per stage (a file holds one
-     record): an entry written by 2.31.1 is read by the new module with
-     reduced_pcg=False, and the reverse; an entry written by the committed
-     candidate (tier on) is read by the new module with the tier on, and the
-     reverse; each read is a hit with the writer's bits. Crossed negatives: an
-     off entry is a miss for an on fit and an on entry a miss for an off fit,
-     across versions, and the reader's result is its own fresh fit.
-     partial_out computes its key with the same hash_absorption_signature and
-     the same effective switch, and is not separately exercised across versions.
+     record). Package E, E1 (23nov2026), the diagnosis of the step's failure on
+     2.34.2: for a fit with the tier off, the keys of 2.31.1 and of 2.33 and
+     later differ by the backend-provenance word that 2.33.0.20261119 (commit
+     3097dbcc7, "the new backend cache provenance") put in place of the GPU
+     flag (kEffectiveBackendCacheProvenance, then mobility_backend_tag(); "older
+     files cannot prove that a CPU tag was written on the CPU"), and the same
+     commit made the record's converged flag a word of flags in its digest: an
+     intended invalidation, so an entry written by 2.31.1 is a miss for the new
+     module with reduced_pcg=False and the reverse, each reader giving its own
+     fresh fit. Since package D (3.1) an entry written with the tier on carries
+     the partition of the tier's segment pass, so the tier entries of the
+     committed candidate and of the new module are misses both ways, with D10
+     on or off, each reader giving its own fresh fit. Crossed negatives: an off
+     entry is a miss for an on fit and an on entry a miss for an off fit,
+     across versions, and the reader's result is its own fresh fit. The
+     published 2.34.2 module supplies a further migration control. The ordinary
+     Comparable family in this test could share a v5 key with capture. Its
+     entries now miss both ways with 2.34.2 whether the tier is off or on.
+     The positive control reads a new-format entry with a matching request
+     in another process. The separate migration fixture covers v5 compatibility
+     on the generations with a proven no-capture writer, including partial_out.
 
 D10 (XHDFE_REDUCED_PCG_CHAT_STOP, passed through from the caller; on unless "0")
 changes the tier's stop rule, and the committed candidate predates it. With D10
 off every check above runs as written. With D10 on, "on == the committed
-candidate" in 1 is not checked, and in 7 the tier entries of the candidate and of
-the new module are crossed negatives instead of hits (D10's own cache tag): each
-read is a miss and returns the reader's fresh fit.
+candidate" in 1 is not checked (in 7 the tier entries are misses either way).
+The fits pin the finer blocks of the tier at 1 (XHDFE_REDUCED_PCG_APPLY_FINE=1 in
+every child), the blocks of the frozen modules, so that no comparison depends on
+a built-in value of package D.
 """
 from __future__ import annotations
 
@@ -64,6 +81,22 @@ import sys
 import tempfile
 
 import numpy as np
+
+
+def run_child(*args, **kwargs):
+    """subprocess.run of one child fit; with XHDFE_TEST_LOCK naming a lock file (read by this parent only), the
+    child runs holding that file's flock, one hold per child (package D, 24nov2026: a machine shared with timing
+    measurements)."""
+    path = os.environ.get("XHDFE_TEST_LOCK")
+    if not path:
+        return subprocess.run(*args, **kwargs)
+    import fcntl
+    with open(path) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return subprocess.run(*args, **kwargs)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 # Every result property of the binding (2.31.1 and 2.32 alike) except EXCLUDED.
 REQUIRED = (
@@ -245,7 +278,9 @@ def launch(script, module, out, label, kind, requests="", env_extra=None):
     env.update({"XHDFE_GPU_BACKEND": "cpu", "XHDFE_ABSORPTION_CACHE_MODE": "off",
                 "XHDFE_FE_STRUCTURE_MODE": "off", "XHDFE_MOBILITY_MODE": "off",
                 "XHDFE_REDUCED_PCG_TRACE": "1", "XHDFE_DEBUG_SOLVER": "1",
-                "OMP_WAIT_POLICY": "passive"})
+                "OMP_WAIT_POLICY": "passive",
+                # package D: the blocks of the frozen modules, whatever the built-in value
+                "XHDFE_REDUCED_PCG_APPLY_FINE": "1"})
     # D10's switch passes through from the caller, so the contract runs with D10
     # on (default) and off (XHDFE_REDUCED_PCG_CHAT_STOP=0).
     if "XHDFE_REDUCED_PCG_CHAT_STOP" in os.environ:
@@ -254,7 +289,7 @@ def launch(script, module, out, label, kind, requests="", env_extra=None):
         env.update(env_extra)
     command = [sys.executable, "-B", "-I", str(script), "--child", "--module", str(module),
                "--kind", kind, "--requests", requests, "--label", label, "--out", str(out)]
-    done = subprocess.run(command, env=env, capture_output=True, text=True)
+    done = run_child(command, env=env, capture_output=True, text=True)
     if done.returncode != 0:
         raise RuntimeError(f"{label}: child failed ({done.returncode}): {done.stderr[-2000:]}")
 
@@ -266,6 +301,7 @@ def record(out: Path, label: str):
 def parent(args) -> int:
     script = Path(__file__).resolve()
     failures = []
+    skipped = []  # round 11: the steps not run, named in the last line
 
     def fail(message):
         failures.append(message)
@@ -388,7 +424,7 @@ def parent(args) -> int:
         # cache file per stage. partial_out computes its key with the same
         # hash_absorption_signature and the same effective switch, and is not
         # separately exercised across versions.
-        if args.interop_ref_module and args.interop_candidate_module:
+        if args.interop_ref_module and args.interop_candidate_module and args.interop_current_module:
             ref, cand, new = args.interop_ref_module, args.interop_candidate_module, args.module
 
             def write(module, request, name):
@@ -407,29 +443,36 @@ def parent(args) -> int:
             same(w2, off, "7: the new off writer against a fresh off", diagnostics=True)
             same(w3, candidate, "7: the candidate writer against the candidate", diagnostics=True)
             same(w4, on, "7: the new on writer against a fresh on", diagnostics=True)
-            hits = [
-                (read(new, "off", "i1.cache", "i1_new_off"), w1, "2.31.1 writes, new off reads", False),
-                (read(ref, "plain", "i2.cache", "i2_ref"), w2, "new off writes, 2.31.1 reads", False),
+            # E1: the 2.31.1 entries and the tier entries of the committed
+            # candidate are misses both ways (see the docstring); each reader
+            # gives its own fresh fit.
+            invalidated = [
+                (read(new, "off", "i1.cache", "i1_new_off"), off, "2.31.1 writes, new off reads", True),
+                (read(ref, "plain", "i2.cache", "i2_ref"), base, "new off writes, 2.31.1 reads", False),
+                (read(new, "on", "i3.cache", "i3_new_on"), on, "candidate writes, new on reads", True),
+                (read(cand, "plain", "i4.cache", "i4_cand"), candidate, "new on writes, candidate reads", True),
             ]
-            tier_cross = [
-                (read(new, "on", "i3.cache", "i3_new_on"), w3, on, "candidate writes, new on reads", True),
-                (read(cand, "plain", "i4.cache", "i4_cand"), w4, candidate, "new on writes, candidate reads", True),
+            for r, fresh, what, diagnostics in invalidated:
+                if r["cache_hit"]:
+                    fail(f"7: {what}: the entry was read (the keys of the two versions must differ)")
+                same(r, fresh, f"7: {what}: against the reader's fresh fit", diagnostics=diagnostics)
+            is_on(invalidated[2][0], "7 new on after the candidate's entry")
+            # The ordinary v5 generation cannot prove whether the writer captured.
+            cur = args.interop_current_module
+            w5 = write(cur, "off", "i5.cache")
+            same(w5, off, "7: the current-generation off writer against a fresh off", diagnostics=True)
+            migration = [
+                (read(new, "off", "i5.cache", "i5_new_off"), w2, "2.34.2 off writes, new off reads"),
+                (read(cur, "off", "i2.cache", "i2_cur_off"), w5, "new off writes, 2.34.2 off reads"),
             ]
-            if not d10_on:
-                hits += [(r, writer, what, diagnostics) for r, writer, _, what, diagnostics in tier_cross]
-            for r, writer, what, diagnostics in hits:
-                if not r["cache_hit"]:
-                    fail(f"7: {what}: the entry was not read")
-                same(r, writer, f"7: {what}: read back against the writer", diagnostics=diagnostics)
-            same(hits[0][0], off, "7: new off reading the 2.31.1 entry against a fresh off", diagnostics=True)
-            if not d10_on:
-                is_on(hits[2][0], "7 new on reading the candidate's entry", read_back=True)
-            else:  # D10 on: its own cache tag, so the tier entries do not cross versions
-                for r, _, fresh, what, diagnostics in tier_cross:
-                    if r["cache_hit"]:
-                        fail(f"7: D10 on: {what}: the entry was read")
-                    same(r, fresh, f"7: D10 on: {what}: against the reader's fresh fit", diagnostics=diagnostics)
-                is_on(tier_cross[0][0], "7 D10 on: new on after the candidate's entry")
+            for r, fresh, what in migration:
+                if r["cache_hit"]:
+                    fail(f"7: {what}: an ambiguous entry crossed key generations")
+                same(r, fresh, f"7: {what}: against the reader's fresh fit", diagnostics=True)
+            positive = read(new, "off", "i2.cache", "i2_new_off")
+            if not positive["cache_hit"]:
+                fail("7: the new off writer's entry could not be read by a matching request")
+            same(positive, w2, "7: positive control with a matching request", diagnostics=True)
             misses = (
                 (read(cand, "plain", "i1.cache", "i1_cand"), candidate, "the 2.31.1 off entry, candidate on reads", True),
                 (read(new, "on", "i1.cache", "i1_new_on"), on, "the 2.31.1 off entry, new on reads", True),
@@ -441,12 +484,19 @@ def parent(args) -> int:
                     fail(f"7: {what}: the entry was read")
                 same(r, fresh, f"7: {what}: against the reader's fresh fit", diagnostics=diagnostics)
         else:
-            print("SKIP 7: --interop-ref-module and --interop-candidate-module not given", flush=True)
+            print("SKIP 7: cache interoperability requires the three --interop modules", flush=True)
+            skipped.append("step 7 not run: cache interoperability requires the three --interop modules")
 
         print(f"on: method {on['method']} iterations {on['public']['num_iterations_']}; "
               f"off: method {off['method']} iterations {off['public']['num_iterations_']}", flush=True)
-    print("PASS" if not failures else f"{len(failures)} FAILURES", flush=True)
-    return 0 if not failures else 1
+    if failures:
+        print(f"{len(failures)} FAILURES" + (f" (and {'; '.join(skipped)})" if skipped else ""), flush=True)
+        return 1
+    if skipped:  # round 11: never a bare PASS for a run that skipped a step
+        print(f"PARTIAL ({'; '.join(skipped)}): the steps run met every check", flush=True)
+        return 77
+    print("PASS", flush=True)
+    return 0
 
 
 def main() -> int:
@@ -457,6 +507,7 @@ def main() -> int:
     parser.add_argument("--candidate-module")
     parser.add_argument("--interop-ref-module")
     parser.add_argument("--interop-candidate-module")
+    parser.add_argument("--interop-current-module")
     parser.add_argument("--kind", default="")
     parser.add_argument("--requests", default="")
     parser.add_argument("--label", default="")

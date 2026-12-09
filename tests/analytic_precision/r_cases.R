@@ -25,8 +25,8 @@ for (job in manifest$jobs) {
   slopes <- meta$slopes
   fit_args <- list(tol = if (job$precision == "strict") 1e-12 else 1e-8,
                    maxiter = 100000, threads = 2, backend = backend,
-                   absorption_method = job$method, save_fe = isTRUE(job$savefe),
-                   vcov = meta$vce)
+                   absorption_method = job$method, save_fe = isTRUE(job$savefe))
+  if (!is.null(meta$vce)) fit_args$vcov <- meta$vce
   fit_args$tolerance_mode <- switch(job$precision,
     strict = if (length(slopes)) "reghdfe-comparable" else "strict-residual",
     fast = "xhdfe-fast", `invalid-strict-slope` = "strict-residual",
@@ -34,7 +34,9 @@ for (job in manifest$jobs) {
   if (job$precision == "strict" && length(slopes)) fit_args$convergence <- "both"
   if (meta$weight != "") {
     fit_args$weights <- data$weight
-    fit_args$weights_type <- if (meta$weight == "fw") "frequency" else "analytic"
+    fit_args$weights_type <- switch(meta$weight, aw = "analytic", fw = "frequency",
+                                    pw = "probability", iw = "importance")
+    stopifnot(!is.null(fit_args$weights_type))
   }
   if (length(meta$clusters)) fit_args$cluster <- data[unlist(meta$clusters)]
   if (meta$kind != "standard") fit_args$group <- data$group
@@ -70,8 +72,12 @@ for (job in manifest$jobs) {
     selected <- model$sample
     raw <- list(rc = 0L, beta = unname(model$coefficients[1:3]),
                 cons = if (length(model$coefficients) > 3L) unname(model$coefficients[4]) else 0,
-                V = unname(model$vcov[1:3, 1:3]), N = model$nobs,
-                rss = model$rss, df_r = model$df_r, df_a = model$df_a,
+                V = unname(model$vcov[1:3, 1:3]),
+                parameters = unname(model$coefficients),
+                covariance_full = unname(model$vcov), N = model$nobs,
+                rss = model$rss, df_r = model$df_r, df_r_unadj = model$df_r_unadj,
+                rmse = model$rmse, df_a = model$df_a,
+                weights_type = model$weights_type, se_type = model$se_type,
                 singletons = model$num_singletons, iterations = model$iterations,
                 converged = as.integer(model$converged), certified = as.integer(model$precision_certified),
                 method_used = model$absorption_method_code, gpu_used = as.integer(model$gpu_used),
@@ -85,6 +91,8 @@ for (job in manifest$jobs) {
     raw
   }, error = function(e) list(rc = 1L, error = conditionMessage(e), converged = 0L,
                               module = loaded_dll, package = expected_package))
+  result$requested_weights_type <- fit_args$weights_type
+  result$requested_vce <- fit_args$vcov
   result$seconds <- proc.time()[["elapsed"]] - start
   write_json(result, file.path(output, "raw.json"), auto_unbox = TRUE, digits = NA, na = "null", pretty = TRUE)
   cat("R_ATTEMPT", job$id, "rc=", result$rc, "\n")

@@ -20,7 +20,7 @@
 //     -fno-finite-math-only -funroll-loops -ftree-vectorize -fomit-frame-pointer
 //     -fno-signed-zeros -fno-trapping-math -fassociative-math -freciprocal-math
 //     -fopenmp -I src -isystem r/xhdfe/src/eigen tests/reduced_pcg_chat_stop_unit.cpp
-//     -o reduced_pcg_chat_stop_unit
+//     src/reduced_schur_joint.cpp -o reduced_pcg_chat_stop_unit
 
 #include "reduced_schur_pcg.hpp"
 

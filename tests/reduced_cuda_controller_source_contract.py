@@ -17,7 +17,13 @@ import hashlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CPU_RUN_GROUP_SHA256 = '8ec5fb1e0cb2773b2250239b09bd3036e2ed68987adb536ca02523bd4d471340'
+# Re-authenticated on 1dec2026 (perf/cpu-overheads-20261130), after review: the only changes since 2.37.1 are
+# the requests ahead of the RHS and residual kernels (AheadHints: position_hints and row_hints, passed as their
+# last argument), which add no term to any sum; the joint copy and the CUDA controller carry the same lines.
+CPU_RUN_GROUP_SHA256 = '02ffe4a67c22a67a239607a164f9ea3123f2df82d0f80c23fb45c107b518c44f'
+# The CPU-only opt-in chooses the representation for this one product.
+SPLIT_SEARCH = '        apply_search_direction<W>(cfg, g, team, pv, q, T, work, rep);'
+FULL_SEARCH = '        apply_operator<W>(g, team, pv, q, T, work);'
 ITERATIVE = 'iterative_operator.template apply<W>(g, team, pv, q, T, work);'
 REPLACEMENT = 'iterative_operator.template apply_replacement<W>(g, team, x, q, T, work);'
 
@@ -27,6 +33,8 @@ def cpu_run_group():
     a = old.index('template <int W>\ninline Decline run_group(')
     b = old.index('\n}  // namespace internal', a)
     expected = old[a:b].rstrip()
+    assert expected.count(SPLIT_SEARCH) == 1, 'the CPU split must dispatch only the search direction'
+    expected = expected.replace(SPLIT_SEARCH, FULL_SEARCH, 1)
     digest = hashlib.sha256(expected.encode()).hexdigest()
     assert digest == CPU_RUN_GROUP_SHA256, 'the CPU run_group changed: review before re-authenticating'
     return expected

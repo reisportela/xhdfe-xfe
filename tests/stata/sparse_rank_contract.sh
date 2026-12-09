@@ -25,10 +25,12 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
 mkdir -p "$OUT" && cp "$HERE/sparse_rank_contract.do" "$OUT/" && cd "$OUT" || exit 2
 # The frozen package predates D10, so every leg runs with D10 off
-# (XHDFE_REDUCED_PCG_CHAT_STOP=0); D10 has its own contracts.
+# (XHDFE_REDUCED_PCG_CHAT_STOP=0); D10 has its own contracts. Package D (24nov2026): every leg also asks
+# for the blocks of 2.34.2 (XHDFE_REDUCED_PCG_APPLY_FINE=1), whatever the built-in value.
 clean=(env -u XHDFE_SPARSE_RANK -u XHDFE_PROFILE_CPU -u XHDFE_REDUCED_PCG -u XHDFE_REDUCED_PCG_TRACE
        -u XHDFE_TEST_REDUCED_PCG_DECLINE -u XHDFE_ABSORPTION_CACHE -u XHDFE_ABSORPTION_CACHE_MODE
-       -u XHDFE_GPU_BACKEND -u XHDFE_SR_TEST_CUDA -u OMP_THREAD_LIMIT XHDFE_REDUCED_PCG_CHAT_STOP=0)
+       -u XHDFE_GPU_BACKEND -u XHDFE_SR_TEST_CUDA -u OMP_THREAD_LIMIT XHDFE_REDUCED_PCG_CHAT_STOP=0
+       XHDFE_REDUCED_PCG_APPLY_FINE=1)
 gpu=()
 [ "$CUDA" = cuda ] && gpu=(XHDFE_SR_TEST_CUDA=1)
 status=0

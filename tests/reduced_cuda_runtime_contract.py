@@ -87,7 +87,9 @@ def main(args):
         d.mkdir();env={k:v for k,v in os.environ.items() if not k.startswith('XHDFE_')}
         env.update(XHDFE_GPU_BACKEND=backend,XHDFE_REDUCED_PCG_CUDA=str(int(enabled)),XHDFE_REDUCED_PCG_TRACE='1',
             XHDFE_MOBILITY_MODE='off',XHDFE_ABSORPTION_CACHE_MODE='off',XHDFE_DEBUG_SOLVER='1',
-            CUDA_CACHE_PATH=str(out/'cuda_cache'),CUDA_ENABLE_COREDUMP_ON_EXCEPTION='0',OPENBLAS_NUM_THREADS='1')
+            CUDA_CACHE_PATH=str(out/'cuda_cache'),CUDA_ENABLE_COREDUMP_ON_EXCEPTION='0',OPENBLAS_NUM_THREADS='1',
+            # 1dec2026: bit identity is checked with these off; the comparable-only class (ii) levers of 2.38.0 (C1, F1, I1a) change the last bits of V by design and have their own contracts with limits.
+            XHDFE_OLS_FUSED_CLUSTER='0',XHDFE_FIT_STATS_CHUNKED='0',XHDFE_COLLINEARITY_FIXED='0')
         if extra:env.update(extra)
         cmd=[sys.executable,'-B',str(Path(__file__).resolve()),'--worker','--module',str(module),'--kind',kind,'--threads',str(threads),'--output',str(d/'result')]
         proc=subprocess.run(cmd,capture_output=True,text=True,env=env,timeout=420)

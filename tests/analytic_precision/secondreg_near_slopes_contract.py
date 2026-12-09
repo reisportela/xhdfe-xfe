@@ -143,17 +143,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--module", type=Path, required=True)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--threads", type=int, default=24)
+    parser.add_argument("--slope-solver", choices=("off", "schur", "network", "direct"))
     args = parser.parse_args()
     module_path = args.module.resolve(strict=True)
     # Give the offline fit the same routing and cache settings in every process.
     for name in tuple(os.environ):
         if name.startswith("XHDFE_"):
             del os.environ[name]
-    os.environ.update(
-        XHDFE_GPU_BACKEND="cpu",
-        XHDFE_EXPERIMENT_SLOPE_SCHUR="1",
-        XHDFE_EXPERIMENT_NETWORK_SCORES="1",
-    )
+    os.environ["XHDFE_GPU_BACKEND"] = "cpu"
+    request = {}
+    if args.slope_solver is None:
+        os.environ.update(XHDFE_EXPERIMENT_SLOPE_SCHUR="1",
+                          XHDFE_EXPERIMENT_NETWORK_SCORES="1")
+    else:
+        request["slope_solver"] = args.slope_solver
     spec = importlib.util.spec_from_file_location("py_hdfe_v11", module_path)
     native = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(native)
@@ -163,11 +167,12 @@ def main():
     panel = make_panel()
     expected = reference_covariance(panel)
     model = native.HdfeRegressor(
-        se_type="cluster", num_threads=24, tol=1e-8, max_iter=100000,
+        se_type="cluster", num_threads=args.threads, tol=1e-8, max_iter=100000,
         ssc_k_adj=False, ssc_g_adj=True, ssc_g_df="conventional",
         tolerance_mode="reghdfe-comparable", absorption_method="auto",
         reduced_pcg=True, reduced_pcg_cuda=False, retain_fes=False,
         drop_singletons=True,
+        **request,
     )
     model.fit(
         panel.outcome, np.asfortranarray(panel.regressors),
@@ -200,6 +205,9 @@ def main():
         covariance_limit=limit, iterations=int(model.num_iterations_),
         method=int(model.absorption_method_used),
     )
+    if request:
+        result.update(slope_solver_status=model.slope_solver_status_,
+                      slope_solver_reason=model.slope_solver_reason_)
     if args.output:
         with args.output.open("x", encoding="utf-8") as destination:
             json.dump(result, destination, indent=2, allow_nan=False)

@@ -196,6 +196,9 @@ program define xhdfe_hetero, eclass sortpreserve
         EXPHETSlopes ///
         HETSlopes ///
         ]
+    // As in xhdfe.ado: the shortest text of the level typed, for the cilevel options
+    // of the display (99.9, not the 99.90000000000001 that syntax can leave).
+    local level = strtrim(string(`level', "%15.0g"))
 
     local unsupported_het_slopes_msg ///
         "continuous interactions are supported as absorbed heterogeneous slopes only; use absorb(fe#c.x) or absorb(fe##c.x)"

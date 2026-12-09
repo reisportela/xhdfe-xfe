@@ -391,6 +391,8 @@ stplugin_src="${STPLUGIN_C}"
 srcs=( "${STATA_DIR}/src/xhdfe_plugin.cpp" )
 srcs+=( "${STATA_DIR}/src/hdfe_regressor_v11.cpp" )
 srcs+=( "${STATA_DIR}/src/reduced_schur_pcg.cpp" )
+srcs+=( "${STATA_DIR}/src/reduced_schur_escalation.cpp" )
+srcs+=( "${STATA_DIR}/src/reduced_schur_joint.cpp" )
 srcs+=( "${STATA_DIR}/src/auto_team_registry.cpp" )
 srcs+=( "${STATA_DIR}/src/fe_absorption.cpp" )
 srcs+=( "${STATA_DIR}/src/schwarz_demean.cpp" )
@@ -529,6 +531,25 @@ compile_plugin() {
       fi
       nvcc_flags+=( "${cuda_gencode_flags[@]}" )
 
+      # Local, explicitly compiled H100 study. The outer paired reduction is
+      # tied to the authenticated GCC/native Stata build of 2.35.1.
+      if [[ ${XHDFE_BUILD_READY_RESIDENT_STATA:-0} == 1 ]]; then
+        local resident_include=${XHDFE_READY_RESIDENT_CUDA_INCLUDE:-}
+        local resident_gcc=$(command -v "${CXX}")
+        local resident_cc1=$("${CXX}" -print-prog-name=cc1plus)
+        if [[ "${TARGET}" != linux || "${buildinfo_sms}" != 90 || "${build_openmp}" != 1 ||
+              "${MARCH_NATIVE_MODE}" != on || ! -f "${resident_include}/cuda_runtime_api.h" ]] ||
+           [[ $(sha256sum "${resident_gcc}" | cut -d ' ' -f1) != e82e1d0c22315f632cb185ff62ea270b159315b398dc5fedc6bbc908590adf43 ]] ||
+           [[ $(sha256sum "${resident_cc1}" | cut -d ' ' -f1) != 4ef7f491d406c5a3f130fbece20ba7b0afaf55c80b931ff470c80f03ab225907 ]] ||
+           ! [[ " ${cxx_flags[*]} " == *" -march=native "* ]] ||
+           ! "${CXX}" -march=native -Q --help=target | grep -E '^[[:space:]]*-march=[[:space:]]+sapphirerapids' >/dev/null; then
+          echo "Error: the resident Ready study requires the qualified Linux GCC/OpenMP SM90 recipe" >&2
+          return 1
+        fi
+        cxx_flags+=( -DXHDFE_READY_RESIDENT_TEST_API -I"${resident_include}" )
+        nvcc_flags+=( -DXHDFE_READY_RESIDENT_TEST_API )
+      fi
+
       set +e
       obj="${OBJ_DIR}/stplugin.o"
       "${CXX}" "${cxx_flags[@]}" -x c++ -c "${stplugin_src}" -o "${obj}"
@@ -552,6 +573,14 @@ compile_plugin() {
         "${NVCC}" "${nvcc_flags[@]}" -c "${STATA_DIR}/src/reduced_schur_pcg_cuda.cu" -o "${reduced_obj}"
         rc=$?
         if [[ $rc -eq 0 ]]; then objs+=( "${reduced_obj}" ); fi
+      fi
+      if [[ $rc -eq 0 && ${XHDFE_BUILD_READY_RESIDENT_STATA:-0} == 1 ]]; then
+        resident_obj="${OBJ_DIR}/shadow_iteration.o"
+        "${NVCC}" "${nvcc_flags[@]}" -DXHDFE_READY_MATCH_NATIVE_FP -DXHDFE_READY_MATCH_COMPILED_FOLD \
+            --fmad=false --prec-div=true --prec-sqrt=true --ftz=false -Xcompiler=-ffp-contract=off \
+            -c "${STATA_DIR}/src/shadow_iteration.cu" -o "${resident_obj}"
+        rc=$?
+        if [[ $rc -eq 0 ]]; then objs+=( "${resident_obj}" ); fi
       fi
       if [[ $rc -eq 0 ]]; then
         network_obj="${OBJ_DIR}/network_cuda.o"

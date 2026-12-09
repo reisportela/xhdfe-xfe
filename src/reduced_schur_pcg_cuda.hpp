@@ -46,6 +46,10 @@
 
 #include "hdfe/ieee_bits.hpp"
 
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+#include <cuda_runtime_api.h>
+#endif
+
 #if defined(__CUDACC__)
 #define HDFE_REDUCED_CUDA_HD __host__ __device__
 #else
@@ -669,6 +673,14 @@ public:
     // in, out: m rows of `lanes` doubles inside the registered range; the lanes of out
     // from the width on are written +0.0.
     void apply(const double* in, double* out);
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+    // Test-only enqueue. The caller owns two disjoint m x lanes FP64 buffers
+    // on the operator's device. Producers/consumers must enqueue on this stream
+    // or order access with CUDA events, and the buffers must outlive the work.
+    // Same lane contract as apply(), including +0.0 for padding.
+    void test_apply_device(const double* input, double* output);
+    cudaStream_t test_stream() const noexcept;
+#endif
     const Statistics& statistics() const noexcept;
     const Admission& admission() const noexcept;
     char effect_class(int j) const noexcept;

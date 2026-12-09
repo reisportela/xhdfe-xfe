@@ -189,7 +189,9 @@ def run(script, module, root, label, *, design_name="akm3", case="plain", thread
     env = {k: v for k, v in os.environ.items() if not k.startswith("XHDFE_")}
     env.update({"XHDFE_GPU_BACKEND": "cpu", "XHDFE_ABSORPTION_CACHE_MODE": "off",
                 "XHDFE_FE_STRUCTURE_MODE": "off", "XHDFE_MOBILITY_MODE": "off",
-                "OMP_WAIT_POLICY": "passive"})
+                "OMP_WAIT_POLICY": "passive",
+                # 1dec2026: bit identity is checked with these off; the comparable-only class (ii) levers of 2.38.0 (C1, F1, I1a) change the last bits of V by design and have their own contracts with limits.
+                "XHDFE_OLS_FUSED_CLUSTER": "0", "XHDFE_FIT_STATS_CHUNKED": "0", "XHDFE_COLLINEARITY_FIXED": "0"})
     # D10's switch passes through from the caller, so the contract runs with D10
     # on (default) and off (XHDFE_REDUCED_PCG_CHAT_STOP=0).
     if "XHDFE_REDUCED_PCG_CHAT_STOP" in os.environ:
@@ -251,7 +253,9 @@ def parent(args) -> int:
     with tempfile.TemporaryDirectory(prefix="c232_contract_") as tmp:
         root = Path(tmp)
         for design_name in ("akm3", "four"):
-            base = run(script, args.base_module, root, f"{design_name}_base", design_name=design_name)
+            # The base with the tier off as well (1dec2026, Astra round 03): a base module that predates
+            # the tier ignores the switch; one with the tier on by default (2.37.x) then gives its route off.
+            base = run(script, args.base_module, root, f"{design_name}_base", design_name=design_name, switch="0")
             off = run(script, args.module, root, f"{design_name}_off", design_name=design_name,
                       switch="0", trace=True)
             if not same_public(base, off):
@@ -385,9 +389,11 @@ def parent(args) -> int:
         else:
             print("NOT_RUN cache: R1 entry rejection (no --r1-module)", flush=True)
 
-        # 6. GPU requested.
+        # 6. GPU requested, the CUDA variant of the tier off (on by default since 2.37.0): the CPU tier is
+        # ineligible on a CUDA fit.
         if args.cuda_module:
-            gpu = run(script, args.cuda_module, root, "gpu_on", trace=True, extra={"XHDFE_GPU_BACKEND": "cuda"})
+            gpu = run(script, args.cuda_module, root, "gpu_on", trace=True,
+                      extra={"XHDFE_GPU_BACKEND": "cuda", "XHDFE_REDUCED_PCG_CUDA": "0"})
             d = diag(gpu)
             print(f"gpu: {gpu[2]} {d}", flush=True)
             if (d.get("reduced_pcg_status_"), d.get("reduced_pcg_reason_"), d.get("gpu_used_")) != (0, "gpu", 1):

@@ -104,8 +104,6 @@ def catalogue(case, interfaces, backends):
         job['id'] = job['id'].replace(' ', '_').replace('(', '').replace(')', '').replace('/', '_')
         jobs.append(job)
     for interface in interfaces:
-        if interface=='native' and case.weight=='iw':
-            continue
         if interface == 'stata':
             add(interface, 'ols')
         methods = METHODS if len(case.fes)>=2 else ('auto',)
@@ -236,7 +234,6 @@ def prepare(args):
                     t01_sources={name:digest(HERE/name) for name in
                                  ('precision_contract.py','evaluate_t01.py','t01_regrade.py')},
                     exclusions={'reghdfe_ols_no_constant': 'reghdfe noconstant hides the intercept display but still absorbs a constant; different model',
-                                'native_iweights': 'Importance-weight Stata semantics are implemented in the ado frontend, not a separate native fit weight type',
                                 'ols_multiway_vce': 'regress uses conventional VCE for the explicit OLS oracle; multiway SSC/PSD conventions are assessed by the separate matrix oracle'},
                     scope='Deterministic analytic fixtures; not universal software/platform/performance certification',
                     pending=['R/formula APIs','IV/2SLS','weighted-singleton cascades',

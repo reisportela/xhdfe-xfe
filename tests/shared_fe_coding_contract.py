@@ -25,14 +25,14 @@ dtype, shape and raw bytes (threads_used_ and parallel_workers_active_ among the
 condition 3), on the tier's diagnostics, on the method and on the error raised if any.
 Old and new agree by construction, so the positive controls carry the evidence: one
 "label=sparse_rank site=cert_shared" line per effect of the tier's certificate,
-path=codes where the effect's indexer numbers by rank and path=build reason=holes
-where it keeps holes, identified by range and levels; none with the switch off, none
+path=codes where the effect's indexer numbers by rank and path=remap reason=holes
+where its reused storage keeps holes, identified by range and levels; none with the switch off, none
 where the tier does not run its certificate.
 
 Scenarios:
   occupancy  four effects: sparse (range 8.7 n), 89 % of a range of 1000 (compacts),
-             90 % of a range of 1000 with the holes next to both ends (keeps them: not
-             shared) and a full range of 500; the tier on with teams 1, 2, 8, 16, 24
+             90 % of a range of 1000 with the holes next to both ends (reuses the
+             storage) and a full range of 500; the tier on with teams 1, 2, 8, 16, 24
              and 48, rows sorted by the sparse effect (contiguous groups), the tier off,
              fast mode and frequency weights (no tier: no line)
   boundary   ranges of exactly 2n and 2n + 1 rows, 90 of 101 (compacts) and 91 of 101
@@ -176,7 +176,7 @@ def occupancy_design(seed=20261114, n=400_000):
            assign(np.arange(3000, 3500), n, rng)]                       # full range
     y, X = outcome(fes, rng, n)
     expect = [(int(8.7 * n) + 1, sparse_levels, "codes"), (1000, 890, "codes"),
-              (1000, 900, "build"), (500, 500, "codes")]
+              (1000, 900, "remap"), (500, 500, "codes")]
     return y, X, fes, expect
 
 
@@ -189,7 +189,7 @@ def boundary_design(seed=7, n=200_000):
            assign(present_values(500, 101, 91, rng), n, rng)]  # 910 >= 909: keeps its holes
     y, X = outcome(fes, rng, n)
     expect = [(2 * n, 40_000, "codes"), (2 * n + 1, 40_000, "codes"), (101, 90, "codes"),
-              (101, 91, "build")]
+              (101, 91, "remap")]
     return y, X, fes, expect
 
 
@@ -375,11 +375,11 @@ def parent(args) -> int:
             for l in ver[label].get("lines", []):
                 if "label=sparse_rank_verify" in l and "ok=0" in l:
                     fail(f"{scenario}{tag}/{label}: the verifier found a difference: {l}")
-            took = any(p == "codes" for p, *_ in shared_lines(new[label]))
-            verified = any("label=sparse_rank_verify site=cert_shared ok=1" in l
+            took = sum(p in ("codes", "remap") for p, *_ in shared_lines(new[label]))
+            verified = sum("label=sparse_rank_verify site=cert_shared ok=1" in l
                            for l in ver[label].get("lines", []))
-            if took and not verified:
-                fail(f"{scenario}{tag}/{label}: codes taken over but no cert_shared ok=1 in verify")
+            if took != verified:
+                fail(f"{scenario}{tag}/{label}: {took} reused indexers but {verified} verified")
         return new
 
     only = set(args.only.split(",")) if args.only else None

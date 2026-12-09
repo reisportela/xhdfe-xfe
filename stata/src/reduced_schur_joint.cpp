@@ -1,0 +1,22 @@
+// S1 (perf/joint-factor-20261130): the translation unit of the recurrence with the joint factor's probe
+// (src/reduced_schur_joint.hpp). solve() reaches it only when Config::escalation is set.
+
+#include "reduced_schur_joint.hpp"
+
+namespace hdfe {
+namespace reduced_pcg {
+namespace internal {
+
+Decline run_group_joint_dispatch(int lanes, const Problem& p, const Config& cfg, const Geometry& g, const Team& team,
+                                 Work& work, int col0, int width, Report& rep) {
+    switch (lanes) {
+        case 1: return run_group_joint<1>(p, cfg, g, team, work, col0, width, rep);
+        case 2: return run_group_joint<2>(p, cfg, g, team, work, col0, width, rep);
+        case 4: return run_group_joint<4>(p, cfg, g, team, work, col0, width, rep);
+        default: return run_group_joint<8>(p, cfg, g, team, work, col0, width, rep);
+    }
+}
+
+}  // namespace internal
+}  // namespace reduced_pcg
+}  // namespace hdfe

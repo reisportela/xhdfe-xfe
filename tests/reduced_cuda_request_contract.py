@@ -23,6 +23,15 @@ properties by dtype, shape and the raw bytes of their values (as
 tests/reduced_pcg_session_switch_contract.py does). CUDA fits are never required to repeat bits
 across processes; the comparison reports when they do.
 
+The expectations of a CUDA fit with no request and nothing in the environment follow the built-in value
+kReducedPcgCudaBuiltIn, read from src/reduced_schur_pcg_entry.hpp of this test's tree (package D, section 2.4
+of its order, round 11: an expectation that depends on a built-in value is derived from the constant, so that a
+flipped constant passes and a mis-wired one fails). Below, "no request" means: with the built-in value off (that
+of 2.34.2), the tier does not enter (reason gpu); with it on, the tier enters (reason none) and a profile or a
+cache keeps it out as it keeps the request out; "the CUDA route without the tier" is the no-request fit with the
+built-in value off and the fit with reduced_pcg_cuda=False with it on. The frozen module's own no-request fit
+(check 10) keeps the behaviour of its release (off).
+
 Checks (each failure prints one FAIL line; the last line is PASS or the count):
   1. ONE process, in this order: CPU with the CPU tier (default); CUDA with reduced_pcg_cuda=True;
      CUDA with no request; CUDA with reduced_pcg_cuda=False; CPU with reduced_pcg=False; CUDA with
@@ -44,7 +53,7 @@ Checks (each failure prints one FAIL line; the last line is PASS or the count):
      profile, an absorption cache or an FE-structure cache active (mode write, a file of its own per
      fit) the request reports status 0 and reason mobility_profile, absorption_cache or
      fe_structure_cache, and runs the CUDA route of the same fit without the request, which reports
-     reason gpu: both use the GPU and neither reports method 8; with either cache they agree within
+     reason gpu (with the built-in value on, the cache's reason, as the request): both use the GPU and neither reports method 8; with either cache they agree within
      the runtime limits (a profile writer keeps the fastest of several methods, so its two legs are
      compared on diagnostics only). The implicit profile: a file xhdfe_mobility_profile.txt in the
      working directory gives reason mobility_profile, and the same fit enters once the process works
@@ -70,8 +79,9 @@ Checks (each failure prints one FAIL line; the last line is PASS or the count):
      --frozen-cpu, the default and reduced_pcg=False fits equal those of the frozen CPU module bit
      for bit.
  10. (with --frozen-cuda) the frozen CUDA module of 90f8aeda8, fresh processes: its two CPU fits
-     equal those of 2 bit for bit; its CUDA fit without XHDFE_REDUCED_PCG_CUDA has the diagnostics of
-     the new no-request fit and agrees with it within the runtime limits; its CUDA fit with
+     equal those of 2 bit for bit; its CUDA fit without XHDFE_REDUCED_PCG_CUDA does not enter the tier
+     (reason gpu, its release's behaviour) and agrees within the runtime limits with the new CUDA route
+     without the tier; its CUDA fit with
      XHDFE_REDUCED_PCG_CUDA=1 has the diagnostics of the new request with nothing in the environment,
      and agrees with it within the runtime limits. Since package 2 the two binaries carry different
      CUDA operators, so their traces are no longer compared line for line (that comparison is check 3,
@@ -104,6 +114,39 @@ import subprocess
 import sys
 
 import numpy as np
+
+
+def run_child(*args, **kwargs):
+    """subprocess.run of one child fit; with XHDFE_TEST_LOCK naming a lock file (read by this parent only), the
+    child runs holding that file's flock, one hold per child (package D, 24nov2026: a machine shared with timing
+    measurements)."""
+    path = os.environ.get("XHDFE_TEST_LOCK")
+    if not path:
+        return subprocess.run(*args, **kwargs)
+    import fcntl
+    with open(path) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return subprocess.run(*args, **kwargs)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def built_in_constant(name: str, relative: str = "src/reduced_schur_pcg_entry.hpp") -> str:
+    """The value of a built-in constant of package D as written in this test's tree (round 11, 24nov2026)."""
+    text = (Path(__file__).resolve().parents[1] / relative).read_text()
+    m = re.search(r"constexpr\s+\w+\s+" + name + r"\s*=\s*([^;]+);", text)
+    if m is None:
+        raise SystemExit(f"cannot read {name} in {relative}")
+    return m.group(1).strip()
+
+
+CUDA_BUILT_IN_TEXT = built_in_constant("kReducedPcgCudaBuiltIn")
+if CUDA_BUILT_IN_TEXT not in ("true", "false"):
+    raise SystemExit(f"kReducedPcgCudaBuiltIn is neither true nor false: {CUDA_BUILT_IN_TEXT}")
+CUDA_BUILT_IN = CUDA_BUILT_IN_TEXT == "true"
+# A CUDA fit with no request: the tier and the reason the built-in value gives it.
+PLAIN_TIER, PLAIN_REASON = (True, "none") if CUDA_BUILT_IN else (False, "gpu")
 
 # Every result property of the binding except EXCLUDED (the list of
 # tests/reduced_pcg_session_switch_contract.py).
@@ -434,7 +477,9 @@ def parent(args) -> int:
                     "XHDFE_MOBILITY_MODE": "off", "XHDFE_REDUCED_PCG_TRACE": "1",
                     "OMP_WAIT_POLICY": "passive", "OPENBLAS_NUM_THREADS": "1",
                     "CUDA_CACHE_PATH": str(out / "cuda_cache"),
-                    "CUDA_ENABLE_COREDUMP_ON_EXCEPTION": "0"})
+                    "CUDA_ENABLE_COREDUMP_ON_EXCEPTION": "0",
+                    # 1dec2026: bit identity is checked with these off; the comparable-only class (ii) levers of 2.38.0 (C1, F1, I1a) change the last bits of V by design and have their own contracts with limits.
+                    "XHDFE_OLS_FUSED_CLUSTER": "0", "XHDFE_FIT_STATS_CHUNKED": "0", "XHDFE_COLLINEARITY_FIXED": "0"})
         # D10's switch passes through from the caller, as in the session-switch contract.
         if "XHDFE_REDUCED_PCG_CHAT_STOP" in os.environ:
             env["XHDFE_REDUCED_PCG_CHAT_STOP"] = os.environ["XHDFE_REDUCED_PCG_CHAT_STOP"]
@@ -446,7 +491,7 @@ def parent(args) -> int:
                    "--module", str(Path(module).resolve()),
                    "--kind", kind, "--steps", steps, "--label", label, "--out", str(out),
                    "--design", design_kind]
-        done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=1800,
+        done = run_child(command, env=env, capture_output=True, text=True, timeout=1800,
                               cwd=cwd)
         (out / f"{label}.child_stdout.txt").write_text(done.stdout)
         (out / f"{label}.child_stderr.txt").write_text(done.stderr)
@@ -575,12 +620,18 @@ def parent(args) -> int:
         launch(args.module, "seq", ",".join(sequence))
     expect(cpu_tier, "1 CPU, tier by default", tier=True, reason="none", gpu=False)
     expect(cuda_tier, "1 CUDA with the request", tier=True, reason="none", gpu=True)
-    expect(cuda_plain, "1 CUDA without the request", tier=False, reason="gpu", gpu=True)
+    expect(cuda_plain, f"1 CUDA without the request (built-in value {CUDA_BUILT_IN_TEXT})", tier=PLAIN_TIER,
+           reason=PLAIN_REASON, gpu=True)
     expect(cuda_off, "1 CUDA with reduced_pcg_cuda=False", tier=False, reason="gpu", gpu=True)
     expect(cpu_off, "1 CPU with reduced_pcg=False", tier=False, reason="off", gpu=False)
     expect(cuda_tier2, "1 CUDA with the request again", tier=True, reason="none", gpu=True)
     within(cuda_tier2, cuda_tier, "1: the two CUDA tier fits")
-    within(cuda_off, cuda_plain, "1: the two CUDA fits without the tier")
+    if CUDA_BUILT_IN:
+        within(cuda_plain, cuda_tier, "1: CUDA without the request (built-in value on) against the request")
+    else:
+        within(cuda_off, cuda_plain, "1: the two CUDA fits without the tier")
+    # The CUDA route without the tier, the reference of checks 10 and 11.
+    cuda_route = cuda_off if CUDA_BUILT_IN else cuda_plain
     rev = launch(args.module, "rev", ",".join(reversed(sequence)))
     for r, ref, what in zip(rev, (cuda_tier2, cpu_off, cuda_off, cuda_plain, cuda_tier, cpu_tier),
                             ("CUDA request", "CPU reduced_pcg=False", "CUDA False", "CUDA absent",
@@ -638,7 +689,8 @@ def parent(args) -> int:
                                   env_extra={mode_var: "write", path_var: str(out / f"{label}.file")})
         expect(legs["request"], f"4 request with {cache}", tier=False,
                reason=CACHE_REASON[cache], gpu=True)
-        expect(legs["plain"], f"4 no request with {cache}", tier=False, reason="gpu", gpu=True)
+        expect(legs["plain"], f"4 no request with {cache} (built-in value {CUDA_BUILT_IN_TEXT})", tier=False,
+               reason=CACHE_REASON[cache] if CUDA_BUILT_IN else "gpu", gpu=True)
         if cache == "mobility_profile":
             # Writing a profile benchmarks the absorption methods and keeps the fastest
             # (elapsed time), so two processes may legitimately publish different routes.
@@ -658,7 +710,8 @@ def parent(args) -> int:
                                  "XHDFE_FE_STRUCTURE_MODE": None}, cwd=str(profile_dir))
     expect(implicit[0], "4 request with the implicit profile", tier=False, reason="mobility_profile",
            gpu=True)
-    expect(implicit[1], "4 no request with the implicit profile", tier=False, reason="gpu", gpu=True)
+    expect(implicit[1], f"4 no request with the implicit profile (built-in value {CUDA_BUILT_IN_TEXT})",
+           tier=False, reason="mobility_profile" if CUDA_BUILT_IN else "gpu", gpu=True)
     expect(implicit[2], "4 request, working directory without a profile", tier=True, reason="none",
            gpu=True)
     within(implicit[2], request, "4: the request without the profile against the request alone")
@@ -734,6 +787,7 @@ def parent(args) -> int:
     rows.append({"what": "8 AKM and Gelbach before and after", "changed": changed})
 
     # 9: the CPU module, and the frozen CPU module.
+    skipped = []
     if args.cpu_module:
         c_default, c_off, c_request = launch(
             args.cpu_module, "cpumod", "cpu/-/-/comparable,cpu/off/-/comparable,cpu/-/on/comparable")
@@ -746,8 +800,10 @@ def parent(args) -> int:
                                       "cpu/-/-/comparable,cpu/off/-/comparable")
             same_bits(c_default, f_default, "9: CPU module default against the frozen CPU module")
             same_bits(c_off, f_off, "9: CPU module reduced_pcg=False against the frozen CPU module")
+        else:
+            skipped.append("9: no --frozen-cpu comparison")
     else:
-        print("SKIP 9: no --cpu-module", flush=True)
+        skipped.append("9: no --cpu-module")
 
     # 10: the frozen CUDA module of 90f8aeda8.
     if args.frozen_cuda:
@@ -755,9 +811,12 @@ def parent(args) -> int:
                                   "cpu/-/-/comparable,cpu/off/-/comparable")
         same_bits(fresh_cpu, f_cpu, "10: CPU tier fit against the frozen CUDA module")
         same_bits(fresh_cpu_off, f_cpu_off, "10: CPU fit with reduced_pcg=False against the frozen CUDA module")
-        (f_plain,) = launch(args.frozen_cuda, "frozen_cuda_plain", "cuda/-/-/comparable")
-        expect(f_plain, "10 frozen CUDA module, no environment", tier=False, reason="gpu", gpu=True)
-        within(cuda_plain, f_plain, "10: CUDA without the request against the frozen CUDA module")
+        # With XHDFE_REDUCED_PCG_CUDA=0 (1dec2026, Astra round 03): the CUDA route without the tier of
+        # 90f8aeda8 (off by default) and of a frozen module with the CUDA tier on by default (2.37.x).
+        (f_plain,) = launch(args.frozen_cuda, "frozen_cuda_plain", "cuda/-/-/comparable",
+                            env_extra={"XHDFE_REDUCED_PCG_CUDA": "0"})
+        expect(f_plain, "10 frozen CUDA module, XHDFE_REDUCED_PCG_CUDA=0", tier=False, reason="gpu", gpu=True)
+        within(cuda_route, f_plain, "10: the CUDA route without the tier against the frozen CUDA module")
         (f_env1,) = launch(args.frozen_cuda, "frozen_cuda_env1", "cuda/-/-/comparable",
                            env_extra={"XHDFE_REDUCED_PCG_CUDA": "1"})
         expect(f_env1, "10 frozen CUDA module, XHDFE_REDUCED_PCG_CUDA=1", tier=True, reason="none", gpu=True)
@@ -783,7 +842,7 @@ def parent(args) -> int:
         rows.append({"what": "10 NOTE frozen module, saved effects, injected fatal error",
                      "result": summary(f_fatal[0])})
     else:
-        print("SKIP 10: no --frozen-cuda", flush=True)
+        skipped.append("10: no --frozen-cuda")
 
     # 11: failures injected into the CUDA operator, then the same process again (C4).
     steps = []
@@ -793,20 +852,22 @@ def parent(args) -> int:
     injected = launch(args.module, "inject", ",".join(steps))
     for r, (point, reason) in zip(injected, INJECTED):
         expect_declined(r, f"11 injected {point}", reason)
-        within(r, cuda_plain, f"11: injected {point}, the fit against the CUDA route without the request")
+        within(r, cuda_route, f"11: injected {point}, the fit against the CUDA route without the tier")
     expect(injected[-1], "11 the same process after the injections", tier=True, reason="none", gpu=True)
     within(injected[-1], request, "11: the same process after the injections against the request alone")
 
     print(f"request: {summary(cuda_tier)}; final {cuda_tier['finals']}", flush=True)
     print(f"no request: {summary(cuda_plain)}; final {cuda_plain['finals']}", flush=True)
-    status = "PASS" if not failures else f"{len(failures)} FAILURES"
+    for step in skipped:
+        print("SKIP", step, flush=True)
+    status = f"{len(failures)} FAILURES" if failures else "PARTIAL" if skipped else "PASS"
     (out / "receipt.json").write_text(json.dumps(
-        {"status": status, "failures": failures, "rows": rows,
+        {"status": status, "failures": failures, "skipped": skipped, "rows": rows,
          "module": str(Path(args.module).resolve()),
          "module_sha256": hashlib.sha256(Path(args.module).read_bytes()).hexdigest()},
         indent=2, default=str) + "\n")
     print(status, flush=True)
-    return 0 if not failures else 1
+    return 1 if failures else 77 if skipped else 0
 
 
 def main() -> int:

@@ -1,4 +1,4 @@
-*! version 2.35.1 25nov2026
+*! version 2.41.0 08dec2026
 program define xhdfe_p, rclass
     // Note: we IGNORE typlist and generate the newvar as double
     // Note: e(resid) is missing outside of e(sample), so we don't need to condition on e(sample)

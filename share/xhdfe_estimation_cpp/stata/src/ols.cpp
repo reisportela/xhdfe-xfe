@@ -19,6 +19,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
+#include <memory>
 #include <vector>
 
 #include "hdfe/deterministic_parallel.hpp"
@@ -44,6 +45,35 @@ bool cluster_shared_passes_enabled() {
         return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
     }();
     return on;
+}
+
+namespace {
+// C1: the depth of the OlsComparableScope instances open on this thread.
+thread_local int ols_comparable_depth = 0;
+
+bool ols_fused_cluster_switch() {
+    static const bool on = [] {
+        const char* raw = std::getenv("XHDFE_OLS_FUSED_CLUSTER");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    return on;
+}
+}  // namespace
+
+OlsComparableScope::OlsComparableScope(bool on) noexcept : on_(on) {
+    if (on_) ++ols_comparable_depth;
+}
+
+OlsComparableScope::~OlsComparableScope() {
+    if (on_) --ols_comparable_depth;
+}
+
+bool ols_fused_cluster_active() noexcept {
+    return ols_comparable_depth > 0 && ols_fused_cluster_switch();
+}
+
+bool ols_comparable_scope_active() noexcept {
+    return ols_comparable_depth > 0;
 }
 
 // Defined in fe_absorption.cpp: 0/off/false/no and 1/on/true/yes, anything else the default.
@@ -389,6 +419,8 @@ bool normal_equations_need_wide(const Eigen::MatrixBase<Derived>& gram) {
     return !ieee_finite(reciprocal) || reciprocal<1e-8;
 }
 
+struct OlsResponseOriginShift;
+
 OlsResult run_ols_wide(const Eigen::VectorXd& y,const Eigen::Ref<const Eigen::MatrixXd>& X,
     const Eigen::VectorXd* weights,const Eigen::VectorXi* cluster,
     const std::vector<Eigen::VectorXi>* multiway,StandardErrorType se_type,
@@ -399,11 +431,19 @@ OlsResult run_ols_wide(const Eigen::VectorXd& y,const Eigen::Ref<const Eigen::Ma
     const Eigen::VectorXd* normalization_means=nullptr,
     Eigen::VectorXd* intercept_covariance=nullptr,
     OlsWideCovariance* covariance_wide=nullptr,
-    DkraayInfluences* dkraay_influences=nullptr);
+    DkraayInfluences* dkraay_influences=nullptr,
+    const OlsResponseOriginShift* response_shift=nullptr);
+
+constexpr double kOlsOriginShiftBand = 0x1p-13;
 
 struct OlsOriginShift {
     int constant = -1;
     Eigen::VectorXd origins;
+};
+
+struct OlsResponseOriginShift {
+    OlsOriginShift design;
+    double response;
 };
 
 template<class Derived>
@@ -429,7 +469,7 @@ std::optional<OlsOriginShift> find_ols_origin_shift(
         const double origin = gram(j,constant) / gram(constant,constant);
         // Arithmetic dispatch only, using the existing IV Gram band.
         if (ieee_finite(correlation) && ieee_finite(origin) && origin != 0.0 &&
-            1.0 - correlation * correlation <= 0x1p-13) {
+            1.0 - correlation * correlation <= kOlsOriginShiftBand) {
             shift.origins[j] = origin;
             needed = true;
         }
@@ -522,6 +562,124 @@ OlsResult run_ols_origin_shifted(
         result.conf_int(j,1) = b + z * se;
     }
     return result;
+}
+
+// Use an observed origin, with a deterministic tie break across rows and chunks.
+double nearer_ols_origin(double candidate, double current, double mean) {
+    const double distance = std::abs(candidate - mean);
+    const double current_distance = std::abs(current - mean);
+    return (distance < current_distance ||
+            (distance == current_distance && candidate < current)) ? candidate : current;
+}
+
+double nearest_ols_origin(const double* values, int begin, int end, double mean) {
+    double origin = values[begin];
+    for (int i = begin + 1; i < end; ++i)
+        origin = nearer_ols_origin(values[i], origin, mean);
+    return origin;
+}
+
+bool exact_ols_translation(const double* values, int begin, int end, double origin) {
+    const auto subnormal = [](double value) {
+        const auto bits = ieee_bits_detail::bits(value);
+        return (bits & ieee_bits_detail::kExponentMask) == 0 &&
+               (bits & ieee_bits_detail::kFractionMask) != 0;
+    };
+    if (subnormal(origin)) return false;
+    if (origin == 0.0) return true;
+    for (int i = begin; i < end; ++i) {
+        const OlsWide value = OlsWide::pair(values[i], -origin);
+        if (!value.finite() || inference_nonzero(value.lo) || subnormal(values[i]) ||
+            subnormal(value.hi) || (!inference_nonzero(value.hi) && values[i] != origin))
+            return false;
+    }
+    return true;
+}
+
+std::optional<OlsResult> try_ols_response_origin_shift(
+    OlsOriginShift shift, const Eigen::VectorXd& y,
+    const Eigen::Ref<const Eigen::MatrixXd>& X, double response_mean,
+    double tss, double within_tss, double n_effective, StandardErrorType se_type,
+    const Eigen::VectorXi* cluster, const std::vector<Eigen::VectorXi>* multiway,
+    ClusterDofMethod g_df, bool g_adj, ParallelWorkObserver* observer) {
+    const int n = static_cast<int>(X.rows()), p = static_cast<int>(X.cols());
+    if (p > 8 || n <= p || n1_capture_active) return std::nullopt;
+    const double rms = std::sqrt(tss) / std::sqrt(static_cast<double>(n));
+    // rms² / (rms² + mean²) <= kOlsOriginShiftBand, without squaring the mean.
+    if (!ieee_finite(response_mean) || response_mean == 0.0 || !ieee_finite(rms) ||
+        rms > std::abs(response_mean) *
+                  std::sqrt(kOlsOriginShiftBand / (1.0 - kOlsOriginShiftBand))) {
+        return std::nullopt;
+    }
+
+    double response_origin = response_mean;
+    const int chunks = deterministic_ols_chunk_count(n);
+    Eigen::MatrixXd nearest(p + 1, chunks);
+    int exact = 1;
+    int threads = 1;
+#ifdef HDFE_USE_OPENMP
+    threads = std::max(1, omp_get_max_threads());
+#endif
+    {
+        ObservedOlsRegion observed(observer, chunks > 0, threads);
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel num_threads(threads) reduction(&:exact)
+#endif
+        {
+#ifdef HDFE_USE_OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (int chunk = 0; chunk < chunks; ++chunk) {
+                observed.observe_work();
+                const int begin = deterministic_ols_chunk_begin(n, chunk, chunks);
+                const int end = deterministic_ols_chunk_end(n, chunk, chunks);
+                for (int j = 0; j < p; ++j) {
+                    if (shift.origins[j] != 0.0)
+                        nearest(j, chunk) =
+                            nearest_ols_origin(X.col(j).data(), begin, end, shift.origins[j]);
+                }
+                nearest(p, chunk) = nearest_ols_origin(y.data(), begin, end, response_mean);
+            }
+#ifdef HDFE_USE_OPENMP
+#pragma omp single
+#endif
+            {
+                for (int j = 0; j < p; ++j) {
+                    const double mean = shift.origins[j];
+                    if (mean == 0.0) continue;
+                    double origin = nearest(j, 0);
+                    for (int chunk = 1; chunk < chunks; ++chunk)
+                        origin = nearer_ols_origin(nearest(j, chunk), origin, mean);
+                    shift.origins[j] = origin;
+                }
+                response_origin = nearest(p, 0);
+                for (int chunk = 1; chunk < chunks; ++chunk)
+                    response_origin = nearer_ols_origin(nearest(p, chunk), response_origin, response_mean);
+            }
+#ifdef HDFE_USE_OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (int chunk = 0; chunk < chunks; ++chunk) {
+                const int begin = deterministic_ols_chunk_begin(n, chunk, chunks);
+                const int end = deterministic_ols_chunk_end(n, chunk, chunks);
+                for (int j = 0; j < p; ++j)
+                    exact &= exact_ols_translation(X.col(j).data(), begin, end, shift.origins[j]);
+                exact &= exact_ols_translation(y.data(), begin, end, response_origin);
+            }
+        }
+    }
+    if (!exact) return std::nullopt;
+    const OlsResponseOriginShift origins{std::move(shift), response_origin};
+    try {
+        // Restore the constant before rounding the slope coefficients. A one-ULP
+        // slope error multiplied by the original regressor level can otherwise
+        // dominate the constant even with exact centring and an accurate fit.
+        return run_ols_wide(y,X,nullptr,cluster,multiway,se_type,tss,within_tss,n_effective,
+            false,nullptr,observer,g_df,g_adj,nullptr,nullptr,nullptr,nullptr,nullptr,&origins);
+    } catch (const std::runtime_error&) {
+        // A declined arithmetic route leaves the normal OLS path and its errors intact.
+        return std::nullopt;
+    }
 }
 
 template <int P>
@@ -981,6 +1139,164 @@ OlsResult run_ols_fast_from_xtx_impl(const Eigen::VectorXd& y,
     return result;
 }
 
+// C1 (perf/cpu-overheads-20261130), exact since 1dec2026: the meat, u_g'u_g and sum u_g score_g of the contiguous
+// cluster path, with the former passes' bits in any design. The rows are split into the request-independent blocks
+// of deterministic_ols_chunk_count(n); a block owns the clusters (runs: the identifiers are non-decreasing) that
+// begin in it, reading past its end to finish the last one. On the team, a first pass counts each block's clusters
+// and a second forms each cluster's score and u_g with the former passes' expressions (one thread, observation
+// order), into one array in cluster order, written before it is read (no serial zero fill). The calling thread then
+// sums the meat (rank updates), u_g^2 and u_g score_g in cluster order with the former passes' own operations. The
+// earlier association by block partial sums moved V by up to 1.1e-7 relative in a nearly collinear design (Astra
+// round 06), so the sums stay serial: what the team saves is the former passes' run bookkeeping and their serial
+// stretches. Kept out of line so that the former passes compile as before.
+struct FusedClusterMeat {
+    Eigen::MatrixXd meat;  // lower triangle; the upper stays zero, as with the former rank updates
+    Eigen::VectorXd ux;    // only when wanted
+    double u2 = 0.0;
+    int clusters = 0;
+};
+
+#if defined(_MSC_VER)
+#define XHDFE_OLS_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define XHDFE_OLS_NOINLINE __attribute__((noinline))
+#else
+#define XHDFE_OLS_NOINLINE
+#endif
+
+namespace {
+// The first row of the first cluster that begins in [first, last), or last.
+inline int first_owned_run(const int* cluster_ids, int first, int last) {
+    int start = first;
+    while (start < last && start > 0 && cluster_ids[start] == cluster_ids[start - 1]) {
+        ++start;
+    }
+    return start;
+}
+
+// The score and u_g of the cluster in rows [start, end), in observation order, with the former passes' expressions.
+// The former passes and C1 both call this one out-of-line function, so they run the same instructions on every
+// target: when each path had its own inlined copy, the compiler contracted u_g's weighted sum into an FMA in one and
+// not in the other, and a weighted fit could differ in the last bit of V (Astra round 07, 1dec2026).
+XHDFE_OLS_NOINLINE void cluster_run_sums(const Eigen::Ref<const Eigen::MatrixXd>& WX,
+                                         const Eigen::VectorXd& residuals, const Eigen::VectorXd* sqrt_weights,
+                                         int start, int end, int p, double* score, double& u_sum,
+                                         std::atomic<bool>& scale_loss) {
+    double run_score[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double run_u_sum = 0.0;
+    for (int obs = start; obs < end; ++obs) {
+        const double scaled_u = sqrt_weights ? residuals(obs) * (*sqrt_weights)(obs) : residuals(obs);
+        if (sqrt_weights && inference_nonzero(residuals(obs)) && inference_nonzero((*sqrt_weights)(obs)) &&
+            inference_bad_product(scaled_u)) {
+            scale_loss.store(true, std::memory_order_relaxed);
+        }
+        for (int j = 0; j < p; ++j) {
+            run_score[j] += WX(obs, j) * scaled_u;
+        }
+        double u_score = scaled_u;
+        if (sqrt_weights) {
+            u_score *= (*sqrt_weights)(obs);
+        }
+        run_u_sum += u_score;
+    }
+    for (int j = 0; j < p; ++j) {
+        score[j] = run_score[j];
+    }
+    u_sum = run_u_sum;
+}
+
+// The meat's lower triangle (rank updates; the upper stays zero), u_g'u_g and, when wanted, sum u_g score_g, in
+// cluster order: the former passes' combination, shared with C1 for the same reason.
+XHDFE_OLS_NOINLINE void combine_cluster_runs(const double* scores, const double* u_sums, long long runs, int p,
+                                             Eigen::MatrixXd& meat, Eigen::VectorXd* ux, double& u2) {
+    meat = Eigen::MatrixXd::Zero(p, p);
+    auto meat_lower = meat.selfadjointView<Eigen::Lower>();
+    if (ux) {
+        *ux = Eigen::VectorXd::Zero(p);
+    }
+    double cluster_u2 = 0.0;
+    for (long long r = 0; r < runs; ++r) {
+        const Eigen::Map<const Eigen::VectorXd> score(scores + static_cast<std::size_t>(r) * static_cast<std::size_t>(p),
+                                                      p);
+        meat_lower.rankUpdate(score, 1.0);
+        const double ug = u_sums[static_cast<std::size_t>(r)];
+        cluster_u2 += ug * ug;
+        if (ux) {
+            ux->noalias() += ug * score;
+        }
+    }
+    u2 = cluster_u2;
+}
+}  // namespace
+
+XHDFE_OLS_NOINLINE FusedClusterMeat fused_cluster_meat(
+    const Eigen::Ref<const Eigen::MatrixXd>& WX, const Eigen::VectorXd& residuals,
+    const Eigen::VectorXd* sqrt_weights, const int* cluster_ids, int n, int p, int threads,
+    ParallelWorkObserver* parallel_observer, std::atomic<bool>& scale_loss, bool want_ux) {
+    const int blocks = deterministic_ols_chunk_count(n);
+    std::vector<long long> block_first_run(static_cast<std::size_t>(blocks) + 1U, 0LL);
+    {
+        ObservedOlsRegion observed(parallel_observer, blocks > 0, threads);
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel for schedule(static) num_threads(threads)
+#endif
+        for (int block = 0; block < blocks; ++block) {
+            observed.observe_work();
+            const int first = deterministic_ols_chunk_begin(n, block, blocks);
+            const int last = deterministic_ols_chunk_end(n, block, blocks);
+            long long runs = 0;
+            for (int i = first_owned_run(cluster_ids, first, last); i < last; ++i) {
+                if (i == 0 || cluster_ids[i] != cluster_ids[i - 1]) {
+                    ++runs;
+                }
+            }
+            block_first_run[static_cast<std::size_t>(block) + 1U] = runs;
+        }
+    }
+    for (int block = 0; block < blocks; ++block) {
+        block_first_run[static_cast<std::size_t>(block) + 1U] += block_first_run[static_cast<std::size_t>(block)];
+    }
+    const long long total_runs = block_first_run[static_cast<std::size_t>(blocks)];
+    std::unique_ptr<double[]> run_scores(new double[static_cast<std::size_t>(total_runs) * static_cast<std::size_t>(p) + 1U]);
+    std::unique_ptr<double[]> run_u_sums(new double[static_cast<std::size_t>(total_runs) + 1U]);
+    double* const scores = run_scores.get();
+    double* const u_sums = run_u_sums.get();
+    {
+        ObservedOlsRegion observed(parallel_observer, blocks > 0, threads);
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel for schedule(static) num_threads(threads)
+#endif
+        for (int block = 0; block < blocks; ++block) {
+            observed.observe_work();
+            const int first = deterministic_ols_chunk_begin(n, block, blocks);
+            const int last = deterministic_ols_chunk_end(n, block, blocks);
+            long long r = block_first_run[static_cast<std::size_t>(block)];
+            int start = first_owned_run(cluster_ids, first, last);
+            while (start < last) {
+                const int id = cluster_ids[start];
+                int end = start + 1;
+                while (end < n && cluster_ids[end] == id) {
+                    ++end;
+                }
+                cluster_run_sums(WX, residuals, sqrt_weights, start, end, p,
+                                 scores + static_cast<std::size_t>(r) * static_cast<std::size_t>(p),
+                                 u_sums[static_cast<std::size_t>(r)], scale_loss);
+                ++r;
+                start = end;
+            }
+        }
+    }
+    // The former passes' combination, on the calling thread in cluster order.
+    FusedClusterMeat out;
+    combine_cluster_runs(scores, u_sums, total_runs, p, out.meat, want_ux ? &out.ux : nullptr, out.u2);
+    out.clusters = static_cast<int>(total_runs);
+    return out;
+}
+
+// The widest design whose clustered scores candidate 4 (perf/fora-iteracoes-20261206) sums on the team, run by run
+// (a worker's stack holds one run's scores).
+constexpr int kClusterRunsTeamMaxCols = 64;
+
 Eigen::MatrixXd compute_covariance(const Eigen::MatrixXd& xtx_inv,
                                     const Eigen::Ref<const Eigen::MatrixXd>& WX,
                                     const Eigen::Ref<const Eigen::MatrixXd>& original_X,
@@ -1128,6 +1444,43 @@ Eigen::MatrixXd compute_covariance(const Eigen::MatrixXd& xtx_inv,
             (n > 1) ? static_cast<double>(adjacent_matches) / static_cast<double>(n - 1) : 0.0;
         constexpr double kRunFastThreshold = 0.20;
         const bool use_run_fast = (run_frac >= kRunFastThreshold);
+        if (nondecreasing && p <= 8 && ols_fused_cluster_active()) {
+            // C1: reghdfe-comparable fits; the former passes follow below for every other fit.
+            int fused_threads = 1;
+#ifdef HDFE_USE_OPENMP
+            fused_threads = (num_threads_explicit || n >= 4194304)
+                                ? std::max(1, omp_get_max_threads())
+                                : std::min(std::max(1, omp_get_max_threads()), 8);
+#endif
+            phase.emplace("ols_cluster_fused");
+            FusedClusterMeat fused = fused_cluster_meat(WX, residuals, sqrt_weights, cluster_ids, n, p,
+                                                        fused_threads, parallel_observer, inference_scale_loss,
+                                                        cluster_ux_out != nullptr);
+            phase.emplace("ols_cluster_checks");
+            const int G = fused.clusters;
+            if (num_clusters_out) {
+                *num_clusters_out = G;
+            }
+            if (cluster_u2_out) require_cluster_auxiliary_range(fused.u2,original_X,residuals,original_weights,*clusters);
+            if (cluster_u2_out) {
+                *cluster_u2_out = fused.u2;
+            }
+            if (cluster_ux_out) {
+                *cluster_ux_out = std::move(fused.ux);
+            }
+            double scale = 1.0;
+            if (G > 1 && df_resid > 0.0) {
+                scale = (static_cast<double>(G) / (G - 1.0)) *
+                        ((n_effective - 1.0) / df_resid);
+            }
+            if (inference_meat_needs_wide(fused.meat,original_X,residuals,original_weights,clusters,
+                    inference_scale_loss.load(std::memory_order_relaxed)) ||
+                inference_sandwich_needs_wide(xtx_inv,fused.meat)) throw OlsInferenceRangeError("cluster meat");
+            cov =xtx_inv * fused.meat.selfadjointView<Eigen::Lower>() * xtx_inv;
+            cov *= scale;
+            if (!ieee_all_finite(cov)) throw OlsInferenceRangeError("covariance scaling overflow");
+            return cov;
+        }
         if (nondecreasing && p <= 8) {
             phase.emplace("ols_cluster_runs");
             std::vector<int> run_starts;
@@ -1218,58 +1571,20 @@ Eigen::MatrixXd compute_covariance(const Eigen::MatrixXd& xtx_inv,
 #endif
                 for (int r = 0; r < next_cluster; ++r) {
                     observed.observe_work();
-                    const int start = run_starts[static_cast<std::size_t>(r)];
-                    const int end = run_ends[static_cast<std::size_t>(r)];
-                    double run_score[8] =
-                        {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                    double run_u_sum = 0.0;
-                    for (int obs = start; obs < end; ++obs) {
-                        const double scaled_u =
-                            sqrt_weights
-                                ? residuals(obs) * (*sqrt_weights)(obs)
-                                : residuals(obs);
-                        if (sqrt_weights && inference_nonzero(residuals(obs)) &&
-                            inference_nonzero((*sqrt_weights)(obs)) && inference_bad_product(scaled_u))
-                            inference_scale_loss.store(true,std::memory_order_relaxed);
-                        for (int j = 0; j < p; ++j) {
-                            run_score[j] += WX(obs, j) * scaled_u;
-                        }
-                        double u_score = scaled_u;
-                        if (sqrt_weights) {
-                            u_score *= (*sqrt_weights)(obs);
-                        }
-                        run_u_sum += u_score;
-                    }
-                    double* score =
-                        run_scores.data() +
-                        static_cast<std::size_t>(r) *
-                            static_cast<std::size_t>(p);
-                    for (int j = 0; j < p; ++j) {
-                        score[static_cast<std::size_t>(j)] = run_score[j];
-                    }
-                    run_u_sums[static_cast<std::size_t>(r)] = run_u_sum;
+                    cluster_run_sums(WX, residuals, sqrt_weights, run_starts[static_cast<std::size_t>(r)],
+                                     run_ends[static_cast<std::size_t>(r)], p,
+                                     run_scores.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(p),
+                                     run_u_sums[static_cast<std::size_t>(r)], inference_scale_loss);
                 }
             }
 
             phase.emplace("ols_cluster_meat");
-            Eigen::MatrixXd meat = Eigen::MatrixXd::Zero(p, p);
-            auto meat_lower = meat.selfadjointView<Eigen::Lower>();
+            Eigen::MatrixXd meat;
             Eigen::VectorXd cluster_ux;
-            if (cluster_ux_out) {
-                cluster_ux = Eigen::VectorXd::Zero(p);
-            }
             double cluster_u2 = 0.0;
-            for (int r = 0; r < next_cluster; ++r) {
-                const Eigen::Map<const Eigen::VectorXd> score(
-                    run_scores.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(p),
-                    p);
-                meat_lower.rankUpdate(score, 1.0);
-                const double ug = run_u_sums[static_cast<std::size_t>(r)];
-                cluster_u2 += ug * ug;
-                if (cluster_ux_out) {
-                    cluster_ux.noalias() += ug * score;
-                }
-            }
+            combine_cluster_runs(run_scores.data(), run_u_sums.data(), next_cluster, p, meat,
+                                 cluster_ux_out ? &cluster_ux : nullptr, cluster_u2);
+            auto meat_lower = meat.selfadjointView<Eigen::Lower>();
             phase.emplace("ols_cluster_checks");
             double scale = 1.0;
             const int G = next_cluster;
@@ -1295,8 +1610,51 @@ Eigen::MatrixXd compute_covariance(const Eigen::MatrixXd& xtx_inv,
             if (!ieee_all_finite(cov)) throw OlsInferenceRangeError("covariance scaling overflow");
             return cov;
         }
-        aggregated.assign(static_cast<std::size_t>(range) * static_cast<std::size_t>(p), 0.0);
-        aggregated_u.assign(static_cast<std::size_t>(range), 0.0);
+        // perf/fora-iteracoes-20261206, candidate 4: above eight columns (to kClusterRunsTeamMaxCols), with the
+        // identifiers nondecreasing (every cluster one run of rows) and runs (the run-fast test), in reghdfe-comparable
+        // fits (the switch of C1), the runs are summed on the team below; their tables are zeroed on the team too
+        // (the same zeros, written by blocks instead of by one thread).
+        const bool runs_on_team = use_run_fast && nondecreasing && p > 8 && p <= kClusterRunsTeamMaxCols &&
+                                  ols_fused_cluster_active();
+        int run_threads = 1;
+#ifdef HDFE_USE_OPENMP
+        run_threads = (num_threads_explicit || n >= 4194304)
+                          ? std::max(1, omp_get_max_threads())
+                          : std::min(std::max(1, omp_get_max_threads()), 8);
+#endif
+        std::unique_ptr<double[]> team_scores;
+        std::unique_ptr<double[]> team_u_sums;
+        if (runs_on_team) {
+            const std::ptrdiff_t cells = static_cast<std::ptrdiff_t>(range) * static_cast<std::ptrdiff_t>(p);
+            team_scores.reset(new double[static_cast<std::size_t>(cells)]);
+            team_u_sums.reset(new double[static_cast<std::size_t>(range)]);
+            double* const zero_scores = team_scores.get();
+            double* const zero_u = team_u_sums.get();
+            ObservedOlsRegion observed(parallel_observer, cells > 0, run_threads);
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel num_threads(run_threads)
+#endif
+            {
+                observed.observe_work();
+#ifdef HDFE_USE_OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+                for (std::ptrdiff_t k = 0; k < cells; ++k) {
+                    zero_scores[k] = 0.0;
+                }
+#ifdef HDFE_USE_OPENMP
+#pragma omp for schedule(static)
+#endif
+                for (int g = 0; g < range; ++g) {
+                    zero_u[g] = 0.0;
+                }
+            }
+        } else {
+            aggregated.assign(static_cast<std::size_t>(range) * static_cast<std::size_t>(p), 0.0);
+            aggregated_u.assign(static_cast<std::size_t>(range), 0.0);
+        }
+        double* const cluster_scores = runs_on_team ? team_scores.get() : aggregated.data();
+        double* const cluster_u_sums = runs_on_team ? team_u_sums.get() : aggregated_u.data();
         std::vector<uint8_t> seen(static_cast<std::size_t>(range), 0);
         if (use_run_fast) {
             int i = 0;
@@ -1333,6 +1691,64 @@ Eigen::MatrixXd compute_covariance(const Eigen::MatrixXd& xtx_inv,
                         score[static_cast<std::size_t>(j)] += run_score[j];
                     }
                     aggregated_u[static_cast<std::size_t>(idx)] += run_u;
+                }
+            } else if (runs_on_team) {
+                // A worker takes the runs that begin in its blocks of rows (each whole, to its end), sums each in
+                // observation order with the statements of the serial loop below, and adds it to that cluster's
+                // zeroed entries, which no other run touches; the meat below combines the clusters in cluster order,
+                // as before.
+                const int blocks = deterministic_ols_chunk_count(n);
+                std::vector<int> block_runs(static_cast<std::size_t>(blocks), 0);
+                uint8_t* const seen_ids = seen.data();
+                {
+                    ObservedOlsRegion observed(parallel_observer, blocks > 0, run_threads);
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel for schedule(static) num_threads(run_threads)
+#endif
+                    for (int block = 0; block < blocks; ++block) {
+                        observed.observe_work();
+                        const int first = deterministic_ols_chunk_begin(n, block, blocks);
+                        const int last = deterministic_ols_chunk_end(n, block, blocks);
+                        double run_score[kClusterRunsTeamMaxCols];
+                        int runs = 0;
+                        int row = first_owned_run(cluster_ids, first, last);
+                        while (row < last) {
+                            const int idx = cluster_ids[row] - min_id;
+                            for (int j = 0; j < p; ++j) {
+                                run_score[j] = 0.0;
+                            }
+                            double run_u = 0.0;
+                            do {
+                                const double scaled_u =
+                                    sqrt_weights ? residuals(row) * (*sqrt_weights)(row) : residuals(row);
+                                if (sqrt_weights && inference_nonzero(residuals(row)) &&
+                                    inference_nonzero((*sqrt_weights)(row)) && inference_bad_product(scaled_u))
+                                    inference_scale_loss.store(true,std::memory_order_relaxed);
+                                for (int j = 0; j < p; ++j) {
+                                    run_score[j] += WX(row, j) * scaled_u;
+                                }
+                                double u_score = scaled_u;
+                                if (sqrt_weights) {
+                                    u_score *= (*sqrt_weights)(row);
+                                }
+                                run_u += u_score;
+                                ++row;
+                            } while (row < n && (cluster_ids[row] - min_id) == idx);
+
+                            double* score = cluster_scores +
+                                            static_cast<std::size_t>(idx) * static_cast<std::size_t>(p);
+                            for (int j = 0; j < p; ++j) {
+                                score[static_cast<std::size_t>(j)] += run_score[j];
+                            }
+                            cluster_u_sums[static_cast<std::size_t>(idx)] += run_u;
+                            seen_ids[static_cast<std::size_t>(idx)] = 1;
+                            ++runs;
+                        }
+                        block_runs[static_cast<std::size_t>(block)] = runs;
+                    }
+                }
+                for (int block = 0; block < blocks; ++block) {
+                    next_cluster += block_runs[static_cast<std::size_t>(block)];
                 }
             } else {
                 std::vector<double> run_score(static_cast<std::size_t>(p), 0.0);
@@ -1407,9 +1823,9 @@ Eigen::MatrixXd compute_covariance(const Eigen::MatrixXd& xtx_inv,
                 continue;
             }
             const Eigen::Map<const Eigen::VectorXd> score(
-                aggregated.data() + static_cast<std::size_t>(g) * static_cast<std::size_t>(p), p);
+                cluster_scores + static_cast<std::size_t>(g) * static_cast<std::size_t>(p), p);
             meat_lower.rankUpdate(score, 1.0);
-            const double ug = aggregated_u[static_cast<std::size_t>(g)];
+            const double ug = cluster_u_sums[static_cast<std::size_t>(g)];
             cluster_u2 += ug * ug;
             if (cluster_ux_out) {
                 cluster_ux.noalias() += ug * score;
@@ -1926,7 +2342,8 @@ OlsResult run_ols_wide(const Eigen::VectorXd& y,const Eigen::Ref<const Eigen::Ma
     const Eigen::VectorXd* normalization_means,
     Eigen::VectorXd* intercept_covariance,
     OlsWideCovariance* covariance_wide,
-    DkraayInfluences* dkraay_influences) {
+    DkraayInfluences* dkraay_influences,
+    const OlsResponseOriginShift* selected_origins) {
     using Number=OlsWide;
     using Matrix=std::vector<Number>;
     const int n=static_cast<int>(y.size()),p=static_cast<int>(X.cols());
@@ -1950,12 +2367,13 @@ OlsResult run_ols_wide(const Eigen::VectorXd& y,const Eigen::Ref<const Eigen::Ma
     };
     std::vector<double> scales(p),origins(p,0.0);
     std::vector<Number> shifts(p);
-    int constant=-1;
-    for(int j=0;j<p && constant<0;++j)
+    int constant=selected_origins ? selected_origins->design.constant : -1;
+    if (!selected_origins) for(int j=0;j<p && constant<0;++j)
         if(X(0,j)!=0.0 && (X.col(j).array()==X(0,j)).all() &&
            (!score_low || (score_low->col(j).array()==(*score_low)(0,j)).all())) constant=j;
     if(constant>=0) for(int j=0;j<p;++j) if(j!=constant) {
-        origins[j]=X(0,j);shifts[j]=Number(origins[j])/score_coordinate(0,constant);
+        origins[j]=selected_origins ? selected_origins->design.origins[j] : X(0,j);
+        shifts[j]=Number(origins[j])/score_coordinate(0,constant);
     }
     auto coordinate=[&](int row,int column,bool actual) {
         const bool original=actual && residual_design;
@@ -1985,7 +2403,7 @@ OlsResult run_ols_wide(const Eigen::VectorXd& y,const Eigen::Ref<const Eigen::Ma
         inverse_scales[j]=Number(1)/Number(scales[j]);
         (void)checked_inference_product(Number(smallest),inverse_scales[j]);
     }
-    const double y_origin=constant>=0 ? y[0] : 0.0;
+    const double y_origin=selected_origins ? selected_origins->response : (constant>=0 ? y[0] : 0.0);
     const Number response_shift=constant>=0 ? Number(y_origin)/score_coordinate(0,constant) : Number();
     auto response_coordinate=[&](int row,bool actual) {
         Number value(y[row]);
@@ -2710,7 +3128,8 @@ OlsResult run_ols_fast_from_xtx(const Eigen::VectorXd& y,
                                 double n_effective,
                                 bool weights_are_frequencies,
                                 bool num_threads_explicit,
-                                ParallelWorkObserver* parallel_observer) {
+                                ParallelWorkObserver* parallel_observer,
+                                bool centre_response) {
     if (se_type == StandardErrorType::Cluster) {
         throw std::runtime_error("run_ols_fast_from_xtx does not support clustered inference");
     }
@@ -2723,10 +3142,19 @@ OlsResult run_ols_fast_from_xtx(const Eigen::VectorXd& y,
         throw std::runtime_error("run_ols_fast_from_xtx called with invalid dimensions");
     }
     const double n_eff = (n_effective > 0.0) ? n_effective : static_cast<double>(n);
-    if (auto shift = find_ols_origin_shift(xtx, X))
+    if (auto shift = find_ols_origin_shift(xtx, X)) {
+        if (centre_response && !weights) {
+            const int c = shift->constant;
+            if (auto result = try_ols_response_origin_shift(*shift, y, X, xty(c) / xtx(c, c),
+                    total_sum_squares, within_sum_squares, n_eff, se_type, nullptr, nullptr,
+                    ClusterDofMethod::Min, true, parallel_observer)) {
+                return std::move(*result);
+            }
+        }
         return run_ols_origin_shifted(*shift,y,X,weights,nullptr,nullptr,se_type,
             total_sum_squares,within_sum_squares,n_eff,weights_are_frequencies,
             nullptr,num_threads_explicit,parallel_observer);
+    }
     if(normal_equations_need_wide(xtx))
         return run_ols_wide(y,X,weights,nullptr,nullptr,se_type,total_sum_squares,
             within_sum_squares,n_eff,weights_are_frequencies,nullptr,parallel_observer);
@@ -2779,6 +3207,22 @@ OlsResult run_ols_fast_from_xtx(const Eigen::VectorXd& y,
                    parallel_observer);
 }
 
+OlsResult run_ols_fast_from_xtx(const Eigen::VectorXd& y,
+                                const Eigen::Ref<const Eigen::MatrixXd>& X,
+                                const Eigen::VectorXd* weights,
+                                StandardErrorType se_type,
+                                double total_sum_squares,
+                                double within_sum_squares,
+                                const Eigen::MatrixXd& xtx,
+                                const Eigen::VectorXd& xty,
+                                double n_effective,
+                                bool weights_are_frequencies,
+                                bool num_threads_explicit,
+                                ParallelWorkObserver* parallel_observer) {
+    return run_ols_fast_from_xtx(y,X,weights,se_type,total_sum_squares,within_sum_squares,
+        xtx,xty,n_effective,weights_are_frequencies,num_threads_explicit,parallel_observer,false);
+}
+
 OlsResult run_ols(const Eigen::VectorXd& y,
                   const Eigen::Ref<const Eigen::MatrixXd>& X,
                   const Eigen::VectorXd* weights,
@@ -2798,7 +3242,7 @@ OlsResult run_ols(const Eigen::VectorXd& y,
         num_threads_explicit,parallel_observer,nullptr);
 }
 
-OlsResult run_ols_with_score_low(const Eigen::VectorXd& y,
+static OlsResult run_ols_with_score_low_impl(const Eigen::VectorXd& y,
                   const Eigen::Ref<const Eigen::MatrixXd>& X,
                   const Eigen::VectorXd* weights,
                   const Eigen::VectorXi* clusters,
@@ -2813,7 +3257,9 @@ OlsResult run_ols_with_score_low(const Eigen::VectorXd& y,
                            const Eigen::MatrixXd* score_low,
     const Eigen::VectorXd* normalization_means,
     Eigen::VectorXd* intercept_covariance,
-    DkraayInfluences* dkraay_influences) {
+    DkraayInfluences* dkraay_influences, bool centre_response,
+    const Eigen::MatrixXd* precomputed_xtx = nullptr,
+    const Eigen::VectorXd* precomputed_xty = nullptr) {
     if (intercept_covariance) intercept_covariance->resize(0);
     if (dkraay_influences) {
         dkraay_influences->values.resize(0,0);
@@ -2928,6 +3374,16 @@ OlsResult run_ols_with_score_low(const Eigen::VectorXd& y,
             }
             weight_ptr = weights->data();
         }
+        // The normal equations the fit's collinearity pass formed over the same rows (the same deterministic
+        // partition, per-element expressions and chunk-order combination as the loop below) replace that loop;
+        // see run_ols_with_moments.
+        const bool use_precomputed = precomputed_xtx != nullptr && precomputed_xty != nullptr &&
+                                     precomputed_xtx->rows() == p && precomputed_xtx->cols() == p &&
+                                     precomputed_xty->size() == p;
+        if (use_precomputed) {
+            xtx = *precomputed_xtx;
+            xty = *precomputed_xty;
+        } else {
         // Fixed logical chunks make the arithmetic graph independent of the
         // number of OpenMP workers. Threads only execute chunks; the partials
         // are always combined in chunk-index order.
@@ -2981,15 +3437,25 @@ OlsResult run_ols_with_score_low(const Eigen::VectorXd& y,
                 xtx(j, k) = xtx(k, j);
             }
         }
+        }
     }
 #endif
 
     ols_phase.emplace("ols_origin_shift");
     if (!score_low && !normalization_means) {
-        if (auto shift = find_ols_origin_shift(xtx, X))
+        if (auto shift = find_ols_origin_shift(xtx, X)) {
+            if (centre_response) {
+                const int c = shift->constant;
+                if (auto result = try_ols_response_origin_shift(*shift, y, X, xty(c) / xtx(c, c),
+                        total_sum_squares, within_sum_squares, n_eff, se_type, clusters, nullptr,
+                        ClusterDofMethod::Min, true, parallel_observer)) {
+                    return std::move(*result);
+                }
+            }
             return run_ols_origin_shifted(*shift,y,X,weights,clusters,nullptr,se_type,
                 total_sum_squares,within_sum_squares,n_eff,weights_are_frequencies,
                 X_for_residuals,num_threads_explicit,parallel_observer);
+        }
     }
     if(normal_equations_need_wide(xtx))
         return run_ols_wide(y,X,weights,clusters,nullptr,se_type,total_sum_squares,
@@ -3176,6 +3642,96 @@ OlsResult run_ols_with_score_low(const Eigen::VectorXd& y,
     return result;
 }
 
+OlsResult run_ols_with_score_low(const Eigen::VectorXd& y,
+    const Eigen::Ref<const Eigen::MatrixXd>& X, const Eigen::VectorXd* weights,
+    const Eigen::VectorXi* clusters, StandardErrorType se_type,
+    double total_sum_squares, double within_sum_squares, double n_effective,
+    bool weights_are_frequencies, const Eigen::Ref<const Eigen::MatrixXd>* X_for_residuals,
+    bool num_threads_explicit, ParallelWorkObserver* parallel_observer,
+    const Eigen::MatrixXd* score_low, const Eigen::VectorXd* normalization_means,
+    Eigen::VectorXd* intercept_covariance, DkraayInfluences* dkraay_influences) {
+    return run_ols_with_score_low_impl(y,X,weights,clusters,se_type,total_sum_squares,
+        within_sum_squares,n_effective,weights_are_frequencies,X_for_residuals,num_threads_explicit,
+        parallel_observer,score_low,normalization_means,intercept_covariance,dkraay_influences,false);
+}
+
+// run_ols with the normal equations X'X (symmetric) and X'y that the fit's collinearity pass formed over the
+// same rows: the same deterministic row partition as the parallel moments of run_ols_with_score_low_impl, the same
+// per-element expressions (w * x_j * x_k, w * x_j * y) and the same chunk-order combination. They replace that
+// loop only on its parallel branch (explicit threads, or unweighted from kParallelOlsMinObs rows); everything else
+// is run_ols. Declared in hdfe_regressor_v11.cpp, its only caller, and nowhere else.
+OlsResult run_ols_with_moments(const Eigen::VectorXd& y,
+                               const Eigen::Ref<const Eigen::MatrixXd>& X,
+                               const Eigen::VectorXd* weights,
+                               const Eigen::VectorXi* clusters,
+                               StandardErrorType se_type,
+                               double total_sum_squares,
+                               double within_sum_squares,
+                               double n_effective,
+                               bool weights_are_frequencies,
+                               bool num_threads_explicit,
+                               ParallelWorkObserver* parallel_observer,
+                               const Eigen::MatrixXd& xtx,
+                               const Eigen::VectorXd& xty) {
+    return run_ols_with_score_low_impl(y,X,weights,clusters,se_type,total_sum_squares,
+        within_sum_squares,n_effective,weights_are_frequencies,nullptr,num_threads_explicit,
+        parallel_observer,nullptr,nullptr,nullptr,nullptr,false,&xtx,&xty);
+}
+
+// run_ols_fast_from_xtx, whose run_ols above eight columns takes the normal equations it was given instead of
+// forming them again (run_ols_with_moments). The checks before that call are run_ols_fast_from_xtx's; at most
+// eight columns it is run_ols_fast_from_xtx. Declared in hdfe_regressor_v11.cpp, its only caller.
+OlsResult run_ols_fast_from_xtx_moments(const Eigen::VectorXd& y,
+                                        const Eigen::Ref<const Eigen::MatrixXd>& X,
+                                        const Eigen::VectorXd* weights,
+                                        StandardErrorType se_type,
+                                        double total_sum_squares,
+                                        double within_sum_squares,
+                                        const Eigen::MatrixXd& xtx,
+                                        const Eigen::VectorXd& xty,
+                                        double n_effective,
+                                        bool weights_are_frequencies,
+                                        bool num_threads_explicit,
+                                        ParallelWorkObserver* parallel_observer,
+                                        bool centre_response) {
+    const int p_cols = static_cast<int>(X.cols());
+    if (p_cols <= 8) {
+        return run_ols_fast_from_xtx(y,X,weights,se_type,total_sum_squares,within_sum_squares,xtx,xty,
+            n_effective,weights_are_frequencies,num_threads_explicit,parallel_observer,centre_response);
+    }
+    if (se_type == StandardErrorType::Cluster) {
+        throw std::runtime_error("run_ols_fast_from_xtx does not support clustered inference");
+    }
+    const int n = static_cast<int>(y.size());
+    if (X.rows() != n) {
+        throw std::runtime_error("run_ols_fast_from_xtx called with inconsistent dimensions");
+    }
+    const int p = static_cast<int>(X.cols());
+    if (p <= 0 || xtx.rows() != p || xtx.cols() != p || xty.size() != p) {
+        throw std::runtime_error("run_ols_fast_from_xtx called with invalid dimensions");
+    }
+    const double n_eff = (n_effective > 0.0) ? n_effective : static_cast<double>(n);
+    if (auto shift = find_ols_origin_shift(xtx, X)) {
+        if (centre_response && !weights) {
+            const int c = shift->constant;
+            if (auto result = try_ols_response_origin_shift(*shift, y, X, xty(c) / xtx(c, c),
+                    total_sum_squares, within_sum_squares, n_eff, se_type, nullptr, nullptr,
+                    ClusterDofMethod::Min, true, parallel_observer)) {
+                return std::move(*result);
+            }
+        }
+        return run_ols_origin_shifted(*shift,y,X,weights,nullptr,nullptr,se_type,
+            total_sum_squares,within_sum_squares,n_eff,weights_are_frequencies,
+            nullptr,num_threads_explicit,parallel_observer);
+    }
+    if(normal_equations_need_wide(xtx))
+        return run_ols_wide(y,X,weights,nullptr,nullptr,se_type,total_sum_squares,
+            within_sum_squares,n_eff,weights_are_frequencies,nullptr,parallel_observer);
+    return run_ols_with_score_low_impl(y,X,weights,nullptr,se_type,total_sum_squares,within_sum_squares,n_eff,
+        weights_are_frequencies,nullptr,num_threads_explicit,parallel_observer,nullptr,nullptr,nullptr,nullptr,
+        false,&xtx,&xty);
+}
+
 namespace {
 
 // The covariance rebuild of multiway_cluster_sandwich. With append_constant (L3.1-C, C2)
@@ -3336,7 +3892,7 @@ OlsResult run_ols_multiway(const Eigen::VectorXd& y,
         parallel_observer,nullptr,nullptr,nullptr,nullptr,passes);
 }
 
-OlsResult run_ols_multiway_with_score_low(const Eigen::VectorXd& y,
+static OlsResult run_ols_multiway_with_score_low_impl(const Eigen::VectorXd& y,
                            const Eigen::Ref<const Eigen::MatrixXd>& X,
                            const Eigen::VectorXd* weights,
                            const std::vector<Eigen::VectorXi>* clusters,
@@ -3353,7 +3909,7 @@ OlsResult run_ols_multiway_with_score_low(const Eigen::VectorXd& y,
     const Eigen::VectorXd* normalization_means,
     Eigen::VectorXd* intercept_covariance,
     OlsWideCovariance* covariance_wide,
-    ClusterPasses* passes) {
+    ClusterPasses* passes, bool centre_response) {
     if (intercept_covariance) intercept_covariance->resize(0);
     if (covariance_wide) covariance_wide->values.resize(0,0);
     if (se_type != StandardErrorType::Cluster) {
@@ -3364,9 +3920,10 @@ OlsResult run_ols_multiway_with_score_low(const Eigen::VectorXd& y,
             "Cluster-robust errors requested but no cluster variables were provided");
     }
     if (clusters->size() == 1) {
-        return run_ols_with_score_low(y, X, weights, &(*clusters)[0], se_type, total_sum_squares, within_sum_squares,
-                       n_effective, false, X_for_residuals,
-                       num_threads_explicit, parallel_observer, score_low, normalization_means, intercept_covariance);
+        return run_ols_with_score_low_impl(y, X, weights, &(*clusters)[0], se_type,
+            total_sum_squares, within_sum_squares, n_effective, false, X_for_residuals,
+            num_threads_explicit, parallel_observer, score_low, normalization_means,
+            intercept_covariance, nullptr, centre_response);
     }
 
     const int n = static_cast<int>(y.size());
@@ -3488,10 +4045,19 @@ OlsResult run_ols_multiway_with_score_low(const Eigen::VectorXd& y,
 #endif
 
     if (!score_low && !normalization_means) {
-        if (auto shift = find_ols_origin_shift(xtx, X))
+        if (auto shift = find_ols_origin_shift(xtx, X)) {
+            if (centre_response) {
+                const int c = shift->constant;
+                if (auto result = try_ols_response_origin_shift(*shift, y, X, xty(c) / xtx(c, c),
+                        total_sum_squares, within_sum_squares, n_eff, se_type, nullptr, clusters,
+                        g_df, g_adj, parallel_observer)) {
+                    return std::move(*result);
+                }
+            }
             return run_ols_origin_shifted(*shift,y,X,weights,nullptr,clusters,se_type,
                 total_sum_squares,within_sum_squares,n_eff,false,
                 X_for_residuals,num_threads_explicit,parallel_observer,g_df,g_adj,passes);
+        }
     }
     // The wide routes never produce the carrier (phase 5b).
     if(normal_equations_need_wide(xtx))
@@ -3663,6 +4229,29 @@ OlsResult run_ols_multiway_with_score_low(const Eigen::VectorXd& y,
     result.num_clusters = min_clusters;
     result.n1_normal = std::move(n1_normal);
     return result;
+}
+
+OlsResult run_ols_multiway_with_score_low(const Eigen::VectorXd& y,
+    const Eigen::Ref<const Eigen::MatrixXd>& X, const Eigen::VectorXd* weights,
+    const std::vector<Eigen::VectorXi>* clusters, StandardErrorType se_type,
+    double total_sum_squares, double within_sum_squares, ClusterDofMethod g_df, bool g_adj,
+    double n_effective, const Eigen::Ref<const Eigen::MatrixXd>* X_for_residuals,
+    bool num_threads_explicit, ParallelWorkObserver* parallel_observer,
+    const Eigen::MatrixXd* score_low, const Eigen::VectorXd* normalization_means,
+    Eigen::VectorXd* intercept_covariance, OlsWideCovariance* covariance_wide, ClusterPasses* passes) {
+    return run_ols_multiway_with_score_low_impl(y,X,weights,clusters,se_type,total_sum_squares,
+        within_sum_squares,g_df,g_adj,n_effective,X_for_residuals,num_threads_explicit,
+        parallel_observer,score_low,normalization_means,intercept_covariance,covariance_wide,passes,false);
+}
+
+OlsResult run_ols_cluster_with_response_origin(const Eigen::VectorXd& y,
+    const Eigen::Ref<const Eigen::MatrixXd>& X, const std::vector<Eigen::VectorXi>& clusters,
+    double total_sum_squares, double within_sum_squares, ClusterDofMethod g_df, bool g_adj,
+    double n_effective, bool num_threads_explicit, ParallelWorkObserver* observer,
+    ClusterPasses* passes) {
+    return run_ols_multiway_with_score_low_impl(y,X,nullptr,&clusters,StandardErrorType::Cluster,
+        total_sum_squares,within_sum_squares,g_df,g_adj,n_effective,nullptr,num_threads_explicit,
+        observer,nullptr,nullptr,nullptr,nullptr,passes,true);
 }
 
 }  // namespace detail

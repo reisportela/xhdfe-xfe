@@ -11,6 +11,10 @@ sources=(
   src/hdfe_regressor_v11.cpp
   src/reduced_schur_pcg.cpp
   src/reduced_schur_pcg.hpp
+  src/reduced_schur_escalation.cpp
+  src/reduced_schur_escalation.hpp
+  src/reduced_schur_joint.cpp
+  src/reduced_schur_joint.hpp
   src/sparse_rank.hpp
 )
 
