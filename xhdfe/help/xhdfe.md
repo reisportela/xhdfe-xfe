@@ -836,7 +836,7 @@ otherwise on (since 2.37.0). It acts only where the CPU tier takes the fit
 (`reghdfe-comparable` mode, unweighted, no slopes, two to five absorbed
 effects); it is ignored on CUDA and in `xhdfe-fast`. The idea of a joint factor
 decided by an early probe, the probe's iterations and its hard budgets follow
-Leo Liu's [fereg](https://github.com/leoliu0/fereg).
+Leo Liu's [fixreg](https://github.com/leoliu0/fixreg), then named `fereg`.
 
 The tier has a CUDA variant, on by default since 2.37.0 and the one
 exception to the condition of no CUDA request above. A fit that runs on CUDA

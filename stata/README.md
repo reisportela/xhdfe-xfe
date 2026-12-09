@@ -61,10 +61,11 @@ For a more detailed local build checklist, see `BUILD_CUDA.md` in this folder.
 
 `xhdfeupload` captures selected numeric columns after you finish preparing the
 Stata frame. On Linux x86-64 with CUDA SM90, Stata's Python environment needs
-NumPy, CuPy and the CUDA libraries used by CuPy. The supplied SM90 library
-sits beside `xhdfe_rgpu_absorb.py`. From this directory, the resident
-absorption library and the optional native capture plugin can be built with
-the installed CUDA toolkit and CPython development headers:
+NumPy, CuPy and the CUDA libraries used by CuPy. The SM90 library,
+`xhdfe_rgpu_absorb_sm90_v2.so`, is not among the release binaries, and the
+command looks for it beside `xhdfeupload.ado`. From this directory, the
+resident absorption library and the optional native capture plugin can be
+built with the installed CUDA toolkit and CPython development headers:
 
 ```bash
 bash tools/build-rgpu-absorb.sh

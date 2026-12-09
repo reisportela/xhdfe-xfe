@@ -383,7 +383,7 @@ is rejected because this LSMR implementation is CPU-only. Explicit {cmd:gauss-se
 {p2col 8 10 10 2: -}{browse "https://github.com/johannes-schmieder/fereg":fereg repository (Johannes F. Schmieder)}{p_end}
 {p2col 8 10 10 2: -}{browse "https://cepr.org/publications/dp22170":Schmieder (2026), fereg paper (CEPR DP22170)}{p_end}
 {p2col 8 10 10 2: -}{browse "https://johannes-schmieder.com/papers/fereg.pdf":Schmieder (2026), fereg paper (author's copy)}{p_end}
-{p2col 8 10 10 2: -}{browse "https://github.com/leoliu0/fereg":fereg repository (Leo Liu; a different package)}{p_end}
+{p2col 8 10 10 2: -}{browse "https://github.com/leoliu0/fixreg":fixreg repository (Leo Liu; named fereg until December 2026)}{p_end}
 {p2col 8 10 10 2: -}{browse "https://github.com/droodman/reghdfejl":reghdfejl repository}{p_end}
 
 
@@ -1128,7 +1128,7 @@ probe declines (for example on large, well-connected panels, where the budgets r
 hundredths of a second), the tier runs as without the option, bit for bit. The result stays within the
 precision contract either way; the certificate and the acceptance trigger of the tier are unchanged, and a
 failure of the factor repeats the tier without it. The idea of a joint factor decided by an early probe, the
-probe's iterations and its hard budgets follow Leo Liu's {browse "https://github.com/leoliu0/fereg":fereg}.
+probe's iterations and its hard budgets follow Leo Liu's {browse "https://github.com/leoliu0/fixreg":fixreg}, then named {cmd:fereg}.
 Without the option, the Stata global macro {cmd:XHDFE_REDUCED_PCG_JOINT} decides: {cmd:0} turns it off for the
 following fits, {cmd:1} on; any other value, or none, leaves the decision to the process value, the environment
 variable {cmd:XHDFE_REDUCED_PCG_JOINT} ({cmd:0} or {cmd:1}, read once per Stata session), and otherwise on. The
@@ -1909,8 +1909,8 @@ xhdfe is a reimplementation built to validate against and interoperate with prio
 {phang2}{bf:FixedEffectModels.jl} by Matthieu Gomez and collaborators (Julia) - {browse "https://github.com/FixedEffects/FixedEffectModels.jl":Github}{p_end}
 {phang2}{bf:within} by Alexander Fischer and Kristof Schroeder (Rust and Python) - {browse "https://github.com/py-econometrics/within":Github}{p_end}
 {phang2}{bf:fereg} by Johannes F. Schmieder (Stata) - {browse "https://github.com/johannes-schmieder/fereg":Github}{p_end}
-{phang2}{bf:fereg} by Leo Liu (Stata, Python and R; a different package with the same name) -
-{browse "https://github.com/leoliu0/fereg":Github}{p_end}
+{phang2}{bf:fixreg} by Leo Liu (Stata, Python and R; a different package, named {cmd:fereg} until December 2026) -
+{browse "https://github.com/leoliu0/fixreg":Github}{p_end}
 {phang2}{bf:reghdfejl} by David Roodman (Stata front end to FixedEffectModels.jl) -
 {browse "https://github.com/droodman/reghdfejl":Github}{p_end}
 
@@ -1943,7 +1943,7 @@ from Stata to David Roodman's {cmd:julia} package (Roodman 2025).{p_end}
 {pstd}
 The performance work of November 2026 (versions 2.32 to 2.34) was measured against successive releases of
 Schmieder's {cmd:fereg}, from 0.6.0 to 0.6.7, on public benchmark datasets and on large linked panels. In the
-same month we studied {cmd:fereg} by Leo Liu, a different package with the same name for Stata, Python and R,
+same month we studied Leo Liu's package, then named {cmd:fereg} and now {cmd:fixreg}, for Stata, Python and R,
 whose solver, in its author's words, "eliminates the largest fixed effect exactly and solves the remaining
 system with a preconditioned conjugate-gradient method on cell-compressed sufficient statistics". We compared
 it with xhdfe's reduced-system tier on a large panel. The comparison informed version 2.34.2's
@@ -1965,7 +1965,7 @@ graph-preconditioned route are those that Fischer and Schroeder take from the La
 Comparison packages, current releases checked at their sources on 21 November 2026: {cmd:reghdfe} 6.14.1
 (8 July 2026), {cmd:fixest} 0.14.2 (CRAN, 26 June 2026), {cmd:pyfixest} 0.70.0 (8 November 2026),
 {cmd:FixedEffectModels.jl} 2.2.1 (16 November 2026), {cmd:fereg} by Schmieder 0.6.7 (20 November 2026) and
-{cmd:fereg} by Liu 0.5.0 (21 November 2026). {cmd:reghdfejl} was benchmarked at 1.1.9, its GitHub release of
+{cmd:fereg} by Liu 0.5.0 (21 November 2026), since renamed {cmd:fixreg}. {cmd:reghdfejl} was benchmarked at 1.1.9, its GitHub release of
 12 October 2026.{p_end}
 
 {pstd}
@@ -2084,8 +2084,9 @@ Software:
 {browse "https://github.com/johannes-schmieder/fereg":https://github.com/johannes-schmieder/fereg}.{p_end}
 
 {phang}
-Liu, Leo. "{cmd:fereg}: Fast high-dimensional fixed-effects regressions for Stata, Python and R, on one
-Rust core." {browse "https://github.com/leoliu0/fereg":https://github.com/leoliu0/fereg}.{p_end}
+Liu, Leo. "{cmd:fixreg}: Fast high-dimensional fixed-effects regressions for Stata, Python and R, on one
+Rust core." Named {cmd:fereg} until December 2026.
+{browse "https://github.com/leoliu0/fixreg":https://github.com/leoliu0/fixreg}.{p_end}
 
 {phang}
 Roodman, David. "{cmd:reghdfejl}: High-dimensional fixed-effect estimation in Stata using Julia."
