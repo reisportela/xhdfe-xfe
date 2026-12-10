@@ -488,21 +488,33 @@ Run `help xhdfeakm`, `help xhdfegelbach`, `python -m xhdfe gelbach`, or
 
 ## Benchmarks
 
-These results use the 25 November 2026 measurement snapshot for xhdfe 2.35.0,
-including earlier sealed runs with the same inputs, settings and timing
-boundary. The xhdfe timings use a Linux build of the 2.35.0 source with OpenMP,
-host-native CPU optimisation and CUDA for the H100. Each series uses three
-fresh processes. The host had an NVIDIA H100 NVL and a 16-processor Stata/MP
-licence. xhdfe, both `fereg`
-packages, PyFixest, `fixest` and the Julia engines were configured for 24
-native threads where supported. Stata's native `reghdfe` used its 16 licensed
-processors. Direct Julia CPU used 24 Julia threads and 24 BLAS threads. The
-observer recorded CPU work on up to 48 tasks within a sampling interval
-across the two pools. The xhdfe runs used `reghdfe-comparable` mode.
+These results combine two measurement blocks on the same host, with the same
+inputs and timing boundary. The 10 December 2026 block measured xhdfe 2.41.0 on
+the CPU and on the H100, and Leo Liu's `fixreg` 0.5.1. The 25 November 2026
+block, which includes earlier sealed runs with the same inputs, settings and
+timing boundary, measured every other engine, at the versions shown. The xhdfe
+timings use a Linux build of the 2.41.0 source with OpenMP, host-native CPU
+optimisation and CUDA for the H100. Each series uses three fresh processes. The
+host had an NVIDIA H100 NVL and a 16-processor Stata/MP licence. xhdfe, Liu's
+`fixreg`, Schmieder's `fereg`, PyFixest, `fixest` and the Julia engines were
+configured for 24 native threads where supported. Stata's native `reghdfe` used
+its 16 licensed processors. Direct Julia CPU used 24 Julia threads and 24 BLAS
+threads. The observer recorded CPU work on up to 48 tasks within a sampling
+interval across the two pools. The xhdfe runs used `reghdfe-comparable` mode.
 
-The current release is 2.41.0, and this snapshot has not been repeated for it.
-Liu's package appears below under the name it had at the time, `fereg`; it is
-now `fixreg`.
+In the 10 December block, every xhdfe fit requested
+`tolerancemode(reghdfe-comparable)`, `absorptionmethod(auto)`,
+`absorptioncachemode(off)`, `numthreads(24)` and `maxiter(100000)`, with
+`tolerance(1e-8)`, or `tolerance(1e-12)` on `marta_group_individual_3m`. The CPU
+fits also requested `tilednormal(on)` on every design, `reducedpcgsplit(on)` on
+`main_95_21_ready`, `simulated_panel`, `akm_v02_firstreg` and
+`marta_group_individual_3m`, and `slopesolver(schur)` on
+`akm_v02_secondreg_small`. The H100 fits requested
+`reducedpcgdevice(on) tilednormal(on)` on every design, and `slopesolver(schur)`
+on `akm_v02_secondreg_small`. These are the requested options. Liu's `fixreg`
+0.5.1 was built from commit `0a69299f` of 4 December 2026, the commit that
+renamed `fereg` to `fixreg`, and was called with `threads(24) iterate(100000)`
+and the tolerance of each design.
 
 Times are in seconds. The clock starts with the input in memory and after any
 instrumented start-up or synthetic warm-up. It covers the estimation command
@@ -514,12 +526,13 @@ data at the size of the estimation sample. Round numbers identify repetitions
 within each series. Comparisons across separate measurement blocks are unpaired.
 
 **Bold medians** have three completed fits and passed the benchmark's full
-numerical checks. The xhdfe CPU fit supplies the reference for sample, FE
+numerical checks. The xhdfe 2.41.0 CPU fit supplies the reference for sample, FE
 cardinalities, identified slopes, standard errors, covariance and relevant
-degrees of freedom. The comparison limits are `1e-8` for scaled coefficients
-and `1e-7` for relative standard errors and scaled covariance. The covariance
-error for entry `j,k` is `abs(V[j,k] - Vref[j,k]) / sqrt(Vref[j,j] * Vref[k,k])`
-when the reference diagonal scale is positive.
+degrees of freedom. The stored estimates of the 25 November block were checked
+against it again. The comparison limits are `1e-8` for scaled coefficients and
+`1e-7` for relative standard errors and scaled covariance. The covariance error
+for entry `j,k` is `abs(V[j,k] - Vref[j,k]) / sqrt(Vref[j,j] * Vref[k,k])` when
+the reference diagonal scale is positive.
 **†** marks completed raw timings with a numerical difference. The saturated
 design marked **§** uses a separate check of the identified slopes.
 
@@ -530,9 +543,9 @@ observations and **5,074,679** worker, **610,089** firm and **26** year FE level
 
 | Estimator | Run 1 | Run 2 | Run 3 | Median |
 | --- | ---: | ---: | ---: | ---: |
-| `xhdfe` 2.35.0 (Stata, CPU) | 8.363 | 8.170 | 8.409 | **8.363** |
-| `xhdfe` 2.35.0 (Stata, H100) | 6.015 | 5.910 | 5.894 | **5.910** |
-| Liu `fereg` 0.5.1 (Stata, CPU) | 8.680 | 8.715 | 8.719 | **8.715** |
+| `xhdfe` 2.41.0 (Stata, CPU) | 6.538 | 6.640 | 6.571 | **6.571** |
+| `xhdfe` 2.41.0 (Stata, H100) | 4.749 | 4.564 | 4.494 | **4.564** |
+| Liu `fixreg` 0.5.1 (Stata, CPU) | 8.782 | 8.555 | 8.658 | **8.658** |
 | Schmieder `fereg` 0.6.8 (Stata, CPU) | 22.727 | 22.782 | 22.588 | **22.727** |
 | `reghdfe` 6.14.1 (Stata, CPU) | 1,082.798 | 1,068.244 | 1,082.791 | **1,082.791** |
 | PyFixest 0.70.0 (Python, CPU) | 61.735 | 60.333 | 62.405 | **61.735** |
@@ -546,58 +559,57 @@ observations and **5,074,679** worker, **610,089** firm and **26** year FE level
 
 The `reghdfejl` H100 row reports three raw clocks for its public FP32 absorption
 path. Its largest relative standard-error difference is **5.07%**, and its
-largest scaled covariance difference is **9.88%**, against xhdfe CPU. It has
-zero qualifying FP64 runs for a comparable median. The documented `fixest`
-0.14.2 `feols()` interface provides a CPU estimator. [fixest API](https://lrberge.github.io/fixest/reference/feols.html)
-
-The Ready xhdfe CPU series used `reducedpcg(on)` and `reducedpcgfine(auto)`,
-with method 8 and an observed fine-block factor of 8 at both 16 and 24 threads.
-At the 16-processor CPU budget, xhdfe took 9.568, 11.145, 10.218 s, a median of
-**10.218 s**. The `reghdfe` median at 16 processors was
-**1,082.791 s**. The two series were measured in separate blocks.
+largest scaled covariance difference is **9.88%**, against the xhdfe 2.41.0 CPU
+fit. It has zero qualifying FP64 runs for a comparable median. The documented
+`fixest` 0.14.2 `feols()` interface provides a CPU estimator. [fixest API](https://lrberge.github.io/fixest/reference/feols.html)
 
 ### The 24 core24s1 designs
 
 Each row shows source rows → reference-sample observations, followed by the
 number of unique levels in each absorbed dimension in that estimation sample.
-For the Marta design, the source and retained data are long-format rows and
-the estimation units are groups. The second AKM regression uses the designated
-1% extract. Its employer intercept and heterogeneous slopes share the
-`NPC_FIC` dimension, which is counted once. The columns use xhdfe 2.35.0,
-Liu `fereg` 0.5.1, Schmieder `fereg` 0.6.8, `reghdfe` 6.14.1 and
-PyFixest 0.70.0, with the devices shown.
+For the Marta design, the source and retained data are long-format rows and the
+estimation units are groups. The second AKM regression uses the designated 1%
+extract. Its employer intercept and heterogeneous slopes share the `NPC_FIC`
+dimension, which is counted once. The columns use xhdfe 2.41.0 and Liu `fixreg`
+0.5.1 from the 10 December block, and Schmieder `fereg` 0.6.8, `reghdfe` 6.14.1
+and PyFixest 0.70.0 from the 25 November block, with the devices shown.
 
 | Design and estimation sample | xhdfe CPU | xhdfe H100 | Liu | Schmieder | reghdfe | PyFixest CPU | PyFixest H100 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **credit**<br>516,810 → 516,154<br>`id1` 13,290 · `id2` 140 | **0.253** | **0.424** | **0.263** | **0.401** | **0.950** | **1.310** | **0.321** |
-| **credit2**<br>19,094 → 19,075<br>`id1` 582 · `id2` 140 | **0.196** | **0.386** | **0.226** | **0.208** | **0.384** | **0.802** | **0.086** |
-| **directors**<br>525,012 → 31,230<br>`id1` 12,926 · `id2` 12,085 | **0.376** | **0.566** | **0.312** | **0.823** | **1.158** | **1.226** | 0.966 † |
-| **enron**<br>367,662 → 346,494<br>`id1` 25,286 · `id2` 25,286 | **0.332** | **0.575** | **5.824** | **0.568** | **2.185** | **1.760** | **0.470** |
-| **github**<br>548,843 → 540,674<br>`id1` 21,531 · `id2` 21,348 · `id3` 1,847 | **1.171** | **0.781** | **0.569** | **1.710** | **14.797** | 2.741 † | 1.422 † |
-| **patents**<br>500,008 → 176,115<br>`id1` 49,348 · `id2` 67,524 | **0.448** | **0.644** | **1.188** | **1.241** | **2.883** | **2.136** | 0.978 † |
-| **schools**<br>413,444 → 413,248<br>`id1` 206,624 · `id2` 11,861 · `id3` 4 | **0.550** | **0.550** | **0.493** | **0.898** | **5.924** | **2.172** | **0.832** |
-| **soccer**<br>73,487 → 73,487<br>`id1` 528 · `id2` 521 | **0.200** | **0.382** | **0.223** | **0.213** | **0.367** | **1.120** | **0.097** |
-| **synthetic-assortative**<br>499,155 → 465,221<br>`id1` 99,503 · `id2` 78,875 · `year` 10 | **0.572** | **0.675** | **0.784** | **1.036** | **11.714** | **2.860** | 0.980 † |
-| **synthetic-complete**<br>500,000 → 500,000<br>`id1` 1,000 · `id2` 500 | **0.258** | **0.426** | **0.220** | **0.258** | **0.689** | **1.216** | **0.274** |
-| **synthetic-uniform-easy**<br>500,000 → 432,350<br>`id1` 148,357 · `id2` 20 | **0.243** | **0.487** | **0.242** | **0.453** | **0.933** | **1.423** | **0.419** |
-| **synthetic-uniform-hard**<br>500,000 → 480,287<br>`id1` 112,743 · `id2` 112,708 | **0.315** | **0.496** | **0.349** | **0.691** | **1.718** | **1.623** | **0.454** |
-| **synthetic-uniform-harder**<br>500,000 → 317,745<br>`id1` 118,120 · `id2` 118,466 | **0.430** | **0.570** | **0.606** | **0.864** | **2.330** | **2.568** | **0.550** |
-| **synthetic-zigzag** §<br>10,002 → 10,002<br>`id1` 5,000 · `id2` 5,001 | 0.227 § | 0.390 § | 0.208 § | Refused | 3.875 † | Failed | Failed |
-| **workers**<br>504,315 → 451,626<br>`id1` 20,400 · `id2` 169,111 · `id3` 3,814 · `id4` 3 | **1.316** | **0.934** | **1.383** | **1.794** | **32.246** | 5.007 † | 1.557 † |
-| **main_95_21_ready**<br>47,569,720 → 46,156,187<br>`w_id` 5,074,679 · `f_id` 610,089 · `year` 26 | **8.363** | **5.910** | **8.715** | **22.727** | **1,082.791** | **61.735** | **39.716** |
-| **simulated_panel**<br>173,163,263 → 173,163,263<br>`worker_id` 20,000,000 · `firm_id` 1,000,000 · `occupation_id` 500 · `year` 15 | **12.603** | **12.640** | **8.623** | **29.916** | Censored &gt;420 s | **108.622** | GPU OOM |
-| **akm_v02_firstreg**<br>57,821,050 → 55,947,171<br>`idtrab` 5,948,793 · `ano` 36 · `NPC_FIC` 799,265 | **10.733** | **9.170** | **12.988** | **47.108** | Censored &gt;420 s | **94.394** | **54.690** |
-| **pf_difficult_10m_3fe**<br>10,000,000 → 10,000,000<br>`indiv_id` 1,000,000 · `firm_id` 43,478 · `year` 10 | **6.553** | **12.570** | **1.824** | **36.396** | Censored &gt;420 s | 13.175 † | 30.295 † |
-| **pf_simple_10m_2fe**<br>10,000,000 → 10,000,000<br>`indiv_id` 1,000,000 · `year` 10 | **1.251** | **1.659** | **0.623** | **2.436** | **26.448** | **5.851** | **5.101** |
-| **pf_simple_10m_3fe**<br>10,000,000 → 10,000,000<br>`indiv_id` 1,000,000 · `firm_id` 43,478 · `year` 10 | **1.735** | **1.925** | **1.112** | **3.242** | **68.592** | **8.142** | **5.674** |
-| **pf_difficult_10m_2fe**<br>10,000,000 → 10,000,000<br>`indiv_id` 1,000,000 · `year` 10 | **1.249** | **1.622** | **0.605** | **2.488** | **24.731** | **6.341** | **5.883** |
-| **akm_v02_secondreg_small** (1% sample)<br>580,643 → 539,327<br>`idtrab` 57,466 · `ano` 36 · `NPC_FIC` 52,732 | **1.254** | **1.157** | **27.480** | Censored &gt;420 s | 177.782 † | 13.628 † | No support |
-| **marta_group_individual_3m**<br>3,000,000 rows → 1,104,000 groups (2,760,000 retained rows)<br>`p_ntrab` 345,000 · `ntrab` 24,576 | **6.961** | **1.607** | Refused | Refused | **87.637** | No support | No support |
+| **credit**<br>516,810 → 516,154<br>`id1` 13,290 · `id2` 140 | **0.254** | **0.516** | **0.253** | **0.401** | **0.950** | **1.310** | **0.321** |
+| **credit2**<br>19,094 → 19,075<br>`id1` 582 · `id2` 140 | **0.203** | **0.510** | **0.213** | **0.208** | **0.384** | **0.802** | **0.086** |
+| **directors**<br>525,012 → 31,230<br>`id1` 12,926 · `id2` 12,085 | **0.284** | **0.795** | **0.358** | **0.823** | **1.158** | **1.226** | 0.966 † |
+| **enron**<br>367,662 → 346,494<br>`id1` 25,286 · `id2` 25,286 | **0.302** | **0.578** | **5.636** | **0.568** | **2.185** | **1.760** | **0.470** |
+| **github**<br>548,843 → 540,674<br>`id1` 21,531 · `id2` 21,348 · `id3` 1,847 | **0.410** | **0.714** | **0.553** | **1.710** | **14.797** | 2.741 † | 1.422 † |
+| **patents**<br>500,008 → 176,115<br>`id1` 49,348 · `id2` 67,524 | **0.569** | **0.678** | **1.252** | **1.241** | **2.883** | **2.136** | 0.978 † |
+| **schools**<br>413,444 → 413,248<br>`id1` 206,624 · `id2` 11,861 · `id3` 4 | **0.631** | **0.644** | **0.505** | **0.898** | **5.924** | **2.172** | **0.832** |
+| **soccer**<br>73,487 → 73,487<br>`id1` 528 · `id2` 521 | **0.199** | **0.481** | **0.225** | **0.213** | **0.367** | **1.120** | **0.097** |
+| **synthetic-assortative**<br>499,155 → 465,221<br>`id1` 99,503 · `id2` 78,875 · `year` 10 | **0.764** | **0.668** | **0.824** | **1.036** | **11.714** | **2.860** | 0.980 † |
+| **synthetic-complete**<br>500,000 → 500,000<br>`id1` 1,000 · `id2` 500 | **0.229** | **0.416** | **0.230** | **0.258** | **0.689** | **1.216** | **0.274** |
+| **synthetic-uniform-easy**<br>500,000 → 432,350<br>`id1` 148,357 · `id2` 20 | **0.260** | **0.435** | **0.256** | **0.453** | **0.933** | **1.423** | **0.419** |
+| **synthetic-uniform-hard**<br>500,000 → 480,287<br>`id1` 112,743 · `id2` 112,708 | **0.322** | **0.583** | **0.413** | **0.691** | **1.718** | **1.623** | **0.454** |
+| **synthetic-uniform-harder**<br>500,000 → 317,745<br>`id1` 118,120 · `id2` 118,466 | **0.679** | **0.564** | **0.626** | **0.864** | **2.330** | **2.568** | **0.550** |
+| **synthetic-zigzag** §<br>10,002 → 10,002<br>`id1` 5,000 · `id2` 5,001 | 0.246 § | 0.398 § | 0.207 § | Refused | 3.875 † | Failed | Failed |
+| **workers**<br>504,315 → 451,626<br>`id1` 20,400 · `id2` 169,111 · `id3` 3,814 · `id4` 3 | **0.589** | **0.956** | **1.453** | **1.794** | **32.246** | 5.007 † | 1.557 † |
+| **main_95_21_ready**<br>47,569,720 → 46,156,187<br>`w_id` 5,074,679 · `f_id` 610,089 · `year` 26 | **6.571** | **4.564** | **8.658** | **22.727** | **1,082.791** | **61.735** | **39.716** |
+| **simulated_panel**<br>173,163,263 → 173,163,263<br>`worker_id` 20,000,000 · `firm_id` 1,000,000 · `occupation_id` 500 · `year` 15 | **11.180** | **10.733** | **8.588** | **29.916** | Censored &gt;420 s | **108.622** | GPU OOM |
+| **akm_v02_firstreg**<br>57,821,050 → 55,947,171<br>`idtrab` 5,948,793 · `ano` 36 · `NPC_FIC` 799,265 | **10.526** | **8.028** | **13.245** | **47.108** | Censored &gt;420 s | **94.394** | **54.690** |
+| **pf_difficult_10m_3fe**<br>10,000,000 → 10,000,000<br>`indiv_id` 1,000,000 · `firm_id` 43,478 · `year` 10 | **2.403** | **11.366** | **1.520** | **36.396** | Censored &gt;420 s | 13.175 † | 30.295 † |
+| **pf_simple_10m_2fe**<br>10,000,000 → 10,000,000<br>`indiv_id` 1,000,000 · `year` 10 | **1.238** | **1.496** | **0.634** | **2.436** | **26.448** | **5.851** | **5.101** |
+| **pf_simple_10m_3fe**<br>10,000,000 → 10,000,000<br>`indiv_id` 1,000,000 · `firm_id` 43,478 · `year` 10 | **1.593** | **1.700** | **1.244** | **3.242** | **68.592** | **8.142** | **5.674** |
+| **pf_difficult_10m_2fe**<br>10,000,000 → 10,000,000<br>`indiv_id` 1,000,000 · `year` 10 | **1.265** | **1.511** | **0.616** | **2.488** | **24.731** | **6.341** | **5.883** |
+| **akm_v02_secondreg_small** (1% sample)<br>580,643 → 539,327<br>`idtrab` 57,466 · `ano` 36 · `NPC_FIC` 52,732 | **1.223** | **1.149** ‡ | **27.080** | Censored &gt;420 s | 177.782 † | 13.628 † | No support |
+| **marta_group_individual_3m**<br>3,000,000 rows → 1,104,000 groups (2,760,000 retained rows)<br>`p_ntrab` 345,000 · `ntrab` 24,576 | **5.540** | **1.665** | Refused | Refused | **87.637** | No support | No support |
 
 **§** `synthetic-zigzag` is saturated, with zero mathematical residual degrees
 of freedom. Its rational oracle checks the two identified slopes only. The
 default `reghdfe` fits return different slopes from that oracle and their
 completed clocks are marked †. PyFixest fails while computing adjusted R².
+
+**‡** On `akm_v02_secondreg_small`, the H100 fit uses the Schur slope solver on
+the device, which loads cuBLAS and cuSPARSE at run time, and it was measured
+with the CUDA math libraries on the library path; every other fit of the
+10 December block ran without a library path.
 
 **Censored** means the estimation clock reached the recorded 420 s limit.
 **GPU OOM** records the first out-of-memory attempt on the full simulated panel
@@ -606,7 +618,8 @@ an unsupported specification or backend. **Refused** marks an explicit
 estimator rejection, and **Failed** marks an unsuccessful fit. Each displayed
 median uses three completed clocks.
 
-[xhdfe 2.35.0 release validation](docs/releases/VALIDATION_2.35.0.20261125.md)
+[xhdfe 2.41.0 release validation](docs/releases/VALIDATION_2.41.0.20261208.md) ·
+[xhdfe 2.35.0 release validation (25 November block)](docs/releases/VALIDATION_2.35.0.20261125.md)
 
 ## Validation, development provenance, and contributions
 
@@ -623,8 +636,7 @@ The 25 November 2026 validation covers the new slope solver, savefe cache and CP
 [2.35.0 validation](docs/releases/VALIDATION_2.35.0.20261125.md)
 
 The 22 November 2026 validation documents the earlier 2.34.2 and 2.34.1
-comparison. The measurement snapshot in the [benchmarks](#benchmarks) above
-refers to 2.35.0.
+comparison. The [benchmarks](#benchmarks) above measure xhdfe 2.41.0.
 [2.34.2 validation](docs/releases/VALIDATION_2.34.2.20261122.md) ·
 [Certification scope](docs/certification/) · [Disclaimer](DISCLAIMER.md)
 
