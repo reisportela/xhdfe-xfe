@@ -1,6 +1,19 @@
-*! version 2.41.0 08dec2026
+*! version 2.42.0 13dec2026
 program define xhdfe, eclass
     version 16.0
+
+    local settings_command = strlower(strtrim(`"`0'"'))
+    if (regexm(`"`settings_command'"', "^,[ ]*listoptsettings$")) {
+        _xhdfe_optsettings "" catalogue
+        exit
+    }
+    if (regexm(`"`settings_command'"', "^,[ ]*(optsettings|resetoptsettings)$")) {
+        if (strpos(`"`settings_command'"', "resetoptsettings")) global XHDFE_OPTSETTINGS ""
+        _xhdfe_optsettings
+        di as txt "xhdfe settings (`rt_mode')"
+        if (`"`rt_requested'"' != "") di as res `"`rt_requested'"'
+        exit
+    }
 
     if (`"`0'"' == ", _xhdfegpu_buildinfo") {
         _xhdfe_plugin_buildinfo
@@ -32,6 +45,32 @@ program define xhdfe, eclass
     // version queries above intentionally preserve their historical behavior.
     ereturn clear
     local output = cond(c(noisily), "noisily", "quietly")
+    local xhdfe_opt_data
+    local xhdfe_opt_tuning
+    local xhdfe_opt_argline
+    local xhdfe_opt_globals
+    local xhdfe_opt_compat
+    local rt_mode stata
+    local rt_requested
+    local rt_origins
+    local rt_sortpreserve
+    local rt_src_sortpreserve
+    local firststage_prefix
+    local runtime_query
+    if (strpos(strtrim(`"`0'"'), ":xhdfe_firststage:") == 1) {
+        gettoken firststage_prefix 0 : 0
+        local runtime_query firststage
+    }
+    if ("`runtime_query'" != "" | `"$XHDFE_OPTSETTINGS"' != "" | strpos(strlower(`"`0'"'), "optset")) {
+        _parse comma runtime_model runtime_options : 0
+        local full_command : copy local 0
+        local 0 : copy local runtime_options
+        capture syntax [, OPTSETTINGS(string asis) *]
+        local runtime_rc = _rc
+        local 0 : copy local full_command
+        if (`runtime_rc') exit `runtime_rc'
+        _xhdfe_optsettings `"`optsettings'"' "`runtime_query'"
+    }
     if (strpos(`"`0'"', "rgpu")) {
         _parse comma rgpu_prefix rgpu_options : 0
         local command : copy local 0
@@ -43,7 +82,8 @@ program define xhdfe, eclass
     else local explicit_rgpu 0
 
     // The session flag is set only after xhdfeupload publishes its snapshot.
-    if (`explicit_rgpu' | "$XHDFE_UPLOAD_ACTIVE" == "1") {
+    local upload_active = ("$XHDFE_UPLOAD_ACTIVE" == "1")
+    if ("`firststage_prefix'" == "" & (`explicit_rgpu' | `upload_active')) {
         local route
         if (!`explicit_rgpu') local route ":xhdfeupload:"
         capture `output' xhdfe_rgpu `route' `0'
@@ -53,6 +93,27 @@ program define xhdfe, eclass
             ereturn local version "`r(package_version)'"
             capture `output' xhdfe_display `rgpu_display' ereturndisplay
             local rc = _rc
+            if (!`rc' & !missing(e(rgpu_geometry_configured), e(rgpu_tolerance), e(rgpu_max_iter)) ///
+                & "`rgpu_backend_source'" != "") {
+                tempname opt_diagnostics opt_tuning
+                capture noisily mata: _xhdfe_optimisation_snapshot("`opt_diagnostics'", "`opt_tuning'", 1)
+                local rc = _rc
+                if (!`rc') {
+                    ereturn matrix opt_diagnostics = `opt_diagnostics'
+                    ereturn matrix opt_tuning = `opt_tuning'
+                    ereturn local opt_diagnostic_detail "`xhdfe_opt_detail'"
+                    ereturn local opt_tuning_keys "`xhdfe_opt_tuning_keys'"
+                    ereturn local opt_used "`xhdfe_opt_used'"
+                    ereturn local opt_outcomes "`xhdfe_opt_outcomes'"
+                    ereturn local opt_settings_mode "`rt_mode'"
+                    ereturn local opt_settings `"`rt_requested'"'
+                    ereturn local opt_setting_origins "`rt_origins'"
+                    ereturn local opt_setting_outcomes "`xhdfe_opt_setting_outcomes'"
+                    ereturn local opt_diagnostic_scope resident
+                    ereturn scalar opt_diag_version = `xhdfe_opt_diag_schema'
+                    ereturn scalar reduced_pcg_joint_cpu_used = `xhdfe_opt_joint_cpu_used'
+                }
+            }
         }
         if (`rc') ereturn clear
         if (`rc' | "`rgpu_fallback'" == "") exit `rc'
@@ -64,7 +125,7 @@ program define xhdfe, eclass
     // time-series operators stop with r(5) instead of sorting. The index is
     // needed only when the data are sorted by an automatic output that this
     // call may refill (__hdfe#__, _reghdfe_resid): Stata then re-sorts on exit
-    // so that the marker stays true. XHDFE_SORTPRESERVE=1 forces that path.
+    // so that the marker stays true. optsettings(sortpreserve(on)) forces that path.
     local runner "_xhdfe_estimate"
     local sort_key : sortedby
     foreach key_var of local sort_key {
@@ -72,10 +133,12 @@ program define xhdfe, eclass
             local runner "_xhdfe_estimate_sortpreserve"
         }
     }
-    if ("`: environment XHDFE_SORTPRESERVE'" == "1") {
+    local force_sort = ("`rt_sortpreserve'" == "1")
+    local force_sort_source "`rt_src_sortpreserve'"
+    if (`force_sort') {
         local runner "_xhdfe_estimate_sortpreserve"
     }
-    capture `output' `runner' `0'
+    capture `output' `runner' `firststage_prefix' `0'
     local rc = _rc
     if (`rc') {
         ereturn clear
@@ -85,6 +148,30 @@ program define xhdfe, eclass
         ereturn local upload_route conventional
         ereturn local upload_reason "`rgpu_fallback'"
         if ("`e(gpu_backend)'" == "" & e(gpu_used) == 0) ereturn local gpu_backend cpu
+    }
+    if ("`xhdfe_opt_data'" != "") {
+        tempname opt_diagnostics opt_tuning
+        capture noisily mata: _xhdfe_optimisation_snapshot("`opt_diagnostics'", "`opt_tuning'", 0)
+        local rc = _rc
+        if (`rc') {
+            ereturn clear
+            exit `rc'
+        }
+        ereturn matrix opt_diagnostics = `opt_diagnostics'
+        ereturn matrix opt_tuning = `opt_tuning'
+        ereturn local opt_diagnostic_detail "`xhdfe_opt_detail'"
+        ereturn local opt_tuning_keys "`xhdfe_opt_tuning_keys'"
+        ereturn local opt_used "`xhdfe_opt_used'"
+        ereturn local opt_outcomes "`xhdfe_opt_outcomes'"
+        ereturn local opt_settings_mode "`rt_mode'"
+        ereturn local opt_settings `"`rt_requested'"'
+        ereturn local opt_setting_origins "`rt_origins'"
+        ereturn local opt_setting_outcomes "`xhdfe_opt_setting_outcomes'"
+        if ("`xhdfe_opt_pairs'" != "") ereturn local opt_mlsmr_skipped_pairs "`xhdfe_opt_pairs'"
+        ereturn local opt_diagnostic_scope conventional
+        ereturn local opt_compat_ignored `"`xhdfe_opt_compat'"'
+        ereturn scalar opt_diag_version = `xhdfe_opt_diag_schema'
+        ereturn scalar reduced_pcg_joint_cpu_used = `xhdfe_opt_joint_cpu_used'
     }
 end
 
@@ -106,6 +193,9 @@ end
 program define _xhdfe_estimate_sortpreserve, eclass sortpreserve
     version 16.0
     _xhdfe_estimate `0'
+    foreach field in data tuning pairs argline globals compat quiet eligible quiet_request nosample slope_source config_outcomes config_overrides {
+        c_local xhdfe_opt_`field' `"`xhdfe_opt_`field''"'
+    }
 end
 
 program define _xhdfe_plugin_buildinfo
@@ -117,24 +207,20 @@ end
 
 program define _xhdfe_package_version, rclass
     version 16.0
-    return local package_version "2.41.0 08dec2026"
+    return local package_version "2.42.0 13dec2026"
 end
 
 program define _xhdfe_estimate, eclass
     version 16.0
+    local runtime_query
+    local inherit_globals = (strpos(strtrim(`"`0'"'), ":xhdfe_firststage:") != 1)
+    if (!`inherit_globals') {
+        gettoken firststage_prefix 0 : 0
+        local runtime_query firststage
+    }
     // Stata's collect machinery runs the command with s(command) set, which
     // the syntax below clears: tell xhdfe_display now.
     mata: st_local("collect_prefix", st_global("s(command)") != "" ? "ereturndisplay" : "")
-
-    local __xhdfe_profile_env : environment XHDFE_PROFILE_CPU
-    local __xhdfe_profile 0
-    if ("`__xhdfe_profile_env'" != "" & "`__xhdfe_profile_env'" != "0") {
-        local __xhdfe_profile 1
-    }
-    if (`__xhdfe_profile') {
-        timer clear 99
-        timer on 99
-    }
 
     local cmdline : copy local 0
     // Normalize aliases only after the first unbound comma.
@@ -239,6 +325,28 @@ program define _xhdfe_estimate, eclass
     local optline : subinstr local optline ",targetrowsperthread(" ", targetrpt(", all
     local optline : subinstr local optline ", targetrowsperthread(" ", targetrpt(", all
     local optline : subinstr local optline " targetrowsperthread(" " targetrpt(", all
+    // Let Stata recognise its own abbreviations. Passthru preserves explicit
+    // settings equal to a numerical default.
+    local 0 : copy local optline
+    capture syntax [, ABSORPTIONMethod(passthru) NUMThreads(passthru) ///
+        DEFAULTThreads(passthru) MAXThreads(passthru) MINPARRows(passthru) TARGETRPT(passthru) ///
+        CONVERGENCE(passthru) TOLERANCEMode(passthru) TOLerance(passthru) ///
+        FETOLerance(passthru) MAXITer(passthru) FERECOVERYMethod(passthru) ///
+        JACOBIRelaxation(passthru) SYMmetricsweep WEIGHTEDCPUROUTE(passthru) ///
+        SLOPESOLVER(passthru) ABSORPTIONCache(passthru) ABSCACHEMode(passthru) ///
+        FESTructurecache FESCache(passthru) FECACHEMODE(passthru) ///
+        MOBilityprofile MOBfile(passthru) RESiduals(passthru) RESiduals2 *]
+    local opt_source_rc = _rc
+    local xhdfe_opt_argline
+    if (!`opt_source_rc') {
+        foreach opt in absorptionmethod numthreads defaultthreads maxthreads minparrows targetrpt ///
+            convergence tolerancemode tolerance fetolerance maxiter ferecoverymethod ///
+            jacobirelaxation symmetricsweep weightedcpuroute slopesolver ///
+            absorptioncache abscachemode festructurecache fescache fecachemode ///
+            mobilityprofile mobfile residuals residuals2 {
+            if (`"``opt''"' != "") local xhdfe_opt_argline "`xhdfe_opt_argline' `opt'"
+        }
+    }
     local 0 `"`cmdprefix' `optline'"'
 
     syntax varlist(min=1 fv ts numeric) [if] [in] [aw fw pw iw], ///
@@ -266,6 +374,7 @@ program define _xhdfe_estimate, eclass
         NOLSTRetch ///
         NOFVLABEL ///
         QUIETDISPLAY(string) ///
+        OPTSETTINGS(string asis) ///
         NOConstant ///
         CONStant ///
         TOLerance(real 1e-8) ///
@@ -335,6 +444,21 @@ program define _xhdfe_estimate, eclass
         SAVEFEs(string) ///
         ]
 
+    local rt_payload
+    local rt_bytes 0
+    local rt_firststage
+    if (!`inherit_globals' | `"`optsettings'$XHDFE_OPTSETTINGS"' != "") {
+        _xhdfe_optsettings `"`optsettings'"' "`runtime_query'"
+    }
+    local xhdfe_runtime_payload : copy local rt_payload
+    local runtime_bytes `rt_bytes'
+    local __xhdfe_profile = ("`rt_profile_cpu'" != "" & substr("`rt_profile_cpu'", 1, 1) != "0")
+    local grouping_profile = cond(`__xhdfe_profile', "profile", "")
+    if (`__xhdfe_profile') {
+        timer clear 99
+        timer on 99
+    }
+
     // The reduced-system tier for this fit: reducedpcg(on|off), else the Stata
     // global XHDFE_REDUCED_PCG (0 off, 1 on). Undecided leaves the plugin's
     // process default (the environment variable XHDFE_REDUCED_PCG, else on).
@@ -347,8 +471,10 @@ program define _xhdfe_estimate, eclass
             exit 198
         }
     }
-    else if (`"$XHDFE_REDUCED_PCG"' == "0") local reduced_pcg_request "off"
-    else if (`"$XHDFE_REDUCED_PCG"' == "1") local reduced_pcg_request "on"
+    else if (`inherit_globals' & !inlist("`rt_src_reduced_pcg'", "1", "2")) {
+        if (`"$XHDFE_REDUCED_PCG"' == "0") local reduced_pcg_request "off"
+        else if (`"$XHDFE_REDUCED_PCG"' == "1") local reduced_pcg_request "on"
+    }
     // The experimental CUDA variant of the tier for this fit, which acts only
     // on a fit on CUDA: reducedpcgcuda(on|off), else the Stata global
     // XHDFE_REDUCED_PCG_CUDA (0 off, 1 on). Undecided leaves the plugin's
@@ -362,8 +488,10 @@ program define _xhdfe_estimate, eclass
             exit 198
         }
     }
-    else if (`"${XHDFE_REDUCED_PCG_CUDA}"' == "0") local reduced_pcg_cuda_request "off"
-    else if (`"${XHDFE_REDUCED_PCG_CUDA}"' == "1") local reduced_pcg_cuda_request "on"
+    else if (`inherit_globals' & !inlist("`rt_src_reduced_pcg_cuda'", "1", "2")) {
+        if (`"${XHDFE_REDUCED_PCG_CUDA}"' == "0") local reduced_pcg_cuda_request "off"
+        else if (`"${XHDFE_REDUCED_PCG_CUDA}"' == "1") local reduced_pcg_cuda_request "on"
+    }
     // The joint factor of the CPU tier for this fit (30nov2026): reducedpcgjoint(on|off),
     // else the Stata global XHDFE_REDUCED_PCG_JOINT (0 off, 1 on). Undecided leaves the
     // plugin's process value (the environment variable XHDFE_REDUCED_PCG_JOINT, else on).
@@ -376,8 +504,10 @@ program define _xhdfe_estimate, eclass
             exit 198
         }
     }
-    else if (`"${XHDFE_REDUCED_PCG_JOINT}"' == "0") local reduced_pcg_joint_request "off"
-    else if (`"${XHDFE_REDUCED_PCG_JOINT}"' == "1") local reduced_pcg_joint_request "on"
+    else if (`inherit_globals' & !inlist("`rt_src_reduced_pcg_joint'", "1", "2")) {
+        if (`"${XHDFE_REDUCED_PCG_JOINT}"' == "0") local reduced_pcg_joint_request "off"
+        else if (`"${XHDFE_REDUCED_PCG_JOINT}"' == "1") local reduced_pcg_joint_request "on"
+    }
     // The short effect apart from the cells in the CPU tier for this fit
     // (experimental, 30nov2026): reducedpcgsplit(on|off), else the Stata global
     // XHDFE_REDUCED_PCG_SPLIT (0 off, 1 on). Undecided leaves the plugin's
@@ -391,8 +521,10 @@ program define _xhdfe_estimate, eclass
             exit 198
         }
     }
-    else if (`"${XHDFE_REDUCED_PCG_SPLIT}"' == "0") local reduced_pcg_split_request "off"
-    else if (`"${XHDFE_REDUCED_PCG_SPLIT}"' == "1") local reduced_pcg_split_request "on"
+    else if (`inherit_globals' & !inlist("`rt_src_reduced_pcg_split'", "1", "2")) {
+        if (`"${XHDFE_REDUCED_PCG_SPLIT}"' == "0") local reduced_pcg_split_request "off"
+        else if (`"${XHDFE_REDUCED_PCG_SPLIT}"' == "1") local reduced_pcg_split_request "on"
+    }
     // The device PCG controller of the CUDA tier for this fit (2.37.1): reducedpcgdevice(on|off),
     // else the Stata global XHDFE_READY_RESIDENT_TEST (device or 1 on, off or 0 off). Undecided
     // leaves the plugin's process value (the environment variable XHDFE_READY_RESIDENT_TEST, else off).
@@ -404,8 +536,10 @@ program define _xhdfe_estimate, eclass
             exit 198
         }
     }
-    else if (inlist(`"${XHDFE_READY_RESIDENT_TEST}"', "device", "1")) local reduced_pcg_device_request "on"
-    else if (inlist(`"${XHDFE_READY_RESIDENT_TEST}"', "off", "0")) local reduced_pcg_device_request "off"
+    else if (`inherit_globals' & !inlist("`rt_src_ready_resident_test'", "1", "2")) {
+        if (inlist(`"${XHDFE_READY_RESIDENT_TEST}"', "device", "1")) local reduced_pcg_device_request "on"
+        else if (inlist(`"${XHDFE_READY_RESIDENT_TEST}"', "off", "0")) local reduced_pcg_device_request "off"
+    }
     // The tiled normal equations of the OLS moments for this fit (2.37.1): tilednormal(on|off),
     // else the Stata global XHDFE_ORIGINAL_NORMAL_TILED (1 on, 0 off). Undecided leaves the
     // plugin's process value (the environment variable XHDFE_ORIGINAL_NORMAL_TILED, else off).
@@ -417,8 +551,10 @@ program define _xhdfe_estimate, eclass
             exit 198
         }
     }
-    else if (`"${XHDFE_ORIGINAL_NORMAL_TILED}"' == "1") local tiled_normal_request "on"
-    else if (`"${XHDFE_ORIGINAL_NORMAL_TILED}"' == "0") local tiled_normal_request "off"
+    else if (`inherit_globals' & !inlist("`rt_src_original_normal_tiled'", "1", "2")) {
+        if (`"${XHDFE_ORIGINAL_NORMAL_TILED}"' == "1") local tiled_normal_request "on"
+        else if (`"${XHDFE_ORIGINAL_NORMAL_TILED}"' == "0") local tiled_normal_request "off"
+    }
     // The acceptance of a stalled CG stage's iterate in the CUDA heterogeneous-slope continuation for
     // this fit (2.38.1): slopecgaccept(on|off), else the Stata global XHDFE_SLOPE_CG_ACCEPT (1 or on,
     // 0 or off). Undecided leaves the plugin's process value (the environment variable
@@ -431,8 +567,10 @@ program define _xhdfe_estimate, eclass
             exit 198
         }
     }
-    else if (inlist(`"${XHDFE_SLOPE_CG_ACCEPT}"', "1", "on")) local slope_cg_accept_request "on"
-    else if (inlist(`"${XHDFE_SLOPE_CG_ACCEPT}"', "0", "off")) local slope_cg_accept_request "off"
+    else if (`inherit_globals' & !inlist("`rt_src_cuda_slope_cg_accept'", "1", "2")) {
+        if (inlist(`"${XHDFE_SLOPE_CG_ACCEPT}"', "1", "on")) local slope_cg_accept_request "on"
+        else if (inlist(`"${XHDFE_SLOPE_CG_ACCEPT}"', "0", "off")) local slope_cg_accept_request "off"
+    }
     // The finer blocks of the tier's segment pass for this fit:
     // reducedpcgfine(auto|#), # from 1 to 8 (1: the blocks of 2.34.2), else the
     // Stata global XHDFE_REDUCED_PCG_APPLY_FINE (auto or 1 to 8; anything else
@@ -449,7 +587,8 @@ program define _xhdfe_estimate, eclass
         }
         local reduced_pcg_fine_from "option"
     }
-    else if (regexm(`"${XHDFE_REDUCED_PCG_APPLY_FINE}"', "^(auto|[1-8])$")) {
+    else if (`inherit_globals' & !inlist("`rt_src_reduced_pcg_apply_fine'", "1", "2") & ///
+        regexm(`"${XHDFE_REDUCED_PCG_APPLY_FINE}"', "^(auto|[1-8])$")) {
         local reduced_pcg_fine_request `"${XHDFE_REDUCED_PCG_APPLY_FINE}"'
         local reduced_pcg_fine_from "global"
     }
@@ -473,9 +612,20 @@ program define _xhdfe_estimate, eclass
         local `opt'_request "`value'"
     }
     local slope_solver_global 0
-    if ("`slopesolver_request'" == "" & regexm(`"${XHDFE_SLOPE_SOLVER}"', "^(off|schur|network|direct|auto)$")) {
+    local xhdfe_opt_slope_source
+    if ("`slopesolver_request'" == "" & inlist("`rt_src_slope_solver'", "1", "2")) {
+        local slopesolver_request "`rt_slope_solver'"
+        local slope_solver_global = ("`rt_src_slope_solver'" == "2")
+        local xhdfe_opt_slope_source "`rt_src_slope_solver'"
+    }
+    if (`inherit_globals' & "`slopesolver_request'" == "" & regexm(`"${XHDFE_SLOPE_SOLVER}"', "^(off|schur|network|direct|auto)$")) {
         local slopesolver_request `"${XHDFE_SLOPE_SOLVER}"'
         local slope_solver_global 1
+    }
+    if ("`slopesolver_request'" == "" & "`rt_src_slope_solver'" == "3" & ///
+        regexm("`rt_slope_solver'", "^(off|schur|network|direct|auto)$")) {
+        local slopesolver_request "`rt_slope_solver'"
+        local xhdfe_opt_slope_source 3
     }
     // The factory value (2.40.0): slopesolver(auto) when neither the option, the global nor an
     // XHDFE_EXPERIMENT_SLOPE_* switch of the environment (which the plugin reads only when no mode is passed)
@@ -483,11 +633,13 @@ program define _xhdfe_estimate, eclass
     local slope_solver_builtin 0
     if ("`slopesolver_request'" == "") {
         local slope_solver_builtin 1
-        foreach switch in DIRECT NETWORK SCHUR {
-            local slope_switch : environment XHDFE_EXPERIMENT_SLOPE_`switch'
-            if ("`slope_switch'" == "1") local slope_solver_builtin 0
+        foreach switch in direct network schur {
+            if ("`rt_experiment_slope_`switch''" == "1") local slope_solver_builtin 0
         }
-        if (`slope_solver_builtin') local slopesolver_request "auto"
+        if (`slope_solver_builtin') {
+            local slopesolver_request "auto"
+            local xhdfe_opt_slope_source 0
+        }
     }
     // Who touches first the pages the parallel read writes: readpretouch(on)
     // the calling thread, before the parallel pass (2.34.2); readpretouch(off)
@@ -504,11 +656,13 @@ program define _xhdfe_estimate, eclass
         }
         local read_pretouch_from "option"
     }
-    else if (`"${XHDFE_PARALLEL_READ_PRETOUCH}"' == "1") {
+    else if (`inherit_globals' & !inlist("`rt_src_parallel_read_pretouch'", "1", "2") & ///
+        `"${XHDFE_PARALLEL_READ_PRETOUCH}"' == "1") {
         local read_pretouch_request "on"
         local read_pretouch_from "global"
     }
-    else if (`"${XHDFE_PARALLEL_READ_PRETOUCH}"' == "0") {
+    else if (`inherit_globals' & !inlist("`rt_src_parallel_read_pretouch'", "1", "2") & ///
+        `"${XHDFE_PARALLEL_READ_PRETOUCH}"' == "0") {
         local read_pretouch_request "off"
         local read_pretouch_from "global"
     }
@@ -1333,7 +1487,7 @@ program define _xhdfe_estimate, eclass
                     local component_type : type `component'
                     if (substr("`component_type'", 1, 3) == "str") local has_string 1
                 }
-                if (`has_string') _xhdfe_string_group `feint' `touse' `components'
+                if (`has_string') _xhdfe_string_group `feint' `touse' `components', `grouping_profile'
                 else quietly egen long `feint' = group(`components') if `touse'
                 local absorb_list "`absorb_list' `feint'"
                 local absorb_display "`absorb_display' `label'"
@@ -1358,7 +1512,7 @@ program define _xhdfe_estimate, eclass
                     local component_type : type `component'
                     if (substr("`component_type'", 1, 3) == "str") local has_string 1
                 }
-                if (`has_string') _xhdfe_string_group `clint' `touse' `components'
+                if (`has_string') _xhdfe_string_group `clint' `touse' `components', `grouping_profile'
                 else quietly egen long `clint' = group(`components') if `touse'
                 local cluster_list "`cluster_list' `clint'"
             }
@@ -1395,7 +1549,7 @@ program define _xhdfe_estimate, eclass
             local feid "`v'"
             if (substr("`t'", 1, 3) == "str") {
                 tempvar feid_tmp
-                _xhdfe_string_group `feid_tmp' `touse' `v'
+                _xhdfe_string_group `feid_tmp' `touse' `v', `grouping_profile'
                 local feid "`feid_tmp'"
             }
             local fe_raw "`fe_raw' `v'"
@@ -1460,7 +1614,7 @@ program define _xhdfe_estimate, eclass
                 local t : type `v'
                 if (substr("`t'", 1, 3) == "str") {
                     tempvar clid_tmp
-                    _xhdfe_string_group `clid_tmp' `touse' `v'
+                    _xhdfe_string_group `clid_tmp' `touse' `v', `grouping_profile'
                     local clid "`clid_tmp'"
                 }
             }
@@ -1485,7 +1639,7 @@ program define _xhdfe_estimate, eclass
         local t : type `group'
         tempvar gid
         if (substr("`t'", 1, 3) == "str") {
-            _xhdfe_string_group `gid' `touse' `group'
+            _xhdfe_string_group `gid' `touse' `group', `grouping_profile'
         }
         else if (inlist("`t'", "float", "double")) {
             quietly egen long `gid' = group(`group') if `touse'
@@ -1568,12 +1722,21 @@ program define _xhdfe_estimate, eclass
     }
 
     local gpu_backend ""
+    local gpu_backend_source 1
     if ("`gpubackend'" != "") {
         local gpu_backend = lower(strtrim("`gpubackend'"))
         if (!inlist("`gpu_backend'", "cpu", "cuda", "metal")) {
             di as err "gpubackend() must be one of cpu, cuda, or metal"
             exit 198
         }
+    }
+    else if (inlist("`rt_src_gpu_backend'", "1", "2") & inlist("`rt_gpu_backend'", "cpu", "cuda", "metal")) {
+        local gpu_backend "`rt_gpu_backend'"
+        local gpu_backend_source "`rt_src_gpu_backend'"
+    }
+    else if (`inherit_globals' & inlist(strlower(strtrim("${XHDFE_GPU_BACKEND}")), "cpu", "cuda", "metal")) {
+        local gpu_backend = strlower(strtrim("${XHDFE_GPU_BACKEND}"))
+        local gpu_backend_source 2
     }
 
     local mobility_profile ""
@@ -2243,6 +2406,7 @@ program define _xhdfe_estimate, eclass
     scalar `sGpuUsed' = 0
     scalar `sGpuStatus' = 0
     scalar `sSat' = 0
+    local xhdfe_saturation_basis ""
     scalar `sGpuAttempted' = 0
     scalar `sCudaTail' = 0
     scalar `sGpuAbsConv' = .
@@ -2281,6 +2445,11 @@ program define _xhdfe_estimate, eclass
     local xhdfe_rpcg_fine_source ""
     local xhdfe_read_pretouch_source ""
     local xhdfe_read_parallel_reason ""
+    local xhdfe_opt_data ""
+    local xhdfe_opt_tuning ""
+    local xhdfe_opt_pairs ""
+    local xhdfe_opt_config_outcomes
+    local xhdfe_opt_config_overrides
 
     local have_dof_table 0
     tempname dof_table
@@ -2293,6 +2462,9 @@ program define _xhdfe_estimate, eclass
 
     // Assemble plugin args as a single packed token to avoid `plugin call` argument limits.
     local cfg "cfg=b=`b';V=`V';p=`p';nfe=`nfe';nslope=`nslope';nclust=`nclust';ninst=`ninst';"
+    local cfg "`cfg'm_optimisation=xhdfe_opt_data;m_optimisation_tuning=xhdfe_opt_tuning;m_optimisation_pairs=xhdfe_opt_pairs;"
+    local cfg "`cfg'm_runtime_outcomes=xhdfe_opt_config_outcomes;"
+    local cfg "`cfg'runtime_config=1;runtime_environment=0;runtime_bytes=`runtime_bytes';"
     local cfg "`cfg'has_weight=`has_weight';group_mode=`group_mode';has_individual=`has_individual';"
     if (`has_weight') {
         local cfg "`cfg'weight_type=`weight';"
@@ -2331,6 +2503,7 @@ program define _xhdfe_estimate, eclass
     local cfg "`cfg's_model_has_constant=`sHasCons';"
     local cfg "`cfg's_r2=`sR2';s_r2_within=`sR2w';s_sigma2=`sSig2';s_rss=`sRss';"
     local cfg "`cfg's_tss=`sTss';s_tss_within=`sTssw';s_saturated=`sSat';"
+    local cfg "`cfg'm_saturation_basis=xhdfe_saturation_basis;"
     local cfg "`cfg's_iterations=`sIter';s_converged=`sConv';"
     local cfg "`cfg's_abs_residual=`sAbsRes';s_abs_residual_rel=`sAbsResRel';s_precision_certified=`sPrecCert';"
     local cfg "`cfg's_krylov_internal_tolerance=`sKryTol';s_krylov_max_final_backward_error=`sKryBack';"
@@ -2422,7 +2595,7 @@ program define _xhdfe_estimate, eclass
         local cfg "`cfg'fe_recovery_method=`ferecoverymethod';"
     }
     if ("`gpu_backend'" != "") {
-        local cfg "`cfg'gpu_backend=`gpu_backend';"
+        local cfg "`cfg'gpu_backend=`gpu_backend';gpu_backend_source=`gpu_backend_source';"
     }
     if ("`mobility_profile'" != "") {
         local cfg "`cfg'mobility_profile=`mobility_profile';"
@@ -2441,6 +2614,35 @@ program define _xhdfe_estimate, eclass
     }
     if ("`fe_structure_cache_mode'" != "") {
         local cfg "`cfg'fe_structure_cache_mode=`fe_structure_cache_mode';"
+    }
+    if ("`rt_origins'" != "") {
+        local conflicts reduced_pcg:reducedpcg:reduced_pcg_request ///
+            reduced_pcg_cuda:reducedpcgcuda:reduced_pcg_cuda_request ///
+            reduced_pcg_joint:reducedpcgjoint:reduced_pcg_joint_request ///
+            reduced_pcg_split:reducedpcgsplit:reduced_pcg_split_request ///
+            ready_resident_test:reducedpcgdevice:reduced_pcg_device_request ///
+            reduced_pcg_apply_fine:reducedpcgfine:reduced_pcg_fine_request ///
+            original_normal_tiled:tilednormal:tiled_normal_request ///
+            cuda_slope_cg_accept:slopecgaccept:slope_cg_accept_request ///
+            slope_solver:slopesolver:slopesolver_request ///
+            experiment_network_scores:slopescores:slopescores_request ///
+            experiment_network_csr_owner:slopecsrowner:slopecsrowner_request ///
+            parallel_read_pretouch:readpretouch:read_pretouch_request ///
+            gpu_backend:gpubackend:gpu_backend ///
+            mobility_profile:mobility_profile:mobility_profile ///
+            mobility_mode:mobility_profile_mode:mobility_profile_mode ///
+            absorption_cache:absorption_cache:absorption_cache ///
+            absorption_cache_mode:absorption_cache_mode:absorption_cache_mode ///
+            fe_structure_cache:fe_structure_cache:fe_structure_cache ///
+            fe_structure_mode:fe_structure_cache_mode:fe_structure_cache_mode
+        foreach conflict of local conflicts {
+            local fields : subinstr local conflict ":" " ", all
+            tokenize "`fields'"
+            local supplied = (`"``2''"' != "")
+            local env_superseded = (strpos(" `rt_origins' ", " `1'=3 ") & `"``3''"' != "")
+            if ("`1'" == "slope_solver" & "`xhdfe_opt_slope_source'" == "3") local env_superseded 0
+            if (`supplied' | `env_superseded') local xhdfe_opt_config_overrides "`xhdfe_opt_config_overrides' `1'"
+        }
     }
 
     // Bind the plugin to the same directory as the active xhdfe.ado so we do not
@@ -2470,11 +2672,34 @@ program define _xhdfe_estimate, eclass
         exit 498
     }
     capture program `plugin_prog', plugin using("`plugin_path'")
-    if (_rc & _rc != 110) {
+    local plugin_bind_rc = _rc
+    if (`plugin_bind_rc' & `plugin_bind_rc' != 110) {
         di as err "xhdfe.plugin could not be loaded from `plugin_path'"
-        exit _rc
+        exit `plugin_bind_rc'
     }
     global XHDFE_PLUGIN_PATH_INTERNAL "`plugin_path'"
+    local joint_cuda_setting = ("`rt_reduced_pcg_joint_cuda'" != "")
+    if (!`plugin_bind_rc' | `"$XHDFE_SETTINGS_PLUGIN_INTERNAL"' != `"`plugin_path'"' | ///
+        (`joint_cuda_setting' & "$XHDFE_OPT_DIAG_SCHEMA_INTERNAL" == "")) {
+        local xhdfe_buildinfo_optsettings
+        local xhdfe_buildinfo_joint_cuda
+        capture plugin call `plugin_prog', "task=buildinfo"
+        if (_rc | "`xhdfe_buildinfo_optsettings'" != "1") {
+            if (`fv_created') capture drop `fv_created_vars'
+            di as err "xhdfe: load the plugin that supports this ado's optsettings() protocol"
+            exit 498
+        }
+        global XHDFE_SETTINGS_PLUGIN_INTERNAL `"`plugin_path'"'
+        global XHDFE_OPT_DIAG_SCHEMA_INTERNAL = cond("`xhdfe_buildinfo_joint_cuda'" == "2", 2, 1)
+    }
+    if ("$XHDFE_OPT_DIAG_SCHEMA_INTERNAL" == "2") {
+        local cfg "`cfg'opt_diagnostics_schema=2;"
+    }
+    else if (`joint_cuda_setting') {
+        if (`fv_created') capture drop `fv_created_vars'
+        di as err "xhdfe: reduced_pcg_joint_cuda requires a matching plugin"
+        exit 498
+    }
 
     if (`__xhdfe_profile') {
         timer off 99
@@ -2485,6 +2710,7 @@ program define _xhdfe_estimate, eclass
     }
 
     // Run plugin.
+    local xhdfe_runtime_schema
     capture noisily plugin call `plugin_prog' `plugin_varlist' if `touse', "`cfg'"
     local rc = _rc
     if (`__xhdfe_profile') {
@@ -2510,6 +2736,11 @@ program define _xhdfe_estimate, eclass
         exit `rc'
     }
 
+    if ("`xhdfe_runtime_schema'" != "1") {
+        if (`fv_created') capture drop `fv_created_vars'
+        di as err "xhdfe: this plugin does not support the installed optsettings() protocol"
+        exit 498
+    }
     local gpu_status_code = scalar(`sGpuStatus')
     local gpu_status "not_requested"
     if (`gpu_status_code' == 1) local gpu_status "used"
@@ -2518,6 +2749,7 @@ program define _xhdfe_estimate, eclass
     else if (`gpu_status_code' == 4) local gpu_status "gpu_backend_failed"
     else if (`gpu_status_code' == 5) local gpu_status "cpu_cache_or_profile_result"
     else if (`gpu_status_code' == 7) local gpu_status "weighted_cpu_route"
+    else if (`gpu_status_code' == 9) local gpu_status "cpu_restart_after_cuda"
 
     local thread_limit_reason "none"
     if (scalar(`sThrLimitCode') == 1) local thread_limit_reason "runtime_capacity"
@@ -2528,11 +2760,10 @@ program define _xhdfe_estimate, eclass
 
     // When the user explicitly requests a GPU backend, do not accept CPU
     // fallback results. GPU failures and non-convergence must be surfaced as
-    // errors with diagnostics rather than silently changing backend. The one
-    // exception is status 7 (weighted_cpu_route): a weighted fit with two or more
-    // absorbed effects that the core ran on the CPU by design and says so.
+    // errors with diagnostics. Codes 7 and 9 explicitly report a CPU route
+    // returned by the solver under its own acceptance rules.
     local reject_cpu_gpu = ("`gpu_backend'" != "" & "`gpu_backend'" != "cpu" & scalar(`sGpuUsed') < 0.5 ///
-        & `gpu_status_code' != 7)
+        & !inlist(`gpu_status_code', 7, 9))
     if (`reject_cpu_gpu') {
         if (`fv_created') {
             capture drop `fv_created_vars'
@@ -3045,6 +3276,7 @@ program define _xhdfe_estimate, eclass
     ereturn scalar tss = scalar(`sTss')
     ereturn scalar tss_within = scalar(`sTssw')
     ereturn scalar saturated = scalar(`sSat')
+    ereturn local saturation_basis "`xhdfe_saturation_basis'"
     if (`nfe' == 0) {
         ereturn scalar r2_within = e(r2)
         ereturn scalar tss_within = e(tss)
@@ -3110,7 +3342,10 @@ program define _xhdfe_estimate, eclass
     local cuda_tail "none"
     if (scalar(`sCudaTail') == 1) local cuda_tail "device-lsmr"
     else if (scalar(`sCudaTail') == 2) local cuda_tail "host-mlsmr"
+    else if (scalar(`sCudaTail') == 3) local cuda_tail "host-mlsmr-restart"
     ereturn local cuda_tail "`cuda_tail'"
+    if ("`cuda_tail'" == "host-mlsmr") ereturn local cuda_tail_source cuda_sweeps
+    else if ("`cuda_tail'" == "host-mlsmr-restart") ereturn local cuda_tail_source original_data
     ereturn local gpu_status "`gpu_status'"
     ereturn local tolerance_mode "`tolerance_mode'"
     if ("`gpu_backend'" != "") {
@@ -3122,8 +3357,7 @@ program define _xhdfe_estimate, eclass
         // GPU was used but selected via the XHDFE_GPU_BACKEND environment
         // variable rather than the gpubackend() option; surface the backend
         // macros so diagnostics are consistent across both selection paths.
-        local gpu_env_backend : environment XHDFE_GPU_BACKEND
-        local gpu_env_backend = lower(strtrim("`gpu_env_backend'"))
+        local gpu_env_backend "`rt_gpu_backend'"
         if (inlist("`gpu_env_backend'", "cuda", "metal")) {
             ereturn local gpu_backend_requested "`gpu_env_backend'"
             ereturn local gpu_backend "`gpu_env_backend'"
@@ -3132,9 +3366,9 @@ program define _xhdfe_estimate, eclass
             ereturn local gpu_backend "cuda"
         }
     }
-    else if (e(gpu_status_code) == 7) {
-        // A weighted fit requested on CUDA through XHDFE_GPU_BACKEND (or by the
-        // build's default backend) and run on the CPU by design.
+    else if (inlist(e(gpu_status_code), 7, 9)) {
+        // A documented CPU result of a CUDA request selected by the
+        // environment or the build's default backend.
         ereturn local gpu_backend_requested "cuda"
         ereturn local gpu_backend "cpu"
     }
@@ -3161,6 +3395,7 @@ program define _xhdfe_estimate, eclass
     ereturn scalar reduced_pcg_fine_retry_iters = scalar(`sRpcgFineRetryIter')
     ereturn scalar reduced_pcg_cache_hit = scalar(`sRpcgCacheHit')
     if (`slope_solver_builtin') local xhdfe_slope_solver_source "builtin"
+    if ("`xhdfe_opt_slope_source'" == "3") local xhdfe_slope_solver_source "environment"
     foreach field in request source used status reason tried {
         ereturn local slope_solver_`field' "`xhdfe_slope_solver_`field''"
     }
@@ -3364,11 +3599,25 @@ program define _xhdfe_estimate, eclass
         if (`"`ssc'"' != "") local fsopts `"`fsopts' ssc(`ssc')"'
         if (`"`dofadjustments'"' != "") local fsopts `"`fsopts' dofadjustments(`dofadjustments')"'
         local fsbackend "`gpu_backend'"
-        if ("`fsbackend'" == "") local fsbackend : environment XHDFE_GPU_BACKEND
+        if ("`fsbackend'" == "") local fsbackend "`rt_gpu_backend'"
         if ("`fsbackend'" == "") local fsbackend "cpu"
         local fsopts "`fsopts' gpubackend(`fsbackend')"
         if ("`weightedcpuroute'" == "on") local fsopts "`fsopts' weightedcpuroute(on)"
+        if ("`reduced_pcg_request'" != "") local fsopts "`fsopts' reducedpcg(`reduced_pcg_request')"
+        if ("`reduced_pcg_cuda_request'" != "") local fsopts "`fsopts' reducedpcgcuda(`reduced_pcg_cuda_request')"
+        if ("`reduced_pcg_joint_request'" != "") local fsopts "`fsopts' reducedpcgjoint(`reduced_pcg_joint_request')"
+        if ("`reduced_pcg_split_request'" != "") local fsopts "`fsopts' reducedpcgsplit(`reduced_pcg_split_request')"
+        if ("`reduced_pcg_device_request'" != "") local fsopts "`fsopts' reducedpcgdevice(`reduced_pcg_device_request')"
+        if ("`reduced_pcg_fine_request'" != "") local fsopts "`fsopts' reducedpcgfine(`reduced_pcg_fine_request')"
+        if ("`tiled_normal_request'" != "") local fsopts "`fsopts' tilednormal(`tiled_normal_request')"
+        if ("`read_pretouch_request'" != "") local fsopts "`fsopts' readpretouch(`read_pretouch_request')"
+        if ("`slopesolver_request'" != "" & !`slope_solver_builtin') local fsopts "`fsopts' slopesolver(`slopesolver_request')"
+        if ("`slope_cg_accept_request'" != "") local fsopts "`fsopts' slopecgaccept(`slope_cg_accept_request')"
+        if ("`slopescores_request'" != "") local fsopts "`fsopts' slopescores(`slopescores_request')"
+        if ("`slopecsrowner_request'" != "") local fsopts "`fsopts' slopecsrowner(`slopecsrowner_request')"
         ereturn local firststage_options `"`fsopts'"'
+        if (`"`rt_firststage'"' == "") local rt_firststage "snapshot(stata)"
+        ereturn local opt_firststage_settings `"`rt_firststage'"'
         if ("`first'`ffirst'" != "") {
             // ereturn post consumes esample when it installs e(sample).
             // With nosample the final plugin sample is still a local variable.
@@ -3384,6 +3633,25 @@ program define _xhdfe_estimate, eclass
     }
 
     xhdfe_display, level(`level') `display_opts' `collect_prefix'
+    if ("`xhdfe_opt_data'" != "") {
+        local xhdfe_opt_globals
+        if ("`reducedpcg'" == "" & "`reduced_pcg_request'" != "") local xhdfe_opt_globals "`xhdfe_opt_globals' reduced_pcg"
+        if ("`reducedpcgcuda'" == "" & "`reduced_pcg_cuda_request'" != "") local xhdfe_opt_globals "`xhdfe_opt_globals' reduced_pcg_cuda"
+        if ("`reducedpcgjoint'" == "" & "`reduced_pcg_joint_request'" != "") local xhdfe_opt_globals "`xhdfe_opt_globals' reduced_pcg_joint"
+        if ("`reducedpcgsplit'" == "" & "`reduced_pcg_split_request'" != "") local xhdfe_opt_globals "`xhdfe_opt_globals' reduced_pcg_split"
+        if ("`reducedpcgdevice'" == "" & "`reduced_pcg_device_request'" != "") local xhdfe_opt_globals "`xhdfe_opt_globals' reduced_pcg_device"
+        if ("`tilednormal'" == "" & "`tiled_normal_request'" != "") local xhdfe_opt_globals "`xhdfe_opt_globals' tiled_normal"
+        if ("`slopecgaccept'" == "" & "`slope_cg_accept_request'" != "") local xhdfe_opt_globals "`xhdfe_opt_globals' slope_cg_accept"
+        if ("`reduced_pcg_fine_from'" == "global") local xhdfe_opt_globals "`xhdfe_opt_globals' reduced_pcg_fine"
+        if ("`read_pretouch_from'" == "global") local xhdfe_opt_globals "`xhdfe_opt_globals' read_pretouch"
+        if ("`fvwon'" != "") local compat_ignored `"`compat_ignored' fvwrapon(`fvwon')"'
+        local xhdfe_opt_compat : copy local compat_ignored
+        local xhdfe_opt_quiet_request : copy local quietdisplay
+        local xhdfe_opt_nosample : copy local nosample
+        foreach field in data tuning pairs argline globals compat quiet eligible quiet_request nosample slope_source config_outcomes config_overrides {
+            c_local xhdfe_opt_`field' `"`xhdfe_opt_`field''"'
+        }
+    }
     if (`__xhdfe_profile') {
         timer off 99
         quietly timer list 99
@@ -3437,7 +3705,7 @@ program define _xhdfe_string_group
     version 16.0
     gettoken target 0 : 0
     gettoken touse 0 : 0
-    syntax varlist
+    syntax varlist [, PROFILE]
     confirm new variable `target'
     local origin = c(frame)
     tempvar sel idx first code
@@ -3485,8 +3753,7 @@ program define _xhdfe_string_group
     }
     if (`rc' == 0) exit
     if (`rc' == 1 | "$XHDFE_STRING_GROUP_STRICT" == "1") exit `rc'
-    local profile : environment XHDFE_PROFILE_CPU
-    if ("`profile'" != "" & "`profile'" != "0") {
+    if ("`profile'" != "") {
         display as txt "ado_profile label=string_group_fallback rc=`rc'"
     }
     quietly egen long `target' = group(`varlist') if `touse'
@@ -3564,15 +3831,26 @@ program define xhdfe_display, rclass
         di as err "WARNING: convergence did not pass the independent precision certificate; inspect e(abs_residual_rel) and consider tolerancemode(strict-residual)."
         local printed_preamble 1
     }
-    // Saturated / perfect-fit design: when the absorbed FEs plus the regressors
-    // span the data the within residuals are ~0 (within R-sq = 1), so the point
-    // estimates are exact but the error variance — and hence the standard errors
-    // — is not identified. Reporting it explicitly avoids misreading the ~0 SEs
-    // as infinite precision (e.g. synthetic-zigzag: 10002 obs, 10000 absorbed FE
-    // ranks + 2 slopes => 0 residual df). Informational only; never changes the
-    // estimates or VCV.
-    if (!missing(e(saturated)) & e(saturated) == 1) {
-        di as txt "Note: perfect fit (within R-squared = 1); the design is saturated, so the reported standard errors are not identified."
+    if (e(gpu_status_code) == 9) {
+        di as txt "Note: CPU MLSMR restarted absorption from the original data after the CUDA attempt."
+        local printed_preamble 1
+    }
+    else if ("`e(cuda_tail_source)'" == "cuda_sweeps") {
+        di as txt "Note: CUDA sweeps contributed to absorption. CPU MLSMR completed the projection."
+        local printed_preamble 1
+    }
+    else if ("`e(cuda_tail)'" == "host-mlsmr") {
+        di as txt "Note: CPU MLSMR completed absorption. The source of its input is unavailable in this stored result."
+        local printed_preamble 1
+    }
+    local saturated_design = ("`e(saturation_basis)'" == "design_df" & e(saturated) == 1)
+    if ("`e(saturation_basis)'" == "" & "`e(wtype)'" != "iweight" & !missing(e(df_r_unadj))) {
+        // Older estimates stored a residual-size flag. Their uncapped DoF
+        // still identifies the inference decision unless iweights changed it.
+        local saturated_design = e(df_r_unadj) <= 0
+    }
+    if (`saturated_design') {
+        di as txt "Note: the fitted design has no positive residual degrees of freedom. Standard errors are unavailable."
         local printed_preamble 1
     }
 
@@ -3723,6 +4001,7 @@ program define xhdfe_display, rclass
         mata: st_local("quiet", strofreal(st_global("s(command)") == ""))
     }
     local quiet_table 0
+    local quiet_eligible = `quiet'
 
     if ("`notable'" == "") {
         capture confirm matrix e(b)
@@ -3800,6 +4079,8 @@ program define xhdfe_display, rclass
         if (`quiet_dof') mata: st_sclear(); st_global("s(result)", "1")
         else if (`quiet_table') mata: st_sclear(); st_global("s(level)", "`level'"); st_global("s(k)", "0")
     }
+    c_local xhdfe_opt_eligible `quiet_eligible'
+    c_local xhdfe_opt_quiet `quiet'
 end
 
 program define xhdfe_footnote
@@ -4192,5 +4473,352 @@ void _xhdfe_group_scatter(string scalar frame, string scalar idxvar,
     }
     st_framecurrent(origin)
     st_store(., target, selvar, out)
+}
+end
+
+capture mata: mata drop _xhdfe_optimisation_source()
+capture mata: mata drop _xhdfe_optimisation_rows()
+capture mata: mata drop _xhdfe_optimisation_snapshot()
+capture mata: mata drop _xhdfe_opt_key_outcomes()
+capture mata: mata drop _xhdfe_opt_conventional()
+capture mata: mata drop _xhdfe_opt_resident()
+capture mata: mata drop _xhdfe_opt_publish()
+mata:
+string rowvector _xhdfe_optimisation_rows()
+{
+    return(tokens("absorption_method auto_method auto_retry early_routing preconditioner " +
+        "acceleration symmetric_sweep jacobi_relaxation reduced_pcg reduced_pcg_cuda reduced_pcg_fine " +
+        "reduced_pcg_joint reduced_pcg_split reduced_pcg_device reduced_pcg_chat_stop reduced_pcg_cuda_residual " +
+        "tiled_normal slope_solver slope_scores slope_csr_owner slope_cg_accept slope_fuse " +
+        "gpu_backend weighted_cpu_route cuda_tail cuda_exact_tree cuda_weighted_completion " +
+        "threads auto_team fused_read parallel_read read_pretouch wide_id_read huge_pages " +
+        "absorption_cache fe_structure_cache mobility_profile fe_recovery savefe_projection stored_residuals " +
+        "group_individual_direct group_cuda_reference packed_layout cluster_fusion cluster_shared_passes " +
+        "fit_stats_chunked collinearity_fixed dof_observed_prefix absorption_input_copy sparse_rank " +
+        "exact_cpu_projection weighted_cell_projection mlsmr_rhs precision_continuation cg_restart " +
+        "joint_probe_team joint_pattern_team joint_values_team slope_team_indexers multiway_input_copies " +
+        "multiway_score_copies tls_column_blocks mlsmr_domains mlsmr_block_elimination " +
+        "mlsmr_csr_domains mlsmr_parallel_schur mlsmr_ac_arena mlsmr_ac_buckets " +
+        "mlsmr_ac_dedup mlsmr_factor_products mlsmr_parallel_apply mlsmr_disjoint_apply " +
+        "packed_fused packed_polish cg_handoff cuda_adaptive_cg group_fused_operator " +
+        "auto_two_fe_shape auto_mlsmr_full_probe mlsmr_skip_pairs cuda_accuracy_retry " +
+        "cuda_forward_probe reduced_pcg_companion krylov_probe mlsmr_difficulty_gate reduced_pcg_joint_cuda"))
+}
+
+void _xhdfe_optimisation_source(real matrix values, string rowvector rows,
+                                string rowvector options, string scalar rowname,
+                                string scalar fullname)
+{
+    real colvector found
+    found = selectindex(rows' :== rowname)
+    if (length(found) & any(options :== fullname)) values[found[1], 2] = 1
+}
+
+void _xhdfe_opt_conventional(string rowvector expected,
+                             real matrix values, real matrix settings,
+                             string rowvector names, string rowvector details,
+                             string rowvector setting_names)
+{
+    real scalar i, j, count, asked, source, status, quiet, eligible, reason
+    real colvector found
+    string scalar why
+    string rowvector data, options, globals
+
+    data = tokens(st_local("xhdfe_opt_data"))
+    if (length(data) < 2) _error(498)
+    if (data[1] == "1") expected = expected[1..(length(expected)-1)]
+    else if (data[1] != "2") _error(498)
+    count = length(expected)
+    if (length(data) != 2 + count * 11) _error(498)
+    if (strtoreal(data[2]) != count) _error(498)
+    values = J(count, 9, .)
+    names = details = J(1, count, "")
+    for (i = 1; i <= count; i++) {
+        j = (i - 1) * 11 + 3
+        names[i] = data[j]
+        values[i, .] = strtoreal(data[(j+1)..(j+9)])
+        details[i] = data[j+10]
+    }
+    if (any(names :!= expected) | any(values[,2] :>= .) | any(values[,8] :>= .)) _error(498)
+    globals = tokens(st_local("xhdfe_opt_globals"))
+    for (i = 1; i <= length(globals); i++) {
+        found = selectindex(names' :== globals[i])
+        if (length(found)) values[found[1], 2] = 2
+    }
+    options = tokens(st_local("xhdfe_opt_argline"))
+    _xhdfe_optimisation_source(values, names, options, "absorption_method", "absorptionmethod")
+    _xhdfe_optimisation_source(values, names, options, "auto_method", "absorptionmethod")
+    _xhdfe_optimisation_source(values, names, options, "threads", "numthreads")
+    _xhdfe_optimisation_source(values, names, options, "symmetric_sweep", "symmetricsweep")
+    _xhdfe_optimisation_source(values, names, options, "jacobi_relaxation", "jacobirelaxation")
+    _xhdfe_optimisation_source(values, names, options, "fe_recovery", "ferecoverymethod")
+    _xhdfe_optimisation_source(values, names, options, "weighted_cpu_route", "weightedcpuroute")
+    _xhdfe_optimisation_source(values, names, options, "absorption_cache", "absorptioncache")
+    _xhdfe_optimisation_source(values, names, options, "absorption_cache", "abscachemode")
+    _xhdfe_optimisation_source(values, names, options, "fe_structure_cache", "festructurecache")
+    _xhdfe_optimisation_source(values, names, options, "fe_structure_cache", "fescache")
+    _xhdfe_optimisation_source(values, names, options, "fe_structure_cache", "fecachemode")
+    _xhdfe_optimisation_source(values, names, options, "mobility_profile", "mobilityprofile")
+    _xhdfe_optimisation_source(values, names, options, "mobility_profile", "mobfile")
+    _xhdfe_optimisation_source(values, names, options, "stored_residuals", "residuals")
+    _xhdfe_optimisation_source(values, names, options, "stored_residuals", "residuals2")
+    found = selectindex(names' :== "slope_solver")
+    source = strtoreal(st_local("xhdfe_opt_slope_source"))
+    if (!missing(source)) values[found[1], 2] = source
+    data = tokens(st_local("xhdfe_opt_tuning"))
+    if (length(data) < 2) _error(498)
+    count = strtoreal(data[2])
+    if (data[1] != "1" | count < 1 | length(data) != 2 + count * 3) _error(498)
+    settings = J(count, 2, .)
+    setting_names = J(1, count, "")
+    for (i = 1; i <= count; i++) {
+        j = (i - 1) * 3 + 3
+        setting_names[i] = data[j]
+        settings[i, .] = strtoreal(data[(j+1)..(j+2)])
+    }
+    _xhdfe_optimisation_source(settings, setting_names, options, "default_threads", "defaultthreads")
+    _xhdfe_optimisation_source(settings, setting_names, options, "max_threads", "maxthreads")
+    _xhdfe_optimisation_source(settings, setting_names, options, "min_parallel_rows", "minparrows")
+    _xhdfe_optimisation_source(settings, setting_names, options, "target_rows_per_thread", "targetrpt")
+    _xhdfe_optimisation_source(settings, setting_names, options, "max_iter", "maxiter")
+    _xhdfe_optimisation_source(settings, setting_names, options, "tolerance", "tolerance")
+    _xhdfe_optimisation_source(settings, setting_names, options, "fe_tolerance", "fetolerance")
+    _xhdfe_optimisation_source(settings, setting_names, options, "convergence", "convergence")
+    _xhdfe_optimisation_source(settings, setting_names, options, "tolerance_mode", "tolerancemode")
+    _xhdfe_optimisation_source(settings, setting_names, options, "abs_cache_path_configured", "absorptioncache")
+    _xhdfe_optimisation_source(settings, setting_names, options, "fe_cache_path_configured", "fescache")
+    _xhdfe_optimisation_source(settings, setting_names, options, "fe_cache_path_configured", "festructurecache")
+    asked = st_local("xhdfe_opt_quiet_request") != ""
+    status = st_local("xhdfe_opt_quiet_request") != "off"
+    eligible = strtoreal(st_local("xhdfe_opt_eligible"))
+    quiet = strtoreal(st_local("xhdfe_opt_quiet"))
+    if (!status) {
+        reason = 2
+        why = "off"
+    }
+    else if (quiet) {
+        reason = 0
+        why = "none"
+    }
+    else if (eligible) {
+        reason = 5
+        why = "display_domain"
+    }
+    else {
+        reason = 3
+        why = "display_scope"
+    }
+    names = names, "quiet_display", "sort_preserve", "compatibility"
+    // Row joins bind tighter than conditional expressions in Mata.
+    values = values \ (status, asked, eligible, eligible, eligible & !quiet, quiet != 0, quiet, reason, (quiet ? 0 : 1))
+    details = details, why
+    asked = strtoreal(st_local("force_sort"))
+    status = st_local("runner") == "_xhdfe_estimate_sortpreserve"
+    source = strtoreal(st_local("force_sort_source"))
+    if (missing(source)) source = 0
+    values = values \ (asked, source, 1, status, 0, status, status, 0, 0)
+    details = details, (status ? (asked ? "forced" : "sort_key") : "no_sort_key")
+    count = strtrim(st_local("xhdfe_opt_compat")) != ""
+    values = values \ (count, count, 0, 0, 0, 0, ., (count ? 9 : 2), 0)
+    details = details, (count ? "compatibility_only" : "off")
+    names = names, "resident_geometry_cache", "resident_sample_read"
+    details = details, "conventional_scope", "conventional_scope"
+    values = values \ (J(2, 1, 1) * (., ., 0, 0, 0, 0, ., 3, 0))
+}
+
+void _xhdfe_opt_resident(string rowvector expected,
+                         real matrix values, real matrix settings,
+                         string rowvector names, string rowvector details,
+                         string rowvector setting_names)
+{
+    real scalar count, status, readers, configured, hit, joint_request, joint_source
+    real colvector found
+    string scalar route
+    string rowvector options
+
+    route = st_global("e(rgpu_absorption_method)")
+    status = 2
+    if (route == "rgpu-identity") status = 0
+    else if (route == "rgpu-group-projection") status = 1
+    readers = st_numscalar("e(rgpu_sample_compare_readers)")
+    configured = st_numscalar("e(rgpu_geometry_configured)")
+    hit = st_numscalar("e(rgpu_geometry_cache_hit)")
+    names = (expected, "quiet_display", "sort_preserve", "compatibility",
+             "resident_geometry_cache", "resident_sample_read")
+    count = length(names)
+    details = J(1, count, "resident_scope")
+    values = J(count, 1, 1) * (., ., 0, 0, 0, 0, ., 3, 0)
+    found = selectindex(names' :== "gpu_backend")
+    values[found[1], .] = (1, strtoreal(st_local("rgpu_backend_source")), 1, 1, 0, 1, 1, 0, 0)
+    details[found[1]] = "none"
+    found = selectindex(names' :== "absorption_method")
+    values[found[1], .] = (., 4, 1, 1, 0, 1, status, 0, 0)
+    details[found[1]] = route
+    joint_request = st_local("rt_reduced_pcg_joint_cuda") == "1"
+    joint_source = strtoreal(st_local("rt_src_reduced_pcg_joint_cuda"))
+    if (missing(joint_source)) joint_source = 0
+    found = selectindex(names' :== "reduced_pcg_joint_cuda")
+    values[found[1], .] = (joint_request, joint_source, 0, 0, 0, 0, ., (joint_request ? 3 : 2), 0)
+    details[found[1]] = joint_request ? "resident_scope" : "off"
+    values[count-1, .] = (configured, 4, configured, configured, configured & !hit, hit, hit,
+                          (hit ? 0 : (configured ? 5 : 2)), (configured & !hit ? 10 : 0))
+    details[count-1] = configured ? (hit ? "none" : "absent_or_signature") : "off"
+    values[count, .] = (st_numscalar("e(rgpu_sample_compare_limit)"), 4, readers > 0, readers > 0, 0,
+                       readers > 1, readers, (readers > 1 ? 0 : 4), (readers == 1 ? 12 : 0))
+    details[count] = readers > 1 ? "none" : (readers == 0 ? "sample_not_compared" : "serial")
+    setting_names = ("tolerance", "max_iter")
+    settings = (st_numscalar("e(rgpu_tolerance)"), 0) \ (st_numscalar("e(rgpu_max_iter)"), 0)
+    options = tokens(st_local("rgpu_optline"))
+    _xhdfe_optimisation_source(settings, setting_names, options, "tolerance", "tolerance")
+    _xhdfe_optimisation_source(settings, setting_names, options, "max_iter", "maxiter")
+}
+
+void _xhdfe_opt_publish(string scalar diagnostics, string scalar tuning,
+                        real scalar resident, real matrix values, real matrix settings,
+                        string rowvector names, string rowvector details,
+                        string rowvector setting_names)
+{
+    real scalar i, asked, source, joint_used
+    real colvector joint, positions
+    string scalar name, why
+    string rowvector setting_keys
+
+    asked = st_local("explicit_rgpu") == "1" | st_local("upload_active") == "1"
+    source = st_local("explicit_rgpu") == "1" ? 1 : (asked ? 4 : 0)
+    why = st_local("rgpu_fallback")
+    if (why == "") why = resident ? "none" : "off"
+    names = names, "resident_route"
+    details = details, why
+    values = values \ (asked, source, (asked ? resident : -1), resident, 0, resident, resident,
+                        (resident ? 0 : (asked ? 3 : 2)), (asked & !resident ? 2 : 0))
+    asked = resident ? st_numscalar("e(rgpu_sample_store_bytes)") == 0 : st_local("xhdfe_opt_nosample") != ""
+    names = names, "omit_sample_marker"
+    details = details, (asked ? "nosample" : "sample_posted")
+    values = values \ (asked, asked, 1, asked, 0, asked, asked, (asked ? 0 : 2), 0)
+    // Keep the entire version-1 public order, including the seven ado rows.
+    joint = selectindex(names' :== "reduced_pcg_joint_cuda")
+    joint_used = 0
+    if (length(joint)) {
+        joint_used = values[joint[1],6] == 1
+        positions = selectindex(names' :!= "reduced_pcg_joint_cuda") \ joint
+        names = names[positions']
+        details = details[positions']
+        values = values[positions,.]
+    }
+    st_local("xhdfe_opt_diag_schema", length(joint) ? "2" : "1")
+    st_local("xhdfe_opt_joint_cpu_used", strofreal(joint_used))
+    st_matrix(diagnostics, values)
+    st_matrixrowstripe(diagnostics, (J(length(names), 1, ""), names'))
+    st_matrixcolstripe(diagnostics, (J(9, 1, ""), tokens("request source eligible attempts rejected used effective reason fallback")'))
+    setting_keys = setting_names
+    for (i = 1; i <= length(setting_names); i++) {
+        name = setting_names[i]
+        if (name == strupper(name)) setting_keys[i] = "XHDFE_" + name
+        setting_names[i] = substr(name, 1, 32)
+    }
+    if (rows(uniqrows(setting_names')) != length(setting_names)) _error(498)
+    st_matrix(tuning, settings)
+    st_matrixrowstripe(tuning, (J(length(setting_names), 1, ""), setting_names'))
+    st_matrixcolstripe(tuning, (J(2, 1, ""), ("value" \ "source")))
+    st_local("xhdfe_opt_detail", invtokens(names :+ "=" :+ details))
+    st_local("xhdfe_opt_tuning_keys", invtokens(setting_names :+ "=" :+ setting_keys))
+    st_local("xhdfe_opt_used", invtokens(select(names, values[.,6]' :== 1)))
+    st_local("xhdfe_opt_outcomes", invtokens(names :+ "=" :+ strofreal(values[.,3]') :+
+        "/" :+ strofreal(values[.,6]') :+ "/" :+ strofreal(values[.,8]') :+ "/" :+ strofreal(values[.,9]')))
+    _xhdfe_opt_key_outcomes(names, values, details, resident)
+}
+
+void _xhdfe_optimisation_snapshot(string scalar diagnostics, string scalar tuning, real scalar resident)
+{
+    real matrix values, settings
+    string rowvector expected, names, details, setting_names
+
+    expected = _xhdfe_optimisation_rows()
+    values = settings = J(0, 0, .)
+    names = details = setting_names = J(1, 0, "")
+    if (!resident) _xhdfe_opt_conventional(expected, values, settings, names, details, setting_names)
+    else _xhdfe_opt_resident(expected, values, settings, names, details, setting_names)
+    _xhdfe_opt_publish(diagnostics, tuning, resident, values, settings, names, details, setting_names)
+}
+
+void _xhdfe_opt_key_outcomes(string rowvector names, real matrix values,
+                            string rowvector details, real scalar resident)
+{
+    string rowvector requested, native, superseded
+    string matrix direct
+    string scalar key, state, report
+    real scalar i
+    real colvector found
+
+    requested = tokens(st_local("rt_origins"))
+    if (!length(requested)) return
+    native = tokens(st_local("xhdfe_opt_config_outcomes"))
+    superseded = tokens(st_local("xhdfe_opt_config_overrides"))
+    direct = ("gpu_backend", "gpu_backend" \ "sortpreserve", "sort_preserve" \
+        "parallel_read", "parallel_read" \ "parallel_read_pretouch", "read_pretouch" \
+        "reduced_pcg", "reduced_pcg" \ "reduced_pcg_cuda", "reduced_pcg_cuda" \
+        "reduced_pcg_joint", "reduced_pcg_joint" \ "reduced_pcg_split", "reduced_pcg_split" \
+        "reduced_pcg_joint_cuda", "reduced_pcg_joint_cuda" \
+        "reduced_pcg_apply_fine", "reduced_pcg_fine" \ "ready_resident_test", "reduced_pcg_device" \
+        "original_normal_tiled", "tiled_normal" \ "mlsmr_ac_bucket_ordering", "mlsmr_ac_buckets" \
+        "mlsmr_ac_dedup_degree_updates", "mlsmr_ac_dedup" \
+        "slope_solver", "slope_solver" \ "cuda_slope_cg_accept", "slope_cg_accept" \
+        "mlsmr_parallel_apply", "mlsmr_parallel_apply" \ "mlsmr_disjoint_direct_apply", "mlsmr_disjoint_apply")
+    direct = direct \ ("absorb_input_copy", "absorption_input_copy" \
+        "auto_2fe_shape", "auto_two_fe_shape" \ "auto_early_routing", "early_routing" \
+        "auto_mlsmr_full_probe", "auto_mlsmr_full_probe" \ "auto_routing_retry", "auto_retry" \
+        "auto_team_coordination", "auto_team" \ "cluster_shared_passes", "cluster_shared_passes" \
+        "collinearity_fixed", "collinearity_fixed" \ "cuda_exact_tree", "cuda_exact_tree" \
+        "cuda_forward_probe", "cuda_forward_probe" \ "cuda_tail_handover", "cuda_tail" \
+        "dof_observed_prefix", "dof_observed_prefix" \ "experiment_network_csr_owner", "slope_csr_owner" \
+        "experiment_network_scores", "slope_scores" \ "fit_stats_chunked", "fit_stats_chunked" \
+        "fused_read", "fused_read" \ "gate_krylov", "krylov_probe")
+    direct = direct \ ("gi_cuda_reference", "group_cuda_reference" \
+        "gi_direct", "group_individual_direct" \ "gi_fuse_operator_regions", "group_fused_operator" \
+        "gpu_cg_auto", "cuda_adaptive_cg" \ "huge_pages", "huge_pages" \
+        "mixed_fuse_slopes", "slope_fuse" \ "mlsmr_ac_arena", "mlsmr_ac_arena" \
+        "mlsmr_block_elim", "mlsmr_block_elimination" \ "mlsmr_csr_domain", "mlsmr_csr_domains" \
+        "mlsmr_factor_products", "mlsmr_factor_products" \ "mlsmr_parallel_schur", "mlsmr_parallel_schur" \
+        "mlsmr_skip_pair_dims", "mlsmr_skip_pairs" \ "multiway_input_copy", "multiway_input_copies" \
+        "multiway_scores_copy", "multiway_score_copies" \ "ols_fused_cluster", "cluster_fusion")
+    direct = direct \ ("p8_cuda_weighted_completion", "cuda_weighted_completion" \
+        "packed", "packed_layout" \ "packed_fused", "packed_fused" \ "packed_polish", "packed_polish" \
+        "reduced_pcg_chat_stop", "reduced_pcg_chat_stop" \ "reduced_pcg_companion", "reduced_pcg_companion" \
+        "reduced_pcg_cuda_replacement", "reduced_pcg_cuda_residual" \
+        "reduced_pcg_joint_pattern_parallel", "joint_pattern_team" \
+        "reduced_pcg_joint_probe_parallel", "joint_probe_team" \
+        "reduced_pcg_joint_values_parallel", "joint_values_team" \
+        "savefe_accurate_projection", "savefe_projection" \ "slope_team_indexers", "slope_team_indexers" \
+        "sparse_rank", "sparse_rank" \ "tls_column_blocks", "tls_column_blocks" \ "wide_id_read", "wide_id_read")
+    if (resident) direct[selectindex(direct[.,1] :== "parallel_read"),2] = "resident_sample_read"
+
+    report = ""
+    for (i = 1; i <= length(requested); i++) {
+        key = substr(requested[i], 1, strpos(requested[i], "=") - 1)
+        state = "not_read"
+        if (length(native)) {
+            found = selectindex(strpos(native', key + "=") :== 1)
+            if (length(found)) state = substr(native[found[1]], strlen(key) + 2, .)
+        }
+        if (resident & key == "gpu_backend") {
+            state = st_local("rgpu_backend_setting")
+            if (state == "") state = "not_read"
+        }
+        else if (any(superseded :== key)) state = "overridden"
+        else {
+            found = selectindex(direct[.,1] :== key)
+            if (length(found)) {
+                found = selectindex(names' :== direct[found[1],2])
+                if (values[found[1],6] == 1 & (state != "not_read" | (resident & key == "parallel_read") |
+                        any(tokens("gpu_backend sortpreserve slope_solver") :== key))) state = "used"
+                else if (key == "reduced_pcg_joint_cuda" & values[found[1],8] == 2) state = "consulted"
+                else if (values[found[1],6] < 0) state = "indeterminate/" + details[found[1]]
+                else if (values[found[1],3] == 0) state = "ineligible/" + details[found[1]]
+                else if (values[found[1],5] > 0) state = "declined/" + details[found[1]]
+            }
+        }
+        report = report + " " + key + "=" + state
+    }
+    st_local("xhdfe_opt_setting_outcomes", strtrim(report))
 }
 end

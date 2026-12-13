@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 2.41.0 08dec2026}{...}
+{* *! version 2.42.0 13dec2026}{...}
 {vieweralsosee "[R] areg" "help areg"}{...}
 {vieweralsosee "[R] xtreg" "help xtreg"}{...}
 {vieweralsosee "" "--"}{...}
@@ -21,10 +21,12 @@
 {viewerjumpto "Development process" "xhdfe##development"}{...}
 {viewerjumpto "Group FEs" "xhdfe##group_fes"}{...}
 {viewerjumpto "Options" "xhdfe##options"}{...}
+{viewerjumpto "Runtime settings" "xhdfe##runtime_settings"}{...}
 {viewerjumpto "Postestimation Syntax" "xhdfe##postestimation"}{...}
 {viewerjumpto "Known limitations" "xhdfe##known_limitations"}{...}
 {viewerjumpto "Examples" "xhdfe##examples"}{...}
 {viewerjumpto "Stored results" "xhdfe##results"}{...}
+{viewerjumpto "Optimisation results" "xhdfe##optimisation_results"}{...}
 {viewerjumpto "Authors" "xhdfe##contact"}{...}
 {viewerjumpto "Acknowledgements" "xhdfe##acknowledgements"}{...}
 {viewerjumpto "References" "xhdfe##references"}{...}
@@ -79,6 +81,7 @@
 {bf:Show package version:}
 
 {p 8 15 2} {cmd:xhdfe, version}{p_end}
+{pstd}Displays the package version and date and stores them in {cmd:e(version)}.{p_end}
 
 
 {marker options_table}{...}
@@ -143,28 +146,27 @@ or {it:strict-residual}{p_end}
 {synopt :{opt maxit:er(#)}}maximum absorber iterations (default 100000){p_end}
 {synopt :{opt iterate(#)}}alias of {cmd:maxiter(#)} for reghdfe compatibility; so are {cmd:iter(#)} and {cmd:iterations(#)}{p_end}
 {synopt :{opt absorptionm:ethod(str)}}absorption method (auto, gauss-seidel, symmetric-gauss-seidel, jacobi, mlsmr, lsmr, auto-mlsmr; aliases supported){p_end}
-{synopt :{opt reducedpcg(on|off)}}reduced-system tier for this fit; default: the global, then the environment variable {cmd:XHDFE_REDUCED_PCG}, else on{p_end}
+{synopt :{opt reducedpcg(on|off)}}reduced-system tier for this fit; built-in value on{p_end}
 {synopt :{opt reducedpcgcuda(on|off)}}CUDA variant of the tier for this fit, on CUDA fits only;
-default: the global, then the environment variable {cmd:XHDFE_REDUCED_PCG_CUDA}, else on{p_end}
+built-in value on{p_end}
 {synopt :{opt reducedpcgjoint(on|off)}}joint factor of the CPU reduced-system tier for this fit;
-default: the global, then the environment variable {cmd:XHDFE_REDUCED_PCG_JOINT}, else on{p_end}
+built-in value on{p_end}
 {synopt :{opt reducedpcgsplit(on|off)}}experimental short-effect operator for the CPU tier;
-default: the global, then {cmd:XHDFE_REDUCED_PCG_SPLIT} in the environment, else off{p_end}
+built-in value off{p_end}
 {synopt :{opt reducedpcgdevice(on|off)}}device PCG controller of the CUDA tier for this fit;
-default: the global, then the environment variable {cmd:XHDFE_READY_RESIDENT_TEST}, else off{p_end}
+built-in value off{p_end}
 {synopt :{opt tilednormal(on|off)}}tiled normal equations of the OLS moments for this fit;
-default: the global, then the environment variable {cmd:XHDFE_ORIGINAL_NORMAL_TILED}, else off{p_end}
+built-in value off{p_end}
 {synopt :{opt slopecgaccept(on|off)}}accept the certified iterate of a stalled CUDA CG stage in the refinement of
-heterogeneous slopes; default: the global, then the environment variable {cmd:XHDFE_CUDA_SLOPE_CG_ACCEPT}, else on{p_end}
+heterogeneous slopes; built-in value on{p_end}
 {synopt :{opt reducedpcgfine(auto|#)}}finer blocks of the tier's segment pass for this fit, {it:#} from 1 to 8;
-default: the global, then the environment variable {cmd:XHDFE_REDUCED_PCG_APPLY_FINE}, else auto{p_end}
+built-in value auto{p_end}
 {synopt :{opt slopesolver(off|schur|network|direct|auto)}}optional reduced solver for {help xhdfe##opt_slopesolver:eligible heterogeneous slopes};
 default {cmd:auto}{p_end}
 {synopt :{opt slopescores(on|off)}}eligible two-way cluster score reuse for the slope solver{p_end}
 {synopt :{opt slopecsrowner(on|off)}}parallel sparse assembly for the slope solver{p_end}
 {synopt :{opt readpretouch(on|off)}}who touches first the pages of the parallel read: {cmd:on} the calling
-thread, {cmd:off} the readers; default: the global, then the environment variable
-{cmd:XHDFE_PARALLEL_READ_PRETOUCH}, else off{p_end}
+thread, {cmd:off} the readers; built-in value off{p_end}
 {synopt :{opt sym:metricsweep}}forward + backward sweep per iteration{p_end}
 {synopt :{opt jacobirel:axation(#)}}Jacobi relaxation parameter (0 = default){p_end}
 
@@ -211,6 +213,9 @@ Stata's table machinery; default {cmd:on}{p_end}
 {synopt :{opt fvwrapon(style)}}accepted for display compatibility{p_end}
 
 {syntab:Diagnostics {help xhdfe##opt_diagnostics:[+]}}
+{synopt :{opt optsettings(specification)}}configure advanced execution settings for the current fit.
+See {help xhdfe##runtime_settings:runtime settings} for the catalogue.{p_end}
+{synopt :{help xhdfe##optimisation_results:optimisation results}}requested settings, accepted paths and alternatives in {cmd:e()}{p_end}
 {synopt :{opt mobilityprofile}}compute mobility profile and save to {cmd:xhdfe_mobility_profile.txt}{p_end}
 {synopt :{opth mobfile(filename)}}read or save mobility profile file (aliases: {cmd:mobilityfile()}, {cmd:mobilityprofilefile()}){p_end}
 {synopt :{opth absorptioncache(filename)}}read or save an explicit absorption cache file{p_end}
@@ -245,19 +250,28 @@ freedom follow the Stata importance-weight convention. See {help xhdfe##opt_vce:
 
 {phang}
 {opt gpubackend(cpu|cuda|metal)} selects the absorption backend for this fit.
-With the option omitted, selection follows {cmd:XHDFE_GPU_BACKEND}, then the
-build default (CPU on standard builds). CUDA requires a CUDA-enabled plugin and
+With the option omitted, selection follows {cmd:optsettings(gpu_backend(...))},
+the Stata global {cmd:XHDFE_GPU_BACKEND}, then the build default (normally CPU).
+{help xhdfe##runtime_settings:Environment compatibility mode} can import a lower-priority setting.
+CUDA requires a CUDA-enabled plugin and
 a supported NVIDIA device. Metal is reserved. A required CUDA result that is
-unavailable, fails, or would reuse CPU absorption returns error 498, subject to
-the explicitly requested weighted route below.
+unavailable, fails, or would reuse CPU absorption returns error 498. The
+certified CPU restart and the explicitly requested weighted route below
+return estimates with their own status.
 
 {phang}
 Check {cmd:e(gpu_used)}, {cmd:e(gpu_backend)} and {cmd:e(gpu_status)}.
-A value of 1 for {cmd:e(gpu_used)} confirms device work. Inspect {cmd:e(cuda_tail)}
-for the completion: {cmd:device-lsmr} on the device, {cmd:host-mlsmr} after CUDA
-sweeps or on a restart, or {cmd:none} when no separately labelled completion was
-reported. Host completion preserves the requested tolerance and shares the
-iteration budget with the CUDA stages.
+A value of 1 for {cmd:e(gpu_used)} confirms that device work contributed to
+the projection. {cmd:e(cuda_tail)} identifies device LSMR ({cmd:device-lsmr}),
+CPU MLSMR on the CUDA-transformed data ({cmd:host-mlsmr}), or CPU MLSMR restarted
+from the original data ({cmd:host-mlsmr-restart}). A certified restart returns
+{cmd:e(gpu_status)=cpu_restart_after_cuda}, {cmd:e(gpu_attempted)=1},
+{cmd:e(gpu_used)=0} and {cmd:e(gpu_backend)=cpu}. These completions preserve
+the requested tolerance. {cmd:e(iterations)} counts the full absorption budget
+used and {cmd:e(gpu_absorption_iterations)} counts the CUDA work in either
+CPU completion. {cmd:e(cuda_tail_source)} records the input to CPU MLSMR.
+Earlier saved estimates with {cmd:host-mlsmr} may have either source.
+{cmd:none} identifies a route with no separately labelled completion.
 
 {phang}
 Use {help xhdfeupload} after preparing the active Stata frame. The command
@@ -279,6 +293,8 @@ conventional solver requests also use that route. Check {cmd:e(upload_route)}
 and {cmd:e(upload_reason)} for the dispatch, and {cmd:e(gpu_used)} and
 {cmd:e(gpu_backend)} for the backend actually used. A numerical or runtime
 error in a resident fit is reported as an estimation error.
+See {help xhdfe_rgpu##diagnostics:resident CUDA diagnostics} for the snapshot,
+transfer, and timing results in {cmd:e()}.
 
 {phang}
 Automatic {cmd:nosample} still validates the active frame. To deliberately
@@ -301,16 +317,20 @@ and profile rules. It reports {cmd:e(gpu_used)} = 0, {cmd:e(gpu_status_code)} =
 {phang}
 Ordinary weighted CUDA fits with two to four categorical effects and
 unweighted fits with four categorical effects have a per-column FE-moment
-check in Comparable and Strict modes. For Comparable analytic, probability
-and importance weights, the correction applies up to 2,000,000 estimation
-rows. A failed check can trigger device LSMR within the remaining
-{cmd:maxiter()} budget. Ordinary unweighted three-effect Comparable fits
+check in Comparable and Strict modes at all supported sample sizes.
+A failed check can trigger device LSMR within the remaining
+{cmd:maxiter()} budget. This repair can be very slow on ill-conditioned
+designs. {cmd:gpubackend(cpu) absorptionmethod(mlsmr)} selects the CPU solver.
+{cmd:weightedcpuroute(on)} selects the CPU at initial dispatch for eligible
+weighted fits. A simultaneous explicit CUDA request with
+{cmd:absorptionmethod(mlsmr)} is rejected before that dispatch.
+Ordinary unweighted three-effect Comparable fits
 have their own completion path. See {help xhdfe##known_limitations:limitations}
-and {help xhdfe##opt_reducedpcgcuda:reducedpcgcuda()} for the opt-in reduced tier.
+and {help xhdfe##opt_reducedpcgcuda:reducedpcgcuda()} for the CUDA reduced-system tier.
 
 {phang}
-The standard online install supplies CPU plugins. See {helpb xhdfegpu} to
-build the Linux CUDA plugins. After replacing a plugin or changing its
+See {helpb xhdfegpu} for the Linux CUDA plugin requirements and build
+instructions. After replacing a plugin or changing its
 {cmd:adopath} entry, run {cmd:discard} with no arguments or restart Stata.
 See {help xhdfe_examples##cuda:a CUDA example with public data}.
 
@@ -383,7 +403,7 @@ is rejected because this LSMR implementation is CPU-only. Explicit {cmd:gauss-se
 {p2col 8 10 10 2: -}{browse "https://github.com/johannes-schmieder/fereg":fereg repository (Johannes F. Schmieder)}{p_end}
 {p2col 8 10 10 2: -}{browse "https://cepr.org/publications/dp22170":Schmieder (2026), fereg paper (CEPR DP22170)}{p_end}
 {p2col 8 10 10 2: -}{browse "https://johannes-schmieder.com/papers/fereg.pdf":Schmieder (2026), fereg paper (author's copy)}{p_end}
-{p2col 8 10 10 2: -}{browse "https://github.com/leoliu0/fereg":fereg repository (Leo Liu; a different package)}{p_end}
+{p2col 8 10 10 2: -}{browse "https://github.com/leoliu0/fixreg":fixreg repository (Leo Liu; named fereg until December 2026)}{p_end}
 {p2col 8 10 10 2: -}{browse "https://github.com/droodman/reghdfejl":reghdfejl repository}{p_end}
 
 
@@ -459,7 +479,7 @@ In {it:reghdfe-comparable} with heterogeneous slopes, the slope-block certificat
 as collinear with the absorbed effects in its input scale, so that its rounding residue is not a precision
 target and does not cause a refusal; the estimates are those of the fit without that regressor up to the
 accuracy of the mode (to rounding when both solves stop at the same iteration).
-{cmd:XHDFE_SLOPE_ABSORBED_INPUT_SCALE=0}, read once per process, judges it in its absorbed scale, as every
+{cmd:optsettings(slope_absorbed_input_scale(off))} judges it in its absorbed scale, as every
 other column.
 
 {marker opt_slopesolver}{...}
@@ -510,28 +530,29 @@ iterations and declines after 400 leaves {cmd:e(ic)} at the absorber's count and
 decision reads only the fit's own iterations: no environment variable, timing or machine load.
 
 {pmore}
-The option takes precedence over the global {cmd:XHDFE_SLOPE_SOLVER}. If neither
-requests a mode, each fit checks {cmd:XHDFE_EXPERIMENT_SLOPE_DIRECT=1},
-{cmd:XHDFE_EXPERIMENT_SLOPE_NETWORK=1}, then {cmd:XHDFE_EXPERIMENT_SLOPE_SCHUR=1}.
+The option takes precedence over {cmd:optsettings(slope_solver(...))} and the
+global {cmd:XHDFE_SLOPE_SOLVER}. The advanced direct, network and Schur
+switches remain available when a mode has not been specified.
 The built-in setting is {cmd:auto} (until 2.39.0, {cmd:off}), reported with source {cmd:builtin}; an
 explicit {cmd:slopesolver(off)} disables the
-route and both helpers, including when the global or environment would enable it.
-First-stage auxiliary fits follow the global and environment.
+route and both helpers, including when a lower-priority setting enables it.
+First-stage fits keep the relevant choices recorded by the original fit.
 
 {pmore}
 {cmd:slopescores(on)} requests eligible two-way cluster score reuse when the
 cluster partitions match the ordinary fixed effects. {cmd:slopecsrowner(on)} requests
 parallel sparse assembly. Both default to on for an active mode set by the option,
-the global or the built-in setting. If only the environment chose the mode, they follow
-{cmd:XHDFE_EXPERIMENT_NETWORK_SCORES=1} and {cmd:XHDFE_EXPERIMENT_NETWORK_CSR_OWNER=1}
-respectively. Specify {cmd:off} in either helper option to disable it for this fit.
-Set {cmd:XHDFE_EXPERIMENT_SLOPE_TRACE=1} in the environment for the optional trace.
+the global or the built-in setting. Advanced controls are
+{cmd:experiment_network_scores()} and {cmd:experiment_network_csr_owner()}.
+Specify {cmd:off} in either helper option to disable it for this fit.
+Use {cmd:optsettings(experiment_slope_trace(on))} for the optional trace.
 
 {pmore}
-On a CUDA fit this solver opens cuBLAS and cuSPARSE at its first use, from the folders recorded in
-the plugin; loading the plugin does not need them. If they cannot be opened, the fit stops with an
-error and leaves no estimates. The failure is remembered until the Stata session ends, and CPU fits
-keep working.
+On Linux, CUDA {cmd:slopesolver(schur)} opens matching cuBLAS and cuSPARSE libraries on first use
+through the system loader. If a library or required symbol is unavailable, the fit stops with
+{cmd:r(498)} and leaves no estimates. Make the libraries visible to the loader before restarting
+Stata. The loader result is remembered until the Stata session ends. CPU fits and conventional
+CUDA fits can run without these libraries.
 
 {pmore}
 Absorb entries can be labelled as {it:label}={it:var} to control FE names in output and saved-FE names;
@@ -570,7 +591,7 @@ that projection, the same as those of the fit without saved effects; {cmd:e(iter
 solves. At or below that floor the sweep itself is published. When the projection is published, the residuals
 are those of the accurate fit, so {it:y} = {it:xb} + constant + saved effects + residuals holds only to the
 accuracy of the saved effects (see {help xhdfe##known_limitations:Known limitations}).
-{cmd:XHDFE_SAVEFE_ACCURATE_PROJECTION=0}, read once per process, publishes the capturing sweep in every case.
+{cmd:optsettings(savefe_accurate_projection(off))} publishes the capturing sweep in every case.
 
 {marker opt_savefes}{...}
 {phang}
@@ -845,8 +866,8 @@ projection by the route of the mode; see {help xhdfe##opt_absorb:absorb()}).
 Since 2.38.0, in {cmd:reghdfe-comparable} fits the collinearity check of the clustered path accumulates its
 moments in fixed local arrays with the same expressions, which can matter only for a regressor at the boundary
 of the check; the coefficients, {cmd:e(V)}, the fit statistics and {cmd:xhdfe-fast} fits are unchanged.
-{cmd:XHDFE_COLLINEARITY_FIXED=0}, set before Stata starts and read once per process, restores the former
-accumulation (diagnostic); {cmd:XHDFE_FIT_STATS_CHUNKED=1} sums the fit statistics in fixed blocks of rows on
+{cmd:optsettings(collinearity_fixed(off))} restores the former
+accumulation. {cmd:optsettings(fit_stats_chunked(on))} sums the fit statistics in fixed blocks of rows on
 the thread team instead (diagnostic, off by default: the last bits of {cmd:e(r2)} and {cmd:e(r2_within)} can
 then differ).
 Since 2.40.0, unweighted {cmd:reghdfe-comparable} fits with nine to 64 regressors, an explicit
@@ -969,14 +990,15 @@ values therefore do not define interchangeable accuracy requirements.
 
 {phang}
 {opth ferecoverymethod(str)} selects the fixed-effect recovery strategy. Valid values are
-{cmd:map} and {cmd:hybrid} (default). {cmd:hybrid} reuses cached alphas when available; {cmd:map}
-forces recovery sweeps on the partial residual.
+{cmd:map} and {cmd:hybrid} (default). {cmd:hybrid} can reuse effects captured during absorption
+or use them to initialise MAP recovery. {cmd:map} starts recovery sweeps on the partial residual.
 
 {phang}
 {opth maxit:er(#)} specifies the maximum number of absorber iterations; default is {cmd:maxiter(100000)}.
 {cmd:iterate(#)} is accepted as a reghdfe-compatible alias for {cmd:maxiter(#)}. The
-{help xhdfe##reduced_pcg:reduced-system tier} runs at most {cmd:min(maxiter(),1500)} iterations; a declined
-attempt is not charged to the budget of the route that follows it.
+{help xhdfe##reduced_pcg:reduced-system tier} runs at most {cmd:min(maxiter(),1500)} iterations.
+The ordinary fallback after a declined tier attempt receives its full budget. Discarded steps of the
+{help xhdfe##reduced_pcg_cuda:hybrid CUDA attempt} count towards the fit's {cmd:maxiter()} budget.
 
 {phang}
 {opt absorptionm:ethod(str)} sets the absorption method. Valid values (case-insensitive) are
@@ -994,7 +1016,7 @@ default, {cmd:symmetric-gauss-seidel} only with {cmd:symmetricsweep}). This avoi
 Schwarz/Jacobi-PCG gate after the selector has already chosen a sweep. Under {cmd:tolerancemode(xhdfe-fast)},
 MLSMR promotion is limited to large, many-RHS, multi-way moderate-rho designs. Designs with four or more fixed
 effects stay on the full-data gate/sweep path so the 200k-sample probe cannot over-promote large, well-connected
-many-way graphs (raise the cap with {cmd:XHDFE_AUTO_MLSMR_DEFAULT_MAX_FES}; {cmd:absorptionmethod(auto-mlsmr)}
+many-way graphs (raise the cap with {cmd:optsettings(auto_mlsmr_default_max_fes(#))}; {cmd:absorptionmethod(auto-mlsmr)}
 is uncapped). Comparable CUDA {cmd:auto} selects device LSMR for ordinary unweighted
 two-FE graphs identified by the existing low group-occupancy detector; it reports {cmd:lsmr}
 as the method used. Fast, explicit methods/convergence and heterogeneous-slope paths, and the effect-capturing
@@ -1004,7 +1026,7 @@ restarts with device LSMR within the remaining iteration budget.
 Combined {cmd:group()}/{cmd:individual()} fits use their dedicated routing:
 joint LSMR for CPU {cmd:auto}, the existing certified solver for CUDA {cmd:auto}, and an optional
 certified sweep fallback if automatic CPU LSMR cannot be accepted. Disable MLSMR gate
-promotions with {cmd:XHDFE_MLSMR_AUTO_GATE=0}. {cmd:absorptionmethod(mlsmr)} forces MLSMR; {cmd:auto-mlsmr}
+promotions with {cmd:optsettings(mlsmr_auto_gate(off))}. {cmd:absorptionmethod(mlsmr)} forces MLSMR; {cmd:auto-mlsmr}
 runs the same probe-based selector explicitly. For standard FE designs,
 {cmd:mlsmr}/{cmd:lsmr}/{cmd:auto-mlsmr} do not support {cmd:savefe} or heterogeneous slopes.
 In group/individual mode only plain {cmd:lsmr} is supported, and only on CPU; explicit
@@ -1020,7 +1042,7 @@ and {cmd:auto_mlsmr}/{cmd:mlsmr-auto}/{cmd:mlsmr_auto} are aliases for the corre
 {it:Reduced-system tier} ({cmd:reduced-pcg}), on by default. Before the route chosen above runs, an ordinary
 fit with {cmd:absorptionmethod(auto)}, {cmd:tolerancemode(reghdfe-comparable)}, the default {cmd:convergence()},
 two to five absorbed fixed effects and no CUDA or Metal backend request ({cmd:gpubackend()} or
-{cmd:XHDFE_GPU_BACKEND}), and without weights, instruments, heterogeneous slopes, saved fixed effects
+{cmd:optsettings(gpu_backend(cpu))}), and without weights, instruments, heterogeneous slopes, saved fixed effects
 ({cmd:savefe}, {cmd:savefes()} or labelled {cmd:absorb()} terms), {cmd:groupvar()}, {cmd:group()} or the
 writing of a mobility profile, first eliminates exactly the fixed effect with the most levels and solves for
 the others by preconditioned conjugate gradients on the CPU, with the fit's threads, in at most
@@ -1055,18 +1077,21 @@ mobility profile forces, reports {cmd:e(reduced_pcg_status)} = 0 and the conditi
 With an absorption cache, an entry the tier published is read back as such ({cmd:e(reduced_pcg_status)} = 1,
 reason {cmd:none}); another route's entry gives reason {cmd:cache}; while the tier is on for a fit, entries
 written with it off or by an earlier version are not read, and while it is off, entries written with it on are
-not read. For diagnosis, {cmd:XHDFE_REDUCED_PCG_TRACE=1} writes the tier's plan and decision to standard error
+not read. For diagnosis, {cmd:optsettings(reduced_pcg_trace(1))} writes
+the tier's plan and decision to standard error
 ({cmd:2} adds the verified residual of each column of a published fit). {helpb xfepout} and the internal
 regressions of {helpb xhdfeakm} and {helpb xhdfegelbach} never enter the tier.
 
 {marker reduced_pcg_cuda}{...}
 {pmore}
 {it:CUDA variant} (on by default since 2.37.0). The one exception to the condition of no CUDA request above: a
-fit on CUDA ({cmd:gpubackend(cuda)} or {cmd:XHDFE_GPU_BACKEND=cuda}) that requests the variant (the default since
+fit on CUDA ({cmd:gpubackend(cuda)} or {cmd:optsettings(gpu_backend(cuda))}) that requests the variant (the default since
 2.37.0, or {help xhdfe##opt_reducedpcgcuda:reducedpcgcuda(on)}), meets the other conditions and uses no mobility profile,
 absorption cache or fixed-effect structure cache attempts the tier with the products of the reduced system
-computed on the GPU. The recurrence, the stopping rule, the
-acceptance trigger and the certificate are those described above, computed on the CPU. A published fit reports
+computed on the GPU. With the default host controller, the recurrence and
+stopping decisions run on the CPU. The acceptance trigger and certificate are
+computed on the CPU. The optional {help xhdfe##opt_reducedpcgdevice:device controller}
+changes where the recurrence is executed. A published fit reports
 {cmd:e(absorption_method_used)} = 8, {cmd:e(reduced_pcg_status)} = 1, {cmd:e(gpu_used)} = 1 and
 {cmd:e(gpu_status)} = {cmd:used}; requesting CUDA alone does not prove entry, so check all of them. A declined
 attempt runs the CUDA route that the fit takes without the request. A CUDA fit without the request reports
@@ -1076,46 +1101,51 @@ that order; a file {cmd:xhdfe_mobility_profile.txt} in the working directory is 
 same route. An attempt that cannot obtain device memory, or cannot page-lock the rows it exchanges with the GPU,
 declines with {cmd:e(reduced_pcg_reason)} = {cmd:memory} or {cmd:pinned} and runs that same route.
 Where that confirmed stopping rule is in force (a requested tolerance of at least {cmd:1.25e-12} and
-{cmd:XHDFE_REDUCED_PCG_CHAT_STOP} not {cmd:0}), the product used to recompute the reduced residual is computed on
-the GPU as well; the stopping decisions stay on the CPU. {cmd:XHDFE_REDUCED_PCG_CUDA_REPLACEMENT=0}, set before
-starting Stata (read once per process), keeps that product on the CPU. The acceptance trigger and the certificate,
+{cmd:reduced_pcg_chat_stop()} left on), the product used to recompute the reduced residual is computed on
+the GPU as well. With the host controller, the stopping decisions stay on the CPU.
+{cmd:optsettings(reduced_pcg_cuda_replacement(off))} keeps that product on the CPU.
+The acceptance trigger and the certificate,
 computed on the CPU, are unchanged.
 
 {pmore}
-For comparison with the former stopping rule, set {cmd:XHDFE_REDUCED_PCG_CHAT_STOP=0} before starting
-Stata. This process switch restores the former stopping criterion; it does not switch the tier off or change its
-acceptance trigger or certificate. If the confirmed target is not reached, the attempt declines to the
-unchanged route. The switch is read once per process; requested tolerances below {cmd:1.25e-12} retain
+{cmd:optsettings(reduced_pcg_joint_cuda(on))} lets an eligible CUDA
+reduced-system attempt use a joint factor on the CPU during the iteration.
+This setting defaults to {cmd:off} and is read from per-fit or session
+{cmd:optsettings()}. The route requires conventional unweighted Comparable OLS
+with three absorbed effects, more than eight projection columns including the
+outcome, and no saved effects. It requires the joint factor and the confirmed
+residual stopping rule to be enabled. The existing CUDA tier gates and
+certificate apply. A declined hybrid attempt leaves only the remaining
+iteration budget to the fallback. The {cmd:reduced_pcg_joint_cuda} diagnostic row records eligibility,
+attempts, refusals and alternatives. {cmd:e(reduced_pcg_joint_cpu_used)}
+is 1 when an application of the factor contributed to the accepted
+projection. A continuation from that projection retains the contribution.
+A restart from the original inputs clears the contribution and retains
+the attempt in the diagnostics.
+
+{pmore}
+For comparison with the former stopping rule, use {cmd:optsettings(reduced_pcg_chat_stop(off))}.
+This restores the former stopping criterion and preserves the tier's
+acceptance trigger and certificate. If the confirmed target is not reached, the attempt declines to the
+unchanged route. Requested tolerances below {cmd:1.25e-12} retain
 the former rule with either setting.
 
 {marker opt_reducedpcg}{...}
 {pmore}
-{opt reducedpcg(on|off)} switches the tier on or off for this fit, inside the session. Without the option,
-the Stata global macro {cmd:XHDFE_REDUCED_PCG} decides: {cmd:global XHDFE_REDUCED_PCG 0} turns the tier off
-for the following fits, {cmd:global XHDFE_REDUCED_PCG 1} turns it on, and {cmd:macro drop XHDFE_REDUCED_PCG}
-(or any other value) leaves the decision to the process default. The process default is the environment
-variable {cmd:XHDFE_REDUCED_PCG}, read once per Stata session ({cmd:0} turns the tier off for every fit that
-the option and the global leave undecided, which is convenient for scripts), and otherwise on. The order is
-therefore: the option, the global, the environment variable, on. A fit with the tier switched off reports
-{cmd:e(reduced_pcg_status)} = 0 and {cmd:e(reduced_pcg_reason)} = {cmd:off}, and gives the results of the
-tier switched off for the whole session. The auxiliary first-stage regressions of {cmd:first}, {cmd:ffirst}
-and {cmd:estat firststage} follow the global and the environment variable, not the {cmd:reducedpcg()} option of
-the IV command (whose own absorption never enters the tier). {helpb xfepout} has no such option.
+{opt reducedpcg(on|off)} switches the tier on or off for this fit. The advanced
+setting is {cmd:reduced_pcg()}, with fallback to the Stata global
+{cmd:XHDFE_REDUCED_PCG} ({cmd:0} off, {cmd:1} on) and then the built-in value on.
+A fit with the tier switched off reports {cmd:e(reduced_pcg_status)} = 0 and
+{cmd:e(reduced_pcg_reason)} = {cmd:off}. The IV model's own absorption is
+ineligible. Auxiliary first-stage fits keep the relevant recorded choices.
 
 {marker opt_reducedpcgcuda}{...}
 {pmore}
 {opt reducedpcgcuda(on|off)} requests the {help xhdfe##reduced_pcg_cuda:CUDA variant} of the tier
-for this fit, inside the session. It acts only on a fit on CUDA ({cmd:gpubackend(cuda)} or
-{cmd:XHDFE_GPU_BACKEND=cuda}) and is ignored otherwise;
-{cmd:reducedpcg(off)}, its global or its environment variable keeps both the tier and its CUDA variant off.
-Without the option, the Stata global macro {cmd:XHDFE_REDUCED_PCG_CUDA} decides: {cmd:1} requests the variant
-for the following fits, {cmd:0} does not, and {cmd:macro drop XHDFE_REDUCED_PCG_CUDA} (or any other value)
-leaves the decision to the process default. The process default is the environment variable
-{cmd:XHDFE_REDUCED_PCG_CUDA}, read once per Stata session ({cmd:1} requests the variant for every fit that the
-option and the global leave undecided; {cmd:0} keeps it off), and otherwise on (since 2.37.0). The order is
-therefore: the option, the global, the environment variable, on. The auxiliary first-stage regressions of {cmd:first}, {cmd:ffirst} and
-{cmd:estat firststage} follow the global and the environment variable, not the {cmd:reducedpcgcuda()} option of
-the IV command. {helpb xfepout} has no such option.
+for this fit. It acts on CUDA, with {cmd:reducedpcg(off)} keeping the whole
+tier off. The advanced setting is {cmd:reduced_pcg_cuda()}, with fallback to
+the Stata global {cmd:XHDFE_REDUCED_PCG_CUDA} ({cmd:0} off, {cmd:1} on).
+The built-in value is on since 2.37.0.
 
 {marker opt_reducedpcgjoint}{...}
 {pmore}
@@ -1123,19 +1153,15 @@ the IV command. {helpb xfepout} has no such option.
 inside the session. When the tier's Jacobi recurrence is slow (sparse mobility networks: long chains of firms,
 few movers), a read-only probe at its iterations 6 and 12 projects the work left and, where an exact factor of
 the reduced system pays for itself within hard budgets, builds it once for the fit and finishes every column
-with it; each column then leaves only when an energy verdict on the factor confirms its convergence. Where the
-probe declines (for example on large, well-connected panels, where the budgets refuse the factor in a few
-hundredths of a second), the tier runs as without the option, bit for bit. The result stays within the
+with it; each column then leaves only when an energy verdict on the factor confirms its convergence. If the
+probe declines, the tier resumes the same recurrence. Its result stays within the
 precision contract either way; the certificate and the acceptance trigger of the tier are unchanged, and a
 failure of the factor repeats the tier without it. The idea of a joint factor decided by an early probe, the
-probe's iterations and its hard budgets follow Leo Liu's {browse "https://github.com/leoliu0/fereg":fereg}.
-Without the option, the Stata global macro {cmd:XHDFE_REDUCED_PCG_JOINT} decides: {cmd:0} turns it off for the
-following fits, {cmd:1} on; any other value, or none, leaves the decision to the process value, the environment
-variable {cmd:XHDFE_REDUCED_PCG_JOINT} ({cmd:0} or {cmd:1}, read once per Stata session), and otherwise on. The
-order is therefore: the option, the global, the environment variable, on. It acts only where the CPU tier
-takes the fit ({cmd:tolerancemode(reghdfe-comparable)}, unweighted, no slopes, two to five absorbed effects); it
-is ignored on CUDA and in {cmd:xhdfe-fast}. The auxiliary first-stage regressions of {cmd:first}, {cmd:ffirst}
-and {cmd:estat firststage} follow the global and the environment variable, not the option of the IV command.
+probe's iterations and its hard budgets follow Leo Liu's {browse "https://github.com/leoliu0/fixreg":fixreg}, then named {cmd:fereg}.
+The advanced setting is {cmd:reduced_pcg_joint()}, with fallback to the
+Stata global {cmd:XHDFE_REDUCED_PCG_JOINT} ({cmd:0} off, {cmd:1} on).
+The built-in value is on. The joint factor acts on eligible CPU Comparable
+fits with two to five fixed effects, no weights and no slopes.
 {helpb xfepout} has no such option (its fits never enter the tier).
 
 {marker opt_reducedpcgsplit}{...}
@@ -1147,27 +1173,33 @@ unweighted and have no slopes or saved effects. The split is subject to a cost a
 With the joint factor enabled, only a definitive refusal without a factor lets the split take over.
 The split applies to the Jacobi search direction. Residual replacement, stopping and the certificate
 use the original operator. With the option omitted, the Stata global {cmd:XHDFE_REDUCED_PCG_SPLIT}
-({cmd:1} on, {cmd:0} off) takes precedence over the environment variable of the same name
-({cmd:1} on, read once per session). The default is off. With {cmd:XHDFE_REDUCED_PCG_TRACE=1},
-{cmd:split=used} and a positive {cmd:split_applies} confirm that the split ran.
+({cmd:1} on, {cmd:0} off) is used after {cmd:optsettings(reduced_pcg_split(...))}.
+The default is off. In {cmd:e(opt_diagnostics)}, the row
+{cmd:reduced_pcg_split} reports accepted use in column {cmd:used}
+and the number of operator applications in {cmd:effective}.
+For details of an attempt, {cmd:optsettings(reduced_pcg_trace(1))}
+also reports {cmd:split=used} and the count {cmd:split_applies} when it ran.
 
 {marker opt_reducedpcgdevice}{...}
 {pmore}
-{opt reducedpcgdevice(on|off)} turns the device PCG controller of the CUDA reduced-system tier on or off for this
-fit (new in 2.37.1; before, only the environment variable {cmd:XHDFE_READY_RESIDENT_TEST=device}). It is the
-controller of the resident Ready study; a fit it serves is still published only when the tier accepts it. It acts
-only on CUDA fits that the CUDA variant of the tier takes, and only in plugins built with the resident Ready study
-API (the Linux SM90 plugin of this repository); other builds ignore it. Without the option, the Stata global macro {cmd:XHDFE_READY_RESIDENT_TEST}
-decides ({cmd:device} or {cmd:1} on, {cmd:off} or {cmd:0} off); otherwise the environment variable of the same name
-({cmd:device} on; {cmd:lockstep} is a diagnostic of the study), else off. With an active {help xhdfeupload}
+{opt reducedpcgdevice(on|off)} controls the device PCG controller inside the
+conventional CUDA reduced-system tier. The dedicated option was introduced
+in 2.37.1. It changes where the recurrence runs and uses the same acceptance
+checks. It requires a plugin built with the
+Ready study device-controller API. The controller works on the inputs to
+that fit. {help xhdfeupload} and {help xhdfe_rgpu:rgpu} use a separate
+resident snapshot and estimator. Without the option, the Stata global {cmd:XHDFE_READY_RESIDENT_TEST}
+decides ({cmd:device} or {cmd:1} on, {cmd:off} or {cmd:0} off) after
+the advanced setting {cmd:ready_resident_test()}. The built-in value is off.
+{cmd:lockstep} is a diagnostic of the study. With an active {help xhdfeupload}
 snapshot, the option sends the fit to the conventional estimator.
 
 {marker opt_tilednormal}{...}
 {pmore}
 {opt tilednormal(on|off)} turns on or off the tiled accumulation of the normal equations of the OLS moments for this
-fit (new in 2.37.1; before, only the environment variable {cmd:XHDFE_ORIGINAL_NORMAL_TILED=1}). Without the option,
-the Stata global macro {cmd:XHDFE_ORIGINAL_NORMAL_TILED} decides ({cmd:1} on, {cmd:0} off); otherwise the
-environment variable of the same name, else off. Builds without the x87 tiling ignore it. With an active
+fit (new in 2.37.1). The advanced setting is {cmd:original_normal_tiled()},
+with fallback to {cmd:XHDFE_ORIGINAL_NORMAL_TILED} ({cmd:1} on, {cmd:0} off)
+and built-in off. Builds without the x87 tiling ignore it. With an active
 {help xhdfeupload} snapshot, the option sends the fit to the conventional estimator.
 
 {marker opt_slopecgaccept}{...}
@@ -1183,9 +1215,9 @@ the conjugate-gradient stopping rule at the stage's internal tolerance is then w
 breakdown or an exhausted budget, the path of earlier versions runs: a restart, which could take thousands of
 iterations, or a refusal when no budget is left. The option never acts on the first solve, with an explicit
 {opt convergence()} criterion, with weights, or in fits with {opt savefe} or retained effects. {cmd:off} restores the
-decision of 2.38.0 (diagnostic). Without the option, the Stata global macro {cmd:XHDFE_SLOPE_CG_ACCEPT} decides
-({cmd:1} or {cmd:on}, {cmd:0} or {cmd:off}); otherwise the environment variable {cmd:XHDFE_CUDA_SLOPE_CG_ACCEPT}
-({cmd:0} off), else on.
+decision of 2.38.0 (diagnostic). The advanced setting is
+{cmd:cuda_slope_cg_accept()}, with fallback to the Stata global
+{cmd:XHDFE_SLOPE_CG_ACCEPT} and built-in on.
 
 {marker opt_reducedpcgfine}{...}
 {pmore}
@@ -1203,14 +1235,9 @@ The tier still applies its stopping rule and certificate. The
 partition does not depend on the threads requested; it depends on the processors visible to Stata only
 above 48 of them. When an attempt that took finer blocks declines because an allocation failed, the tier
 repeats it once on the coarse blocks and publishes that second, complete result, and the fit writes no
-absorption-cache entry. Without the option, the Stata global macro {cmd:XHDFE_REDUCED_PCG_APPLY_FINE}
-decides ({cmd:auto} or 1 to 8; {cmd:macro drop XHDFE_REDUCED_PCG_APPLY_FINE} or any other value leaves the
-decision to the process value), then the environment variable {cmd:XHDFE_REDUCED_PCG_APPLY_FINE}, read
-once per Stata session ({cmd:auto} or an integer from 0 to 8, 0 read as 1), then the built-in value, {cmd:auto}
-(since 2.37.0; 1 before).
-The order is therefore: the option, the global, the environment variable, the built-in value. The auxiliary
-first-stage regressions of {cmd:first}, {cmd:ffirst} and {cmd:estat firststage} follow the global and the
-environment variable, not the {cmd:reducedpcgfine()} option of the IV command, as for {cmd:reducedpcg()}.
+absorption-cache entry. The advanced setting is {cmd:reduced_pcg_apply_fine()},
+with fallback to the Stata global {cmd:XHDFE_REDUCED_PCG_APPLY_FINE}
+({cmd:auto} or 1 to 8). The built-in value is {cmd:auto} since 2.37.0.
 {cmd:e(reduced_pcg_fine_request)} and {cmd:e(reduced_pcg_fine_source)} report the request in force and
 where it came from; {cmd:e(reduced_pcg_fine_used)}, {cmd:e(reduced_pcg_fine_parts)} and
 {cmd:e(reduced_pcg_hinted_applies)} what the attempt did ({help xhdfe##results:Stored results}). Read them
@@ -1224,12 +1251,9 @@ and it is 0 when the chosen blocks were applied in none.
 of the data (Stata 19/StataNow MP on Linux x86-64) writes: {cmd:on} makes the calling thread touch every
 destination page before the parallel pass, as xhdfe 2.34.2 does; {cmd:off} leaves the first access to the
 readers. The estimation results do not depend on this setting.
-Without the option, the Stata global macro {cmd:XHDFE_PARALLEL_READ_PRETOUCH} decides ({cmd:1} on, {cmd:0}
-off; any other value leaves the decision to the process value), then the environment variable
-{cmd:XHDFE_PARALLEL_READ_PRETOUCH}, read once per Stata session ({cmd:1} on, {cmd:0} off), then the
-built-in value, off (since 2.37.0; on before). The auxiliary first-stage regressions of {cmd:first}, {cmd:ffirst} and
-{cmd:estat firststage} follow the global and the environment variable, not the {cmd:readpretouch()} option of
-the IV command, as for {cmd:reducedpcg()}. {cmd:e(read_pretouch)} and {cmd:e(read_pretouch_source)} report
+The advanced setting is {cmd:parallel_read_pretouch()}, with fallback to
+the Stata global {cmd:XHDFE_PARALLEL_READ_PRETOUCH} and built-in off.
+{cmd:e(read_pretouch)} and {cmd:e(read_pretouch_source)} report
 the policy the plugin resolved for the fit and its source; they are not a record of which thread touched the
 pages. {cmd:e(read_parallel)} is 1 when the fused parallel read of the estimation variables ran to its end,
 and {cmd:e(read_fallback)} is 1 when that fused read was attempted and fell back to the serial reader; both
@@ -1274,9 +1298,8 @@ cap (one thread below 100,000 rows, at most 8 below 250,000 and at most 16
 otherwise), and one thread per 500,000 rows when they are saved ({cmd:savefe},
 {cmd:savefes()}) or nothing is absorbed. A positive value applies that fixed
 number of rows per thread on every path; {cmd:targetrowsperthread(500000)}
-restores the automatic rule of version 2.30.1. Setting
-{cmd:XHDFE_AUTO_ROWS_PER_THREAD} to a positive integer before Stata starts
-replaces the 25,000.
+restores the automatic rule of version 2.30.1.
+{cmd:optsettings(auto_rows_per_thread(#))} replaces the 25,000.
 
 {phang}
 {bf:Simultaneous sessions:} on Linux and macOS, the automatic teams of one
@@ -1297,10 +1320,10 @@ depends on what else the user is running, so the last bits of the estimates
 can differ from those of the same fit run alone. The parallel reading of the
 data precedes the fit and keeps its automatic team, so in a batch
 {cmd:e(threads_used)} can exceed {cmd:e(threads_effective)}. Other users and
-other programs are not seen. Setting {cmd:XHDFE_AUTO_TEAM_COORDINATION=0}
-before Stata starts turns the coordination off; it is not available on other
-platforms, such as Windows. {cmd:XHDFE_AUTO_TEAM_REGISTRY_DIR}, set to an
-absolute directory, moves the file there; it is meant for diagnostics and
+other programs are not seen. {cmd:optsettings(auto_team_coordination(off))}
+turns coordination off. Coordination is available on Linux and macOS.
+{cmd:optsettings(auto_team_registry_dir(directory))} selects an absolute
+directory for the file; it is meant for diagnostics and
 tests.
 
 {phang}
@@ -1340,15 +1363,14 @@ and absorbed-DoF footnote table, respectively. These affect display only; estima
 {opt fvwrapon()} is accepted for compatibility and has no effect on display.
 
 {phang}
-{opt quietdisplay(on|off)} decides how {cmd:xhdfe} leaves the results of its coefficient table when its output is
-suppressed ({cmd:quietly}, {cmd:capture}). With {cmd:on}, the default, it computes them directly instead of running
-Stata's coefficient-table machinery, which shows nothing then and whose first use in a Stata session costs tens of
-milliseconds; {cmd:off} runs {cmd:ereturn display} as before. The results left in {cmd:r()}, {cmd:e()} and {cmd:s()}
-are the same either way; with the output shown, the option changes nothing. The option applies to the fit or replay it is given to, not to the auxiliary
-first-stage fits of {opt first} and {opt ffirst}. See {help xhdfe##results:Stored results} for the cases in which
-{cmd:ereturn display} runs whatever the option says. With an active {help xhdfeupload} snapshot, the option sends the
-fit to the conventional estimator, as other options outside the resident path do; explicit {cmd:rgpu} does not
-accept it.
+{opt quietdisplay(on|off)} controls how {cmd:xhdfe} leaves coefficient-table
+results when its output is suppressed ({cmd:quietly} or {cmd:capture}).
+With {cmd:on}, the default, eligible displays compute the usual {cmd:r()},
+{cmd:e()} and {cmd:s()} results directly. With {cmd:off}, Stata runs
+{cmd:ereturn display}. This option applies to the fit or replay that specifies it.
+See {help xhdfe##results:Stored results} for the eligible Stata build, models
+and display options. An explicit setting with an active {help xhdfeupload}
+snapshot sends the fit to the conventional estimator.
 
 {phang}
 {opt nosample} prevents {cmd:xhdfe} from posting {cmd:e(sample)}. This reduces memory use, but
@@ -1374,8 +1396,8 @@ regressors. With a profile path and caching enabled, the default cache path is
 the profile path with {cmd:.absorption_cache} appended. Reuse requires matching
 inputs, sample, weights, intercept handling, FE structure and solver contract,
 including backend, requested tolerance, methods and threads. CUDA absorption,
-heterogeneous slopes and combined group/individual fits skip transform-cache
-reuse.
+heterogeneous slopes and combined {cmd:group()}/{cmd:individual()} fits skip
+transform-cache reuse. The file can contain observation-level transformed data.
 
 {pmore}
 For fits with saved effects, a matching cache entry restores the saved
@@ -1394,19 +1416,21 @@ entry with ambiguous provenance is a cache miss.
 {phang}
 {opth fescache(filename)} caches only the FE structure and singleton filter.
 Aliases are {opt festructurecache()} and {opt festructurecachefile()}.
-The bare flag {opt festructurecache} instead selects the default path beside
-{cmd:xhdfe.ado}. Specify one form. The structure may be reused when the
+The bare flag {opt festructurecache} selects the default path beside
+{cmd:xhdfe.ado} or in the working directory if the ado path cannot be found.
+Specify one form. The structure may be reused when the
 outcome or regressors change if the marked sample and FE signature still match.
 This cache is unavailable with heterogeneous slopes or combined
 {cmd:group()}/{cmd:individual()}. Use distinct files when combining the
-two caches. Combined fits use their own absorption-cache signature, based
-on the original FE identifiers and singleton policy. To refresh older
-entries in this mode, use {cmd:abscachemode(auto)} or {cmd:abscachemode(write)}.
+two caches. For combined group/individual fits, {cmd:mobfile()} governs the
+separate mobility profile.
 
 {phang}
 {opt abscachemode(mode)} (alias {opt absorptioncachemode()}) and
 {opt fecachemode(mode)} (aliases {opt fescachemode()} and
 {opt festructurecachemode()}) control the corresponding cache.
+A named cache defaults to {cmd:auto}. {opt fescachemode()} requires
+{opt fescache()} or the {opt festructurecache} flag, including in {cmd:off} mode.
 {cmd:off} disables that cache, {cmd:read} uses a valid entry without writing,
 {cmd:write} computes and saves a fresh entry, and {cmd:auto} reads a valid
 entry or computes and can replace a missing, stale or invalid entry.
@@ -1415,9 +1439,56 @@ Disabling the absorption cache leaves mobility profile selection active.
 See {help xhdfe_examples##caches:a cache example}.
 
 {phang}
-For debugging, {cmd:XHDFE_FE_DIAG_FILE} appends FE and residual diagnostics
-to its path, and {cmd:XHDFE_PROFILE_SAVEFE} enables stage timings for saved FE
-recovery and writeback.
+Use {cmd:optsettings(profile_savefe(on))} to enable stage timings for saved
+FE recovery and writeback.
+
+{marker runtime_settings}{...}
+{dlgtab:Runtime settings}
+
+{pstd}
+Use {cmd:optsettings(}{it:name(value)} {it:name(value)} ...{cmd:)} to set
+advanced options for one fit. Supply a quoted path when it contains spaces.
+Unknown names, unsupported values, and duplicate names within one scope
+return error 198. Use {cmd:mlsmr_skip_pair_dims(none)} to clear a list of
+zero-based pairs, or specify pairs as {cmd:mlsmr_skip_pair_dims(0-1 0-2)}.
+
+{phang2}{cmd:. xhdfe y x, absorb(worker firm year) optsettings(reduced_pcg_split(on))}{p_end}
+{phang2}{cmd:. xhdfe y x, absorb(worker firm year) optsettings(reduced_pcg_split(off))}{p_end}
+{phang2}{cmd:. xhdfe y x, absorb(worker firm year) optsettings(reduced_pcg_split(on))}{p_end}
+
+{pstd}
+Dedicated options have priority. Per-fit settings override the session
+list in the Stata global {cmd:XHDFE_OPTSETTINGS}, followed by documented
+individual Stata globals and built-in defaults. {cmd:xhdfe, optsettings}
+shows the session list and its mode. {cmd:xhdfe, resetoptsettings} clears
+the list. Use {cmd:optsettings(session(ignore))} to skip it for a fit.
+{cmd:xhdfe, listoptsettings} lists the 162 runtime setting definitions and
+their value types. See {help xhdfe##optimisation_results:optimisation diagnostics}
+for the paths and settings observed in a fit.
+
+{pstd}
+The normal mode ignores process environment settings for the command.
+Choose {cmd:optsettings(compatibility(environment))} to import recognised
+legacy settings below Stata options and globals. The imported values belong
+to the current fit. The mode and origins are available in {cmd:e()}.
+The loader still needs an installed CUDA device and matching libraries.
+
+{pstd}
+{cmd:certify(on)} enables the optional audit. {cmd:profile_cpu(on)},
+{cmd:profile_cuda(on)}, {cmd:profile_savefe(on)} and
+{cmd:reduced_pcg_trace(0|1|2)} control diagnostics. The optimisation
+results are available with profiles and traces off. The portable
+software defaults and stopping tolerances are unchanged by this interface.
+{cmd:sortpreserve(on)} requests Stata's sort-preserving wrapper. With it off,
+xhdfe selects the wrapper if a sort key is a variable it may overwrite.
+
+{pstd}
+An absorption cache carries the applicable runtime settings of its writer.
+The first fit that sees an entry without matching provenance may refit
+with reason {cmd:signature_mismatch}. Setting order and the origin of the
+same value do not affect a key. Cache I/O modes and output-only tracing
+are excluded from the projection key. The FE structure cache keeps
+its input and geometry signature.
 
 {marker postestimation}{...}
 {title:Postestimation Syntax}
@@ -1425,8 +1496,10 @@ recovery and writeback.
 {pstd}
 {cmd:xhdfe} stores estimation results for commands such as {cmd:estimates store},
 {cmd:estimates table}, {cmd:test}, {cmd:lincom} and {cmd:nlcom}.
-{cmd:margins} uses the default {cmd:xb} prediction. Its disallowed prediction
-types include {cmd:residuals} and {cmd:score}.
+For conventional fits and automatic resident dispatch, {cmd:margins} uses the
+default {cmd:xb} prediction. Its disallowed prediction types include
+{cmd:residuals} and {cmd:score}. Explicit {cmd:rgpu} supports coefficient tests
+from the posted estimates. See {help xhdfe_rgpu:resident postestimation}.
 
 {pstd}
 Use {cmd:estat summarize} for sample summaries, {cmd:estat vce} for the posted
@@ -1459,7 +1532,7 @@ The syntax of {it:predict} is:
 {synopthdr:statistic}
 {synoptline}
 {syntab :Main}
-{p2coldent: {opt xb}}xb fitted values; the default{p_end}
+{p2coldent: {opt xb}}linear prediction without the absorbed FE contribution; the default{p_end}
 {p2coldent: {opt xbd}}xb + d_absorbvars (requires {cmd:residuals()}){p_end}
 {p2coldent: {opt d}}d_absorbvars (requires {cmd:residuals()}){p_end}
 {p2coldent: {opt r:esiduals}}residuals (requires {cmd:residuals()}){p_end}
@@ -1471,8 +1544,8 @@ The syntax of {it:predict} is:
 {p 4 6 2}although {cmd:predict} {help data_types:type} {help newvar} is allowed,
 the resulting variable will always be of type {it:double}.{p_end}
 {p 4 6 2}Except for {cmd:xb} and {cmd:stdp}, all implemented prediction statistics require that
-you requested saved residuals at estimation. Use {cmd:if e(sample)} when only estimation
-rows are wanted, especially for {cmd:xb}, {cmd:stdp} or {cmd:dresiduals}.{p_end}
+you requested saved residuals at estimation. Use {cmd:if e(sample)} when the marker
+is available and you want predictions only on the estimation sample.{p_end}
 
 
 {marker missing_features}{...}
@@ -1512,14 +1585,13 @@ attempt.{p_end}
 {p2col: -}The reduced-system tier gains most with many threads. With one thread it can
 be slower than 2.31.1 on panels where it needs tens of iterations.{p_end}
 {p2col: -}An explicit thread request above the number of physical cores can be slower
-than in 2.31.1 on the same panels; the request is honoured and reported, not
-capped.{p_end}
+than in 2.31.1 on the same panels. Positive requests can use logical processors
+up to the runtime-visible capacity.{p_end}
 {p2col: -}{cmd:savefe} with weights can take about three times the time and twice the
 memory of 2.31.1 on sparse panels, as the price of the correction.{p_end}
-{p2col: -}Weighted {it:reghdfe-comparable} fits on CUDA: the repair of 2.33 covers
-analytic, probability and importance weights within a size band; outside it a
-weighted fit on CUDA can still be certified outside the contract.
-{cmd:weightedcpuroute(on)} avoids this at the cost of running on the CPU.{p_end}
+{p2col: -}Weighted {it:reghdfe-comparable} fits on CUDA may need device LSMR to
+meet the precision contract within the existing {cmd:maxiter()} budget.
+{cmd:weightedcpuroute(on)} selects the CPU route for eligible fits.{p_end}
 {p2col: -}A CUDA library that fails to load is remembered for the life of the process;
 recovering needs a new Stata session.{p_end}
 {p2col: -}Building from source with {cmd:BUILD_SHARED_LIBS=ON} is not a supported
@@ -1563,10 +1635,13 @@ caches, CUDA and companion commands.{p_end}
 {title:Stored results}
 
 {pstd}
-{cmd:xhdfe} stores the following in {cmd:e()}:
+{cmd:xhdfe} stores the following in {cmd:e()} according to the fit.
+See {help xhdfe_rgpu##diagnostics:resident CUDA diagnostics} for fields specific
+to the resident snapshot, transfers and timer boundaries.
 
 {synoptset 24 tabbed}{...}
 {syntab:Scalars}
+{synopt:{cmd:e(opt_diag_version)}}version of the optimisation diagnostics schema{p_end}
 {synopt:{cmd:e(N)}}estimation observations; frequency weights count literal replicas{p_end}
 {synopt:{cmd:e(N_full)}}observations before singleton dropping{p_end}
 {synopt:{cmd:e(num_singletons)}}singleton count; frequency weights count literal replicas{p_end}
@@ -1592,7 +1667,8 @@ caches, CUDA and companion commands.{p_end}
 {synopt:{cmd:e(tss)}}total sum of squares{p_end}
 {synopt:{cmd:e(tss_within)}}within total sum of squares{p_end}
 {synopt:{cmd:e(mss)}}model sum of squares{p_end}
-{synopt:{cmd:e(saturated)}}1 if the fitted design is saturated/perfect-fit, 0 otherwise{p_end}
+{synopt:{cmd:e(saturated)}}1 when residual degrees of freedom under the fit's design convention
+are non-positive, before the cluster limit or a user-specified value for inference; 0 otherwise{p_end}
 {synopt:{cmd:e(sigma2)}}estimated residual variance{p_end}
 {synopt:{cmd:e(rmse)}}root mean squared error{p_end}
 {synopt:{cmd:e(F)}}model F-statistic (if defined){p_end}
@@ -1652,19 +1728,19 @@ only meaningful when {cmd:e(slope_block_checked)} is 1 (block fields otherwise c
 5 automatic request made inside an active OpenMP region, 6 automatic team shared with the same user's
 simultaneous fits; its label is the macro {cmd:e(thread_limit_reason)}{p_end}
 {synopt:{cmd:e(gpu_used)}}1 if GPU backend was effectively used, 0 if CPU path was used{p_end}
-{synopt:{cmd:e(upload_route)}}{cmd:resident} or {cmd:conventional} when an active upload was considered for automatic dispatch{p_end}
-{synopt:{cmd:e(upload_reason)}}reason the conventional estimator was selected with an active upload{p_end}
 {synopt:{cmd:e(gpu_status_code)}}GPU status code: 0 not requested, 1 used, 2 unavailable, 3 not converged, 4 failed, 5 CPU cache/profile result,
-7 weighted fit run on the CPU by design (see {help xhdfe##gpu_weighted_cpu_route:weighted fits on CUDA}){p_end}
+7 weighted fit run on the CPU by design, 9 certified CPU restart after a CUDA attempt{p_end}
 {synopt:{cmd:e(gpu_attempted)}}1 if GPU absorption was attempted, 0 otherwise{p_end}
 {synopt:{cmd:e(gpu_absorption_converged)}}1 if attempted GPU absorption converged, 0 if not, missing if not attempted{p_end}
 {synopt:{cmd:e(gpu_absorption_iterations)}}GPU absorption iterations, missing if GPU absorption was not attempted{p_end}
-{synopt:{cmd:e(cuda_tail_code)}}CUDA completion: 0 none, 1 GPU LSMR, 2 CPU MLSMR after the GPU sweeps{p_end}
+{synopt:{cmd:e(cuda_tail_code)}}CUDA completion: 0 none, 1 GPU LSMR, 2 CPU MLSMR from CUDA-transformed data,
+3 CPU MLSMR restarted from the original data{p_end}
 {synopt:{cmd:e(absorption_method_used)}}absorption method code: 0 auto,
 1 gauss-seidel, 2 symmetric-gauss-seidel, 3 jacobi, 4 Schwarz/CG, 5 LSMR,
 6 MLSMR, 7 auto-MLSMR, 8 reduced-PCG (published by the reduced-system tier; never a request),
-9 Krylov-PCG (reported when the Krylov-PCG route is forced, for example by a mobility profile that
-suggests it; never a request). Codes 1 to 3 name the sweep selected for the fit; they are also reported
+9 Krylov-PCG (forced Krylov-PCG or an accepted reduced solver for heterogeneous slopes, including Schur
+via {cmd:slopesolver(auto)}; never a request). Check {cmd:e(slope_solver_used)} to identify the accepted
+slope solver. Codes 1 to 3 name the sweep selected for the fit. They are also reported
 when a route without a code of its own served it: the exact projections of weighted designs whose
 effects have few levels, the exact sparse solve and the conjugate-gradient accelerator of small path-like two-way
 graphs, and the conjugate-gradient stage that can follow the GPU sweeps{p_end}
@@ -1672,6 +1748,8 @@ graphs, and the conjugate-gradient stage that can follow the GPU sweeps{p_end}
 another route's absorption read from the cache), 1 accepted (the tier published this fit, fresh or read back
 from the absorption cache), 2 declined (the route ran from the original data){p_end}
 {synopt:{cmd:e(reduced_pcg_discarded_iterations)}}iterations of a declined tier attempt; 0 otherwise{p_end}
+{synopt:{cmd:e(reduced_pcg_joint_cpu_used)}}1 when the CPU joint factor contributed to the accepted CUDA-tier projection,
+including in a continuation that reused it; 0 otherwise{p_end}
 {synopt:{cmd:e(reduced_pcg_fine_used)}}factor of the blocks of the segment pass that the tier's attempt chose
 ({help xhdfe##opt_reducedpcgfine:reducedpcgfine()}): 1 the coarse blocks; 0 when no attempt on the CPU reached
 that choice (the tier not entered, the CUDA variant, an absorption read from the cache){p_end}
@@ -1709,8 +1787,9 @@ of who touched the pages{p_end}
 {synopt:{cmd:e(N_clust)}}minimum number of clusters (if clustered){p_end}
 {synopt:{cmd:e(dkraay_bw)}}effective Driscoll-Kraay bandwidth (lags + 1){p_end}
 {synopt:{cmd:e(dkraay_lags)}}number of Driscoll-Kraay lags; with {cmd:vce(dkraay)}, {cmd:e(N_clust)} counts observed periods{p_end}
-{synopt:{cmd:e(N_clustervars)}}number of cluster dimensions{p_end}
-{synopt:{cmd:e(N_clust#)}}cluster counts by dimension{p_end}
+{synopt:{cmd:e(N_clustervars)}}number of cluster dimensions when available{p_end}
+{synopt:{cmd:e(N_clust1)}}number of clusters in the first cluster dimension{p_end}
+{synopt:{cmd:e(N_clust#)}}cluster count for each dimension in the specified order{p_end}
 {synopt:{cmd:e(cluster_scale)}}cluster scaling factor (SSC){p_end}
 {synopt:{cmd:e(vcv_psd_fixed)}}1 if the multiway-cluster VCV required the positive-semidefinite
 adjustment; the corrected slope block is preserved when repairing the constant, as described
@@ -1768,6 +1847,7 @@ slope as collinear; rescale the dependent variable and/or regressors before fitt
 {synopt:{cmd:e(exogenous)}}included exogenous regressor list after IV estimation{p_end}
 {synopt:{cmd:e(instruments)}}excluded instrument list after IV estimation{p_end}
 {synopt:{cmd:e(firststage_options)}}options passed to the first-stage fits after IV estimation{p_end}
+{synopt:{cmd:e(opt_firststage_settings)}}stored runtime configuration for first-stage refits after IV estimation{p_end}
 {synopt:{cmd:e(wtype)}}weight type, when weights are specified{p_end}
 {synopt:{cmd:e(wexp)}}weight expression ({cmd:=} {it:exp}), when weights are specified{p_end}
 {synopt:{cmd:e(absorb)}}absorbed FE list{p_end}
@@ -1777,7 +1857,7 @@ slope as collinear; rescale the dependent variable and/or regressors before fitt
 {synopt:{cmd:e(dofmethod)}}DoF adjustment tokens applied; empty with {cmd:dofadjustments(exact)}{p_end}
 {synopt:{cmd:e(dof_labels)}}labels used in the absorbed-DoF table, when posted{p_end}
 {synopt:{cmd:e(clustvar)}}cluster variable list (if clustered){p_end}
-{synopt:{cmd:e(vce)}}vcetype specified in {cmd:vce()}{p_end}
+{synopt:{cmd:e(vce)}}covariance type used by the fit, including defaults and shorthand{p_end}
 {synopt:{cmd:e(vcetype)}}title used to label Std. Err.{p_end}
 {synopt:{cmd:e(dkraay_timevar)}}tsset/xtset time variable used by {cmd:vce(dkraay)}{p_end}
 {synopt:{cmd:e(resid)}}residuals variable name (if requested){p_end}
@@ -1798,14 +1878,20 @@ slope as collinear; rescale the dependent variable and/or regressors before fitt
 {synopt:{cmd:e(thread_limit_reason)}}label of {cmd:e(thread_limit_code)}: {cmd:none}, {cmd:runtime_capacity},
 {cmd:auto_policy}, {cmd:auto_max_threads}, {cmd:openmp_unavailable}, {cmd:active_openmp_region}, or
 {cmd:auto_team_coordination}{p_end}
-{synopt:{cmd:e(gpu_backend_requested)}}requested backend from {cmd:gpubackend()} or the {cmd:XHDFE_GPU_BACKEND} environment variable, when provided;
-{cmd:cuda} for a weighted fit run on the CPU by design ({cmd:e(gpu_status_code)} = 7){p_end}
-{synopt:{cmd:e(gpu_backend)}}effective backend when {cmd:gpubackend()} is supplied,
-or when the GPU was used via {cmd:XHDFE_GPU_BACKEND}, or {cmd:cpu} when {cmd:e(gpu_status_code)} = 7; otherwise not posted{p_end}
+{synopt:{cmd:e(gpu_backend_requested)}}requested backend resolved for the fit, when provided;
+{cmd:cuda} for a documented CPU result of a CUDA request ({cmd:e(gpu_status_code)} = 7 or 9){p_end}
+{synopt:{cmd:e(gpu_backend)}}effective backend when the ado resolves a choice,
+when inherited CUDA is used, or when automatic upload dispatch falls back to CPU.
+It is {cmd:cpu} for GPU status codes 7 and 9 and may be empty for an ordinary default CPU fit{p_end}
+{synopt:{cmd:e(upload_route)}}{cmd:resident} or {cmd:conventional} when an active upload was considered for automatic dispatch{p_end}
+{synopt:{cmd:e(upload_reason)}}reason an active upload led to conventional estimation{p_end}
 {synopt:{cmd:e(gpu_status)}}GPU status label: {cmd:not_requested}, {cmd:used},
 {cmd:backend_unavailable}, {cmd:gpu_absorption_not_converged},
-{cmd:gpu_backend_failed}, {cmd:cpu_cache_or_profile_result}, or {cmd:weighted_cpu_route}{p_end}
-{synopt:{cmd:e(cuda_tail)}}label of {cmd:e(cuda_tail_code)}: {cmd:none}, {cmd:device-lsmr}, or {cmd:host-mlsmr}{p_end}
+{cmd:gpu_backend_failed}, {cmd:cpu_cache_or_profile_result}, {cmd:weighted_cpu_route},
+or {cmd:cpu_restart_after_cuda}{p_end}
+{synopt:{cmd:e(cuda_tail)}}label of {cmd:e(cuda_tail_code)}: {cmd:none}, {cmd:device-lsmr},
+{cmd:host-mlsmr}, or {cmd:host-mlsmr-restart}{p_end}
+{synopt:{cmd:e(cuda_tail_source)}}input passed to CPU MLSMR: {cmd:cuda_sweeps} or {cmd:original_data}, for the two labelled host routes{p_end}
 {synopt:{cmd:e(reduced_pcg_reason)}}reason behind {cmd:e(reduced_pcg_status)}: {cmd:none} when accepted; the
 ineligibility (e.g. {cmd:weights}, {cmd:iv}, {cmd:gpu}; {cmd:mobility_profile}, {cmd:absorption_cache} or
 {cmd:fe_structure_cache} when a profile or a cache keeps a {cmd:reducedpcgcuda()} request out) or decline (e.g.
@@ -1820,6 +1906,7 @@ ineligibility (e.g. {cmd:weights}, {cmd:iv}, {cmd:gpu}; {cmd:mobility_profile}, 
 eligible {cmd:slopesolver(auto)} fit whose trigger never fired, {cmd:not_triggered}{p_end}
 {synopt:{cmd:e(slope_solver_reason)}}reason for the outcome{p_end}
 {synopt:{cmd:e(slope_solver_tried)}}mode of the slope solver attempt made, accepted or declined, or {cmd:none}{p_end}
+{synopt:{cmd:e(saturation_basis)}}{cmd:design_df} when the fit assigns {cmd:e(saturated)} from its design degrees of freedom{p_end}
 {synopt:{cmd:e(reduced_pcg_fine_request)}}finer blocks in force for the fit: {cmd:auto} or a factor from
 {cmd:1} to {cmd:8}{p_end}
 {synopt:{cmd:e(reduced_pcg_fine_source)}}where that request came from: {cmd:option}, {cmd:global},
@@ -1839,6 +1926,8 @@ eligible {cmd:slopesolver(auto)} fit whose trigger never fired, {cmd:not_trigger
 {synopt:{cmd:e(dof_table)}}absorbed DoF table by FE dimension (if any){p_end}
 {synopt:{cmd:e(omit_reason)}}omitted-regressor codes (1=collinear with FEs, 2=other collinearity){p_end}
 {synopt:{cmd:e(cluster_diag)}}counts for each cluster combination (bitmask order){p_end}
+{synopt:{cmd:e(opt_diagnostics)}}requests, dispatch decisions and observed execution for the current fit{p_end}
+{synopt:{cmd:e(opt_tuning)}}values and sources of tuning parameters resolved during the fit{p_end}
 {synoptline}
 
 {synoptset 24 tabbed}{...}
@@ -1866,6 +1955,223 @@ GPU upload route; on other Stata builds; and with {cmd:quietdisplay(off)}. No en
 this choice.
 
 {p2colreset}{...}
+
+{marker optimisation_results}{...}
+{title:Optimisation diagnostics}
+
+{pstd}
+Successful fits with a compatible interface store a versioned snapshot of their
+optimisation decisions. The snapshot also accompanies estimates stored or saved
+through Stata.
+
+{phang2}{cmd:. matrix decisions = e(opt_diagnostics)}{p_end}
+{phang2}{cmd:. display `"`e(opt_used)'"'}{p_end}
+{phang2}{cmd:. display `"`e(opt_outcomes)'"'}{p_end}
+{phang2}{cmd:. matrix list decisions}{p_end}
+{phang2}{cmd:. display decisions[rownumb(decisions,"reduced_pcg_split"),colnumb(decisions,"used")]}{p_end}
+{phang2}{cmd:. display `"`e(opt_diagnostic_detail)'"'}{p_end}
+{phang2}{cmd:. matrix list e(opt_tuning)}{p_end}
+
+{pstd}
+Each row names an optimisation or execution path. Schema 2 reports 93 rows,
+with 86 native paths and seven Stata rows. It appends {cmd:reduced_pcg_joint_cuda}
+after the 92 rows of schema 1 and preserves the nine columns. The
+{help xhdfe##runtime_settings:runtime catalogue} has 162 definitions for
+configuring a fit. Several settings can contribute to one diagnostic row.
+The columns {cmd:request} and {cmd:source} describe the setting resolved for this fit.
+Sources are 0 built-in, 1 option, 2 Stata global, 3 process environment, and
+4 automatic dispatch. A missing request means that the path did not resolve
+the setting. Configured values remain in {cmd:e(opt_settings)}.
+
+{pstd}
+{cmd:eligible} is 0 for an ineligible path, 1 for an eligible path, 2 when
+different phases gave both answers, and -1 when the gate was not evaluated.
+{cmd:attempts} counts path entries and {cmd:rejected} counts declined or
+discarded attempts. {cmd:used} is 1 when the work contributed to a published
+result or to an acceptance check on that result, 0 when it did not contribute,
+and -1 when usage cannot be established. {cmd:effective} records the selected
+route, observed quantity or completed action where available. Some effective
+values, such as a cache write or the serial team size, apply when {cmd:used} is 0.
+
+{pstd}
+{cmd:e(opt_used)} lists the row names whose {cmd:used} value is 1.
+{cmd:e(opt_outcomes)} gives {it:row=eligible/used/reason/fallback} for each
+row, including unavailable or unverified use. Read the corresponding
+row of {cmd:e(opt_diagnostics)} for its request, origin, counts and effective
+value.
+
+{pstd}
+{cmd:e(opt_settings_mode)} reports the Stata settings mode.
+{cmd:e(opt_settings)} and {cmd:e(opt_setting_origins)} keep configured
+values and origins even if the corresponding path does not run.
+{cmd:e(opt_setting_outcomes)} names each configured key, with outcomes
+{cmd:overridden}, {cmd:not_read}, {cmd:consulted}, {cmd:used}, or
+a path-specific reason. A consulted value may have decided a threshold
+without its path being selected. See {cmd:e(opt_tuning)} for consumed
+numeric values and {cmd:e(opt_diagnostics)} for the associated path.
+
+{pstd}
+{cmd:e(opt_firststage_settings)} records the runtime snapshot and the origins
+used to configure auxiliary first-stage fits after IV estimation. A refit
+uses the original configuration even if the session or individual Stata
+globals have since changed. It leaves the original fit's named caches and
+mobility profile alone. The auxiliary fits omit the CUDA hybrid setting.
+Estimates saved before runtime snapshots were
+introduced keep their original first-stage replay behaviour.
+
+{pstd}
+{cmd:reason} codes are 0 no refusal, 1 not evaluated, 2 off, 3 ineligible,
+4 eligible without a trigger, 5 declined or discarded, 6 cached provenance,
+7 unavailable, 8 usage unverified, and 9 accepted compatibility syntax without
+an implementation. {cmd:e(opt_diagnostic_detail)} supplies the reason for
+each named row as {it:row=reason}. A refusal can be present alongside an
+accepted continuation in the same row. {cmd:fallback} codes are 0 none
+recorded, 1 baseline, 2 conventional estimator, 3 CPU, 4 CUDA, 5 coarse
+blocks, 6 full operator, 7 host controller, 8 MAP, 9 MLSMR, 10 refit, 11 cache,
+and 12 serial. An ineligible path can have a known alternative even when no
+attempt ran.
+
+{pstd}
+Method codes in {cmd:absorption_method} and {cmd:auto_method} are 0 Auto,
+1 Gauss-Seidel, 2 symmetric Gauss-Seidel, 3 Jacobi, 4 Schwarz, 5 LSMR, 6 MLSMR,
+7 Auto-MLSMR, 8 reduced PCG and 9 Krylov PCG or an accepted reduced slope solver.
+For the resident route, the
+effective codes are 0 identity, 1 group projection and 2 Schur PCG.
+{cmd:preconditioner} uses 0 identity, 1 diagonal, 2 dense Schwarz and 3 additive
+Schwarz. {cmd:acceleration} uses 1 CPU Irons-Tuck and 2 CUDA Irons-Tuck.
+{cmd:mlsmr_rhs} uses 1 batched and 2 lockstep. {cmd:cg_restart} uses 1 host
+MLSMR, 2 device LSMR and 3 device MAP. {cmd:gpu_backend} uses 0 CPU, 1 CUDA
+and 2 Metal. {cmd:cuda_tail} requests 0 off, 1 adaptive or 2 forced, with
+effective codes 1 device LSMR, 2 host MLSMR from CUDA sweeps and 3 host MLSMR
+from the original data. See {cmd:e(cuda_tail)} and {cmd:e(cuda_tail_source)}.
+
+{pstd}
+The reduced PCG request rows include {cmd:reduced_pcg}, {cmd:reduced_pcg_cuda},
+{cmd:reduced_pcg_fine}, {cmd:reduced_pcg_joint}, {cmd:reduced_pcg_split},
+and {cmd:reduced_pcg_device}. In the main row the effective value is 1 for CPU
+and 2 for CUDA. Fine uses -1 for an automatic request and 1 through 8 for a
+factor. The effective joint and split quantities count factor or operator
+applications. Device uses 1 for device control and 2 for the diagnostic
+lockstep mode. {cmd:reduced_pcg_chat_stop} gives the target when that policy
+was active. {cmd:tiled_normal} counts blocks collected by the tiled check.
+{cmd:reduced_pcg_companion} describes the optional companion stopping
+condition. {cmd:joint_probe_team}, {cmd:joint_pattern_team} and
+{cmd:joint_values_team} give the formed team for each accepted or discarded
+factor-building phase. A formed team can be observed before the factor is
+refused.
+
+{pstd}
+{cmd:auto_retry} records the bounded CPU MLSMR retry. {cmd:early_routing}
+records a handover to that retry before the primary solve finishes.
+{cmd:auto_two_fe_shape} identifies the small two-effect CPU sweep choice
+and {cmd:auto_mlsmr_full_probe} the full-data check of the sampled MLSMR
+choice. {cmd:krylov_probe} records the capped Jacobi-PCG probe before
+Schwarz. {cmd:mlsmr_difficulty_gate} records the MLSMR attempt on the same
+difficult-design route before Schwarz.
+
+{pstd}
+{cmd:reduced_pcg_cuda_residual} records CUDA recomputation of the reduced
+residual for the stopping rule. {cmd:cuda_weighted_completion} records
+device LSMR completion on eligible weighted fits. {cmd:cuda_adaptive_cg}
+records the probe that can select device CG after preliminary sweeps.
+{cmd:precision_continuation} records a refinement after the original-fit
+checks request it. {cmd:savefe_projection} records the separate projection
+that can supply published coefficients after capturing effects.
+
+{pstd}
+{cmd:slope_solver} codes are 1 off, 2 Schur, 3 network, 4 direct and 5 auto.
+{cmd:slope_scores}, {cmd:slope_csr_owner}, {cmd:slope_cg_accept} and
+{cmd:slope_fuse} describe their own accepted work. The accepted engine
+diagnostics in {cmd:e(slope_solver_*)} give further detail.
+
+{pstd}
+{cmd:absorption_cache}, {cmd:fe_structure_cache} and {cmd:mobility_profile}
+request 0 off, 1 auto, 2 read or 3 write. In the cache rows, effective 1 is
+an accepted read and effective 2 is a completed write. Cached results with
+insufficient provenance do not imply that a fresh optimisation ran.
+{cmd:fe_recovery} uses 0 MAP, 1 reuse of captured effects, 2 mixed MAP and
+3 MAP seeded by captured effects. Its request codes are 0 MAP and 1 hybrid.
+{cmd:stored_residuals} uses 1 for the fit vector and 2 for a separate
+accepted projection. {cmd:huge_pages} reports the request and outcome of the
+page advice. An accepted advice call leaves actual backing unverified.
+
+{pstd}
+{cmd:threads} reports the largest observed estimation or input-read team.
+{cmd:parallel_read} uses request -1 for host qualification, 0 for off and
+1 for on. {cmd:read_pretouch} records stores into buffers whose read was
+kept. {cmd:e(opt_diagnostic_scope)} names the conventional or resident
+route. The resident route uses {cmd:resident_route},
+{cmd:resident_geometry_cache} and {cmd:resident_sample_read}, with the
+conventional-only rows marked out of scope. An automatic upload rejection
+before the solver can be ineligible without an attempted resident fit.
+{cmd:compatibility} flags compatibility-only syntax in conventional fits.
+{cmd:e(opt_compat_ignored)} names those options.
+{cmd:omit_sample_marker} records whether {cmd:nosample} suppressed the
+publication of {cmd:e(sample)}.
+
+{pstd}
+{cmd:symmetric_sweep} refers to the reverse part of an accepted sweep.
+{cmd:jacobi_relaxation} holds the relaxation actually applied.
+{cmd:quiet_display} and {cmd:sort_preserve} describe the corresponding
+Stata dispatch. {cmd:wide_id_read}, {cmd:fused_read}, {cmd:sparse_rank},
+{cmd:packed_layout} and {cmd:absorption_input_copy} concern data preparation
+and layout. {cmd:cluster_fusion}, {cmd:cluster_shared_passes},
+{cmd:fit_stats_chunked}, {cmd:collinearity_fixed}, and {cmd:dof_observed_prefix}
+describe inference and fit-statistic computations.
+{cmd:cuda_exact_tree}, {cmd:exact_cpu_projection}, {cmd:weighted_cell_projection},
+{cmd:group_individual_direct} and {cmd:group_cuda_reference} identify the
+corresponding projection or check. {cmd:weighted_cpu_route} identifies
+weighted CUDA requests whose fit was routed to the CPU.
+
+{pstd}
+{cmd:auto_team} reports a reduction of the automatic team due to concurrent
+fits by the same user. {cmd:slope_team_indexers} reports parallel indexing
+for heterogeneous slopes. {cmd:tls_column_blocks} records column blocking
+for per-thread sums. {cmd:packed_fused} and {cmd:packed_polish} report fused
+passes and subsequent refinement sweeps in the packed layout.
+{cmd:group_fused_operator} records fused parallel regions for the
+group/individual absorption operator.
+
+{pstd}
+{cmd:mlsmr_domains} records the accepted domain count. The
+{cmd:mlsmr_full_*} and {cmd:mlsmr_reduced_*} entries of {cmd:e(opt_tuning)}
+count full and reduced factors by type. The build request is coded 0 assembled,
+1 reference or 2 legacy. The edge-order request is 0 sorted or 1 hash. The
+non-dense reduced factor request is 0 auto, 1 diagonal, 2 approximate Cholesky,
+3 incomplete Cholesky, 4 sparse LDLT or 5 another setting. The domain
+diagnostic records a refusal or fallback to diagonal when observed.
+{cmd:mlsmr_block_elimination} and {cmd:mlsmr_csr_domains} count domains
+using block elimination or CSR storage of eliminated-level connections.
+{cmd:mlsmr_parallel_schur} counts domains with observed parallel Schur
+assembly. {cmd:mlsmr_ac_arena} and {cmd:mlsmr_ac_buckets} report arena
+allocation and bucket ordering for approximate Cholesky factors.
+{cmd:mlsmr_skip_pairs} records exclusions of configured dimension pairs.
+{cmd:e(opt_mlsmr_skipped_pairs)} lists matched explicit exclusions in
+one-based fixed-effect dimension order. {cmd:mlsmr_parallel_apply} and
+{cmd:mlsmr_disjoint_apply} use the first preconditioner application on each
+nonzero right-hand side. {cmd:mlsmr_factor_products} counts the prepared
+products used by the accepted lockstep solve.
+{cmd:mlsmr_ac_dedup} counts factors with an observed degree update from
+deduplication. Bucket ordering is a condition for that update. The request
+can remain on when the update is ineligible or no duplicate requires it.
+
+{pstd}
+{cmd:multiway_input_copies} and {cmd:multiway_score_copies} report the
+copy-avoiding paths, with effective values counting materialised copies.
+{cmd:cg_handoff} uses 1 for a divergence-triggered handover or 2 for an
+iteration-cap handover. The opt-in {cmd:cuda_accuracy_retry} uses 1 for a
+residual request and 2 for a forward-accuracy request, with effective values
+1 through 3 for warm stages and 4 for a cold solve. {cmd:cuda_forward_probe}
+counts the sweeps of the probe that accompanies the published CUDA result.
+
+{pstd}
+{cmd:e(opt_tuning)} lists resolved limits and policies with their sources.
+{cmd:e(opt_tuning_keys)} maps the matrix names to the complete runtime keys.
+Redundant aliases use the same row. A setting
+whose dispatch was never evaluated can be absent from this matrix.
+The diagnostics of a particular optimisation are separate from the
+coefficient, covariance, convergence and backend diagnostics already in
+{cmd:e()}. Earlier estimates and older plug-ins may lack this schema.
 
 
 {marker contact}{...}
@@ -1909,8 +2215,8 @@ xhdfe is a reimplementation built to validate against and interoperate with prio
 {phang2}{bf:FixedEffectModels.jl} by Matthieu Gomez and collaborators (Julia) - {browse "https://github.com/FixedEffects/FixedEffectModels.jl":Github}{p_end}
 {phang2}{bf:within} by Alexander Fischer and Kristof Schroeder (Rust and Python) - {browse "https://github.com/py-econometrics/within":Github}{p_end}
 {phang2}{bf:fereg} by Johannes F. Schmieder (Stata) - {browse "https://github.com/johannes-schmieder/fereg":Github}{p_end}
-{phang2}{bf:fereg} by Leo Liu (Stata, Python and R; a different package with the same name) -
-{browse "https://github.com/leoliu0/fereg":Github}{p_end}
+{phang2}{bf:fixreg} by Leo Liu (Stata, Python and R; a different package, named {cmd:fereg} until December 2026) -
+{browse "https://github.com/leoliu0/fixreg":Github}{p_end}
 {phang2}{bf:reghdfejl} by David Roodman (Stata front end to FixedEffectModels.jl) -
 {browse "https://github.com/droodman/reghdfejl":Github}{p_end}
 
@@ -1943,7 +2249,7 @@ from Stata to David Roodman's {cmd:julia} package (Roodman 2025).{p_end}
 {pstd}
 The performance work of November 2026 (versions 2.32 to 2.34) was measured against successive releases of
 Schmieder's {cmd:fereg}, from 0.6.0 to 0.6.7, on public benchmark datasets and on large linked panels. In the
-same month we studied {cmd:fereg} by Leo Liu, a different package with the same name for Stata, Python and R,
+same month we studied Leo Liu's package, then named {cmd:fereg} and now {cmd:fixreg}, for Stata, Python and R,
 whose solver, in its author's words, "eliminates the largest fixed effect exactly and solves the remaining
 system with a preconditioned conjugate-gradient method on cell-compressed sufficient statistics". We compared
 it with xhdfe's reduced-system tier on a large panel. The comparison informed version 2.34.2's
@@ -1965,7 +2271,7 @@ graph-preconditioned route are those that Fischer and Schroeder take from the La
 Comparison packages, current releases checked at their sources on 21 November 2026: {cmd:reghdfe} 6.14.1
 (8 July 2026), {cmd:fixest} 0.14.2 (CRAN, 26 June 2026), {cmd:pyfixest} 0.70.0 (8 November 2026),
 {cmd:FixedEffectModels.jl} 2.2.1 (16 November 2026), {cmd:fereg} by Schmieder 0.6.7 (20 November 2026) and
-{cmd:fereg} by Liu 0.5.0 (21 November 2026). {cmd:reghdfejl} was benchmarked at 1.1.9, its GitHub release of
+{cmd:fereg} by Liu 0.5.0 (21 November 2026), since renamed {cmd:fixreg}. {cmd:reghdfejl} was benchmarked at 1.1.9, its GitHub release of
 12 October 2026.{p_end}
 
 {pstd}
@@ -1990,7 +2296,7 @@ Selected references for high-dimensional fixed effects and related software incl
 
 {phang}
 Portela, Miguel, and Tiago Tavares. 2026. "{cmd:xhdfe}: High-dimensional fixed effects
-regression via a C++ backend." Version 2.41.0.
+regression via a C++ backend." Version 2.42.0.
 {browse "https://github.com/reisportela/xhdfe-xfe":https://github.com/reisportela/xhdfe-xfe}.{p_end}
 
 {phang}
@@ -2084,8 +2390,9 @@ Software:
 {browse "https://github.com/johannes-schmieder/fereg":https://github.com/johannes-schmieder/fereg}.{p_end}
 
 {phang}
-Liu, Leo. "{cmd:fereg}: Fast high-dimensional fixed-effects regressions for Stata, Python and R, on one
-Rust core." {browse "https://github.com/leoliu0/fereg":https://github.com/leoliu0/fereg}.{p_end}
+Liu, Leo. "{cmd:fixreg}: Fast high-dimensional fixed-effects regressions for Stata, Python and R, on one
+Rust core." Named {cmd:fereg} until December 2026.
+{browse "https://github.com/leoliu0/fixreg":https://github.com/leoliu0/fixreg}.{p_end}
 
 {phang}
 Roodman, David. "{cmd:reghdfejl}: High-dimensional fixed-effect estimation in Stata using Julia."

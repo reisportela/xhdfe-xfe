@@ -1,4 +1,4 @@
-v 2.41.0
+v 2.42.0
 d xhdfe: High-dimensional fixed effects regression via a C++ plugin
 d
 d Online Stata package with a platform-specific plugin selected by Stata g lines.
@@ -6,6 +6,7 @@ d The installed runtime plugin is always named xhdfe.plugin.
 d Use net get xhdfe to copy the example do-files to your working directory.
 d Optional Stata frame upload uses CUDA SM90 on Linux x86-64.
 f xhdfe.ado
+f _xhdfe_optsettings.ado
 f xhdfe_p.ado
 f xhdfe_estat.ado
 f xhdfe.sthlp

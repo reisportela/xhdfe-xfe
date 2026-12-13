@@ -1,7 +1,7 @@
-*! version 2.41.0 08dec2026
+*! version 2.42.0 13dec2026
 program define xhdfeupload, rclass
     version 16.0
-    syntax [varlist(numeric default=none)] [, CLEAR STATUS]
+    syntax [varlist(numeric default=none)] [, CLEAR STATUS OPTSETTINGS(string asis)]
 
     if (("`clear'" != "") + ("`status'" != "") + ("`varlist'" != "") > 1) {
         di as err "Use xhdfeupload varlist to capture, xhdfeupload to inspect, or xhdfeupload, clear to release"
@@ -13,6 +13,9 @@ program define xhdfeupload, rclass
         exit 198
     }
     if ("`varlist'" != "" & _N == 0) error 2000
+    if ("`varlist'" != "" & `"`optsettings'$XHDFE_OPTSETTINGS"' != "") {
+        _xhdfe_optsettings `"`optsettings'"'
+    }
 
     local upload_backend cpu
     local upload_reader none
@@ -44,7 +47,7 @@ program define xhdfeupload, rclass
         local upload_parallel_threads 1
         if ("`varlist'" != "" & c(os) == "Unix" & c(machine_type) == "PC (64-bit x86-64)" & ///
             c(edition_real) == "MP" & c(stata_version) == 19.5 & c(born_date) == "04 Nov 2026" & ///
-            "`: environment XHDFE_PARALLEL_READ'" != "0" & c(processors) > 1) {
+            "`rt_parallel_read'" != "0" & c(processors) > 1) {
             local upload_parallel_threads = c(processors)
             foreach name of local varlist {
                 capture local is_alias : isalias `name'

@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.0.0  08dec2026}{...}
+{* *! version 1.0.0  13dec2026}{...}
 {vieweralsosee "xhdfegelbach" "help xhdfegelbach"}{...}
 {vieweralsosee "xhdfegelbachbootstrap" "help xhdfegelbachbootstrap"}{...}
 {vieweralsosee "xhdfegelbachetable" "help xhdfegelbachetable"}{...}
@@ -9,7 +9,7 @@
 {p2col :{cmd:xhdfegelbachcoefplot} {hline 2}}Identity-preserving Gelbach waterfall{p_end}
 {p2colreset}{...}
 
-{pstd}{bf:Version 1.0.0 (08dec2026), distributed with xhdfegelbach 1.6.2.}{p_end}
+{pstd}{bf:Version 1.0.0 (13dec2026), distributed with xhdfegelbach 1.6.2.}{p_end}
 
 
 {title:Syntax}
@@ -72,11 +72,15 @@ after each decomposition. This command returns no stored results.{p_end}
 
 {title:Example}
 
-{pstd}Follow the {help xhdfe_examples##gelbach:public NLS wage example}
-to fit the decomposition, report a table and draw the waterfall.
-To select and relabel an observed component, run this after the fit:{p_end}
-{phang2}{cmd:. xhdfegelbachcoefplot, focal(tenure) keep("experience")}
-{cmd:labels("experience = Experience") name(tenure_movement)}{p_end}
+{pstd}Fit a decomposition using the public automobile dataset and plot
+the movement in the weight coefficient. The filtered contribution is
+pooled by default.{p_end}
+{phang2}{cmd:. sysuse auto, clear}{p_end}
+{phang2}{cmd:. xhdfegelbach price, x1(weight) x2groups("size = length : efficiency = mpg")}{p_end}
+{phang2}{cmd:. xhdfegelbachcoefplot, focal(weight) keep("efficiency")}
+{cmd:labels("efficiency = Fuel economy") name(weight_movement)}{p_end}
+{pstd}See the {help xhdfe_examples##gelbach:NLS wage example} for a table
+and a graph from the same fit.{p_end}
 
 {title:Also see}
 
