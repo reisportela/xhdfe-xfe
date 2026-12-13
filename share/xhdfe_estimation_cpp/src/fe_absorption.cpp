@@ -10695,9 +10695,11 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
             else opt::reject(OptFeature::Acceleration, result.cg_restart_required ? "cg_breakdown" : "non_convergence");
         } else opt::gate(OptFeature::Acceleration, false, "design");
     }
+#ifdef HDFE_USE_OPENMP
     if (opt::current && result.converged && (*opt::current)[OptFeature::TlsBlocks].attempts) {
         opt::accept(OptFeature::TlsBlocks, kTlsColumnBlock);
     }
+#endif
 
     const auto polish_t0 = std::chrono::steady_clock::now();
     if (result.converged && !sweep_order.empty()) {
