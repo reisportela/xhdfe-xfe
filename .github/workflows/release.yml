@@ -983,6 +983,7 @@ jobs:
             stata/xhdfe_examples.sthlp
             stata/xhdfe_example_cluster.do stata/xhdfe_example_partial_out.do
             stata/xhdfe_p.ado stata/xhdfe_estat.ado
+            stata/_xhdfe_optsettings.ado
             stata/xhdfeakm.ado stata/xhdfeakm.sthlp
             stata/xhdfeconnected.ado stata/xhdfeconnected.sthlp
             stata/xhdfegelbach.ado stata/xhdfegelbach.sthlp
@@ -1254,6 +1255,62 @@ jobs:
             "$OFFLINE_STAGE/third_party/licenses/"
           cp dl/xhdfe.plugin.linux-cpu "$OFFLINE_STAGE/stata/xhdfe.plugin"
           cp dl/xfepout.plugin.linux-cpu "$OFFLINE_STAGE/stata/xfepout.plugin"
+          python3 - "$OFFLINE_STAGE/stata" <<'PY'
+          import re
+          import stat
+          import sys
+          from pathlib import Path
+
+          stata = Path(sys.argv[1])
+          if stata.is_symlink() or not stata.is_dir():
+              raise SystemExit(f"Invalid offline Stata directory: {stata}")
+          optional = {
+              "xhdfe_rgpu_binding_abi1.plugin",
+              "xhdfe_rgpu_binding_abi2.plugin",
+              "xhdfe_rgpu_absorb_sm90_v2.so",
+          }
+
+          def usable(path):
+              try:
+                  info = path.lstat()
+              except FileNotFoundError:
+                  return False
+              if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+                  raise SystemExit(f"Expected a non-empty regular file: {path}")
+              with path.open("rb") as stream:
+                  if not stream.read(1):
+                      raise SystemExit(f"Cannot read offline Stata file: {path}")
+              return True
+
+          changes = []
+          for package in ("xhdfe.pkg", "xfepout.pkg"):
+              descriptor = stata / package
+              if not usable(descriptor):
+                  raise SystemExit(f"Missing offline Stata descriptor: {descriptor}")
+              original = descriptor.read_bytes()
+              kept = []
+              members = set()
+              for line in original.splitlines(keepends=True):
+                  fields = line.split()
+                  if fields and fields[0] in (b"f", b"F"):
+                      if (len(fields) != 2 or not re.fullmatch(rb"[A-Za-z0-9_.+-]+", fields[1])
+                              or fields[1] in (b".", b"..")):
+                          raise SystemExit(f"{package}: invalid offline Stata file directive")
+                      name = fields[1].decode("ascii")
+                      if not usable(stata / name):
+                          if name in optional:
+                              continue
+                          raise SystemExit(f"{package}: missing offline Stata member {name}")
+                      members.add(name)
+                  kept.append(line)
+              if package == "xhdfe.pkg" and "_xhdfe_optsettings.ado" not in members:
+                  raise SystemExit("xhdfe.pkg: _xhdfe_optsettings.ado is not an installable member")
+              revised = b"".join(kept)
+              if revised != original:
+                  changes.append((descriptor, revised))
+          for descriptor, revised in changes:
+              descriptor.write_bytes(revised)
+          PY
           cat > "$OFFLINE_STAGE/OFFLINE_ARTIFACT_SCOPE.md" <<'EOF'
           # Offline artifact scope
 
@@ -1262,6 +1319,10 @@ jobs:
           scripts, package metadata, validation programs, and vendored third-party
           inputs required by the documented offline build paths. It also contains
           the release Python wheel/source distribution and R source package.
+
+          The installable `stata/xhdfe.pkg` includes optional Linux resident binary
+          entries only when their files are present. The source descriptor under
+          `share/xhdfe_estimation_cpp/stata/` retains its original entries.
 
           `stata/xhdfe.plugin` and `stata/xfepout.plugin` are portable Linux CPU/OpenMP
           defaults. `prebuilt/` also contains the exact Linux CUDA fatbins,

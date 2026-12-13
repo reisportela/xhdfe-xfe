@@ -7,16 +7,21 @@
 *   (relative L2), asserted <= 1e-8 when the completion ran on the host. The driver
 *   sets XHDFE_MLSMR_TRACE=1, so the stderr log shows which host Krylov solver
 *   recomputed the stored residuals (R6 observation, recorded by the driver).
+* Modes provenance-warm and provenance-cold each fit cov240k once and replay it.
+*   Start fresh Stata processes with XHDFE_CUDA_TAIL_HANDOVER=force and
+*   XHDFE_GI_LSMR_TRACE=1. In the cold mode, set XHDFE_TEST_CUDA_CG_BREAKDOWN=1
+*   and leave XHDFE_CUDA_REGHDFE_CG enabled so the initial CG stage breaks down
+*   before its first step. Both modes use the MP80 oracle and request CUDA.
 * F2-B, mode restart (the driver passes the public pf_difficult_10m_3fe parquet as the
 *   fixture and "-" as the oracle): CPU and CUDA Comparable fits at tolerance 1e-10.
 *   On CUDA the sweeps hand over to the conjugate-gradient stage, which either converges
 *   or stops; after a stop the fit restarts cold from the original data and the restart
 *   is handed to the CPU MLSMR. The route is not deterministic, so (round 2) up to five
-*   CUDA fits run, stopping at the first restart. Every fit: converged and certified, real
-*   GPU use (gpu_used 1, gpu_backend cuda, gpu_status used), the same sample, b and V
+*   CUDA fits run, stopping at the first restart. Every fit: converged and certified,
+*   backend diagnostics matching the accepted projection, the same sample, b and V
 *   within the CUDA floors of the CPU fit, residuals() against those of the CPU fit
 *   (relative L2 over the estimation sample) computed and printed with its route. A
-*   restart: also e(cuda_tail) host-mlsmr (2), method 6, and the residuals asserted
+*   restart: e(cuda_tail) host-mlsmr-restart (3), method 6, and the residuals asserted
 *   <= 1e-8 (a bound of this harness: the host route reproduces the CPU route). A
 *   conjugate-gradient stage that converged (a device route): e(cuda_tail) none, method
 *   1, and the residuals recorded without PASS/FAIL, labelled
@@ -32,7 +37,83 @@ adopath ++ "`package'"
 discard
 findfile xhdfe.ado
 assert "`r(fn)'" == "`package'/xhdfe.ado"
-assert inlist("`mode'", "default", "force", "restart")
+assert inlist("`mode'", "default", "force", "restart", "provenance-warm", "provenance-cold")
+program define cuda_tail_legacy_result, eclass
+    ereturn local cuda_tail_source ""
+    ereturn scalar cuda_tail_code = 2
+    ereturn local cuda_tail host-mlsmr
+    ereturn scalar gpu_status_code = 1
+    ereturn local gpu_status used
+    ereturn scalar gpu_used = 1
+    ereturn local gpu_backend cuda
+    ereturn scalar gpu_absorption_converged = 1
+    ereturn scalar gpu_absorption_iterations = e(iterations)
+end
+
+if inlist("`mode'", "provenance-warm", "provenance-cold") {
+    set linesize 255
+    use "`fixture'", clear
+    do "`oracle'"
+    local criterion auto
+    if "`mode'" == "provenance-cold" local criterion reghdfe
+    quietly xhdfe y x1 x2 x3 x4, absorb(worker firm year) vce(cluster worker) ///
+        tolerance(1e-8) tolerancemode(reghdfe-comparable) convergence(`criterion') ///
+        absorptioncachemode(off) reducedpcg(off) numthreads(1) gpubackend(cuda)
+    assert e(N) == 240000
+    quietly count if e(sample)
+    assert r(N) == 240000
+    assert e(converged) == 1 & e(precision_certified) == 1
+    assert e(absorption_method_used) == 6
+    assert e(gpu_attempted) == 1 & "`e(gpu_backend_requested)'" == "cuda"
+    assert e(gpu_absorption_iterations) > 0 & e(gpu_absorption_iterations) < e(iterations)
+    assert e(iterations) <= 100000
+    if "`mode'" == "provenance-cold" {
+        assert e(gpu_used) == 0 & e(gpu_status_code) == 9 & e(gpu_absorption_converged) == 0
+        assert "`e(gpu_backend)'" == "cpu" & "`e(gpu_status)'" == "cpu_restart_after_cuda"
+        assert e(cuda_tail_code) == 3 & "`e(cuda_tail)'" == "host-mlsmr-restart"
+        assert "`e(cuda_tail_source)'" == "original_data"
+    }
+    else {
+        assert e(gpu_used) == 1 & e(gpu_status_code) == 1 & e(gpu_absorption_converged) == 1
+        assert "`e(gpu_backend)'" == "cuda" & "`e(gpu_status)'" == "used"
+        assert e(cuda_tail_code) == 2 & "`e(cuda_tail)'" == "host-mlsmr"
+        assert "`e(cuda_tail_source)'" == "cuda_sweeps"
+    }
+    mata: st_numscalar("db", max(abs(st_matrix("e(b)")-st_matrix("oracle_b")) :/ rowmax((J(5,1,1),abs(st_matrix("oracle_b")')))'))
+    mata: st_numscalar("dv", max(abs(st_matrix("e(V)")-st_matrix("oracle_V")) :/ sqrt(diagonal(st_matrix("oracle_V"))*diagonal(st_matrix("oracle_V"))')))
+    assert db <= 1e-9 & dv <= 1e-8
+    display "CUDA_TAIL_PROVENANCE mode=`mode' status=`e(gpu_status)' tail=`e(cuda_tail)'" ///
+        " backend=`e(gpu_backend)' iterations=" %9.0g e(iterations) ///
+        " cuda_iterations=" %9.0g e(gpu_absorption_iterations) ///
+        " host_iterations=" %9.0g (e(iterations) - e(gpu_absorption_iterations)) ///
+        " b=" %21.14e db " V=" %21.14e dv
+    matrix fitted_b = e(b)
+    matrix fitted_V = e(V)
+    local fitted_gpu_status "`e(gpu_status)'"
+    local fitted_tail "`e(cuda_tail)'"
+    local fitted_source "`e(cuda_tail_source)'"
+    tempfile current_fit legacy_fit
+    quietly estimates save "`current_fit'"
+    quietly estimates use "`current_fit'"
+    display "CUDA_TAIL_CURRENT_REPLAY_BEGIN `mode'"
+    xhdfe
+    assert mreldif(fitted_b, e(b)) == 0 & mreldif(fitted_V, e(V)) == 0
+    assert "`e(gpu_status)'" == "`fitted_gpu_status'" & "`e(cuda_tail)'" == "`fitted_tail'"
+    assert "`e(cuda_tail_source)'" == "`fitted_source'"
+    display "CUDA_TAIL_CURRENT_REPLAY_END `mode'"
+
+    quietly cuda_tail_legacy_result
+    quietly estimates save "`legacy_fit'"
+    quietly estimates use "`legacy_fit'"
+    display "CUDA_TAIL_LEGACY_REPLAY_BEGIN `mode'"
+    xhdfe
+    assert "`e(cuda_tail)'" == "host-mlsmr" & "`e(cuda_tail_source)'" == ""
+    assert e(gpu_used) == 1 & e(gpu_absorption_iterations) == e(iterations)
+    assert mreldif(fitted_b, e(b)) == 0 & mreldif(fitted_V, e(V)) == 0
+    display "CUDA_TAIL_LEGACY_REPLAY_END `mode'"
+    display "CUDA_TAIL_HANDOVER_STATA_PASS `mode'"
+    exit
+}
 if "`mode'" == "restart" {
     quietly pq use using "`fixture'", clear
     local xs x1 x2 x3 x4 x5 x6 x7 x8 x9 x10
@@ -58,9 +139,7 @@ if "`mode'" == "restart" {
         assert e(N) == `cpu_N'
         assert e(converged) == 1
         assert e(precision_certified) == 1
-        assert e(gpu_used) == 1
-        assert "`e(gpu_backend)'" == "cuda"
-        assert "`e(gpu_status)'" == "used"
+        assert e(gpu_attempted) == 1
         assert e(iterations) > 0 & e(iterations) <= 100000
         quietly count if e(sample) != cpu_sample
         assert r(N) == 0
@@ -69,7 +148,7 @@ if "`mode'" == "restart" {
         quietly count if cpu_sample & (missing(r_cuda) | missing(r_cpu))
         assert r(N) == 0
         mata: st_numscalar("dr", norm(st_data(., "r_cuda", "cpu_sample") - st_data(., "r_cpu", "cpu_sample")) / norm(st_data(., "r_cpu", "cpu_sample")))
-        if e(cuda_tail_code) == 2 {
+        if e(cuda_tail_code) == 3 {
             local route restart
         }
         else if e(cuda_tail_code) == 0 & e(absorption_method_used) == 1 {
@@ -86,13 +165,17 @@ if "`mode'" == "restart" {
         assert inlist("`route'", "restart", "cg_converged")
         drop r_cuda
         if "`route'" == "restart" {
-            assert "`e(cuda_tail)'" == "host-mlsmr"
+            assert "`e(cuda_tail)'" == "host-mlsmr-restart"
+            assert e(gpu_used) == 0 & e(gpu_status_code) == 9 & e(gpu_absorption_converged) == 0
+            assert "`e(gpu_backend)'" == "cpu" & "`e(gpu_status)'" == "cpu_restart_after_cuda"
+            assert e(gpu_absorption_iterations) > 0 & e(gpu_absorption_iterations) < e(iterations)
             assert e(absorption_method_used) == 6
             assert dr <= 1e-8
             local restarted = 1
             continue, break
         }
         assert "`e(cuda_tail)'" == "none"
+        assert e(gpu_used) == 1 & "`e(gpu_backend)'" == "cuda" & "`e(gpu_status)'" == "used"
         display "DEVICE_ROUTE_UNGRADED_RESIDUALS attempt=`a' route=`route' rel=" %21.14e dr
     }
     if `restarted' {

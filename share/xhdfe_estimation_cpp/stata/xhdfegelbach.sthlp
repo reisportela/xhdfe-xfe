@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.6.2  08dec2026}{...}
+{* *! version 1.6.2  13dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xhdfeakm" "help xhdfeakm"}{...}
 {vieweralsosee "xhdfegelbachbootstrap" "help xhdfegelbachbootstrap"}{...}
@@ -12,8 +12,8 @@
 {p2colreset}{...}
 
 {pstd}
-{bf:Version 1.6.2 (08dec2026), distributed with shared package}
-{bf:2.41.0.20261208.} The shared package includes common HDFE, selectable connectivity
+{bf:Version 1.6.2 (13dec2026), distributed with shared package}
+{bf:2.42.0.20261213.} The shared package includes common HDFE, selectable connectivity
 diagnostics, retained-sample provenance, conservative inference gates, and the
 bootstrap/table/waterfall companion commands.{p_end}
 
@@ -417,10 +417,8 @@ that actually processed useful work.
 
 {phang}{opt gpu} requests the CUDA backend for the full HDFE specification.
 The exact MLSMR fixed-effect recovery and the Gelbach covariance algebra stay
-on CPU; this hybrid split preserves the certified FE normalization while
-accelerating the absorption phase that benefits from the GPU. If CUDA is not
-compiled, unavailable, fails, or does not converge, the existing xhdfe
-fallback rules preserve the CPU result. Inspect {cmd:r(gpu_used)} and
+on CPU. The estimator can use the CPU when CUDA is unavailable, when its
+projection fails, or when a certified CPU restart is needed. Inspect {cmd:r(gpu_used)} and
 {cmd:r(gpu_status)} to identify the backend used. With {cmd:weightedcpuroute(on)}, an eligible weighted
 full model with two or more absorbed effects is fitted on the CPU and
 reports {cmd:r(gpu_status)} = {cmd:weighted_cpu_route} (see
@@ -720,14 +718,16 @@ layer emits a note or warning.{p_end}
 observed base/auxiliary/covariance team/workers; the worker-field name is shortened
 for Stata's identifier limit{p_end}
 {synopt:{cmd:r(gpu_requested)}}1 when CUDA was requested by {opt gpu} or the active backend selector{p_end}
-{synopt:{cmd:r(gpu_used)}}1 only if CUDA was actually used{p_end}
+{synopt:{cmd:r(gpu_used)}}1 when CUDA contributes to the accepted projection{p_end}
 {synopt:{cmd:r(gpu_status_code)}}0 not requested; 1 used; 2 unavailable; 3 not converged; 4 failed; 5 CPU cache; 6 not applicable;
-7 weighted full-model fit run on the CPU by design (see {help xhdfe##gpu_weighted_cpu_route:weighted fits on CUDA}){p_end}
+7 weighted full-model fit on CPU by design (see {help xhdfe##gpu_weighted_cpu_route:weighted fits on CUDA});
+9 certified CPU restart from the original data after a CUDA attempt{p_end}
 {synopt:{cmd:r(gpu_attempted)}}1 if GPU absorption was attempted{p_end}
 {synopt:{cmd:r(gpu_absorption_converged)}}1 if attempted GPU absorption converged{p_end}
 {synopt:{cmd:r(gpu_absorption_iterations)}}iterations of attempted GPU absorption{p_end}
 {synopt:{cmd:r(cuda_tail_code)}}CUDA completion of the full-model fit: 0 none, 1 GPU LSMR,
-2 CPU MLSMR after the GPU sweeps (see {help xhdfe}){p_end}
+2 CPU MLSMR from the CUDA sweeps, or 3 CPU MLSMR restarted from the original data
+(see {help xhdfe##opt_gpu:backend selection}){p_end}
 
 {p2col 5 20 24 2: Macros}{p_end}
 {synopt:{cmd:r(vce)}}the variance estimator used{p_end}
@@ -770,8 +770,10 @@ or {cmd:not_certified_with_common_fes}{p_end}
 {synopt:{cmd:r(mobility_component_scope)}}historical FE-pair scope, added-FE-pair scope with common FEs, or {cmd:not_applicable}{p_end}
 {synopt:{cmd:r(gpu_backend)}}effective backend, {cmd:cuda} or {cmd:cpu}{p_end}
 {synopt:{cmd:r(gpu_status)}}{cmd:not_requested}, {cmd:used}, {cmd:unavailable},
-{cmd:not_converged}, {cmd:failed}, {cmd:cpu_cache}, {cmd:not_applicable}, or {cmd:weighted_cpu_route}{p_end}
-{synopt:{cmd:r(cuda_tail)}}label of {cmd:r(cuda_tail_code)}: {cmd:none}, {cmd:device-lsmr}, or {cmd:host-mlsmr}{p_end}
+{cmd:not_converged}, {cmd:failed}, {cmd:cpu_cache}, {cmd:not_applicable}, {cmd:weighted_cpu_route},
+or {cmd:cpu_restart_after_cuda}{p_end}
+{synopt:{cmd:r(cuda_tail)}}label of {cmd:r(cuda_tail_code)}: {cmd:none}, {cmd:device-lsmr},
+{cmd:host-mlsmr}, or {cmd:host-mlsmr-restart}{p_end}
 {synopt:{cmd:r(thread_limit_reason)}}label of {cmd:r(thread_limit_code)}{p_end}
 {synopt:{cmd:r(regular_inference_status)}}group-major status words, X1 rows then intercept within each observed block{p_end}
 {synopt:{cmd:r(regular_inference_status_order)}}ordering description for the status words{p_end}

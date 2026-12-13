@@ -46,13 +46,16 @@
 #' @param absorbed_targets Optional X1 column names, one-based indices, or a
 #'   length-p logical mask. Activates the distinct absorbed-target allocation
 #'   estimand. Every declared target must be fully absorbed by \code{fes}; its
-#'   full-model coefficient is imposed at zero, not estimated.
+#'   full-model coefficient is imposed at zero and recorded as
+#'   \code{"imposed_zero"} in \code{b_full_status}.
 #' @param focal Optional X1 column names, one-based indices, or a length-p
 #'   logical mask used only to select focal rows for reporting. Every X1
 #'   column remains in both specifications, so common controls can be included
 #'   in \code{x1} without crowding the empirical table.
 #' @param weighted_cpu_route Logical scalar, default \code{FALSE}. With
-#'   \code{TRUE}, request CPU for eligible weighted CUDA fits. Bootstrap
+#'   \code{TRUE}, request CPU for eligible weighted CUDA fits. The routed
+#'   fit reports GPU status 7. When FE recovery requires a full refit, the
+#'   diagnostics report that refit, which can have status 0. Bootstrap
 #'   callers can pass this argument through \code{...}.
 #' @param gpu Logical scalar. With \code{TRUE}, request CUDA for the
 #'   full-model FE-absorption phase. The decomposition and covariance
@@ -288,44 +291,24 @@
 #'
 #' @examples
 #' \dontrun{
-#' # target and controls common to base and full; report only target
+#' library(xhdfe)
+#' data <- utils::read.csv(paste0(
+#'   "https://raw.githubusercontent.com/statsmodels/statsmodels/main/",
+#'   "statsmodels/datasets/grunfeld/grunfeld.csv"
+#' ))
 #' fit <- xhdfe_gelbach(
-#'   y = dat$lwage,
-#'   x1 = cbind(target = dat$female, age = dat$age),
-#'   x2_groups = list(
-#'     human_capital = cbind(dat$educ, dat$educ_sq),
-#'     job = cbind(dat$tenure, dat$experience)
-#'   ),
-#'   common_fes = list(year = dat$year),
-#'   fes = list(firm = dat$firm, occupation = dat$occupation),
-#'   vce = "cluster", cluster = dat$worker,
-#'   focal = "target"
+#'   data$invest, data["value"],
+#'   x2_groups = list(capital = data["capital"]),
+#'   common_fes = list(year = data$year), fes = list(firm = data$firm),
+#'   vce = "cluster", cluster = data$firm, focal = "value"
 #' )
 #' rows <- xhdfe_gelbach_tidy(fit, share = "movement")
-#' observed <- xhdfe_gelbach_contrast(
-#'   fit, focal = "target", groups = c("human_capital", "job")
-#' )
-#'
-#' # distinct constrained estimand: target is invariant within worker
-#' absorbed <- xhdfe_gelbach(
-#'   y = dat$lwage,
-#'   x1 = cbind(target = dat$female, age = dat$age),
-#'   x2_groups = list(job = cbind(dat$tenure, dat$experience)),
-#'   fes = list(worker = dat$worker, firm = dat$firm),
-#'   vce = "cluster", cluster = dat$worker,
-#'   absorbed_targets = "target", focal = "target"
-#' )
-#' stopifnot(absorbed$b_full_status[["target"]] == "imposed_zero")
-#'
-#' # fail closed unless the retained worker-firm split is identified
-#' strict <- xhdfe_gelbach(
-#'   y = dat$lwage, x1 = dat$education,
-#'   x2_groups = list(job = cbind(dat$tenure, dat$experience)),
-#'   fes = list(worker = dat$worker, firm = dat$firm),
-#'   connected = "require",
-#'   connectivity_fes = c("worker", "firm")
-#' )
+#' capital_movement <- xhdfe_gelbach_contrast(fit, focal = "value", groups = "capital")
+#' cat(xhdfe_gelbach_etable(fit, focal = "value", format = "markdown"))
+#' waterfall <- xhdfe_gelbach_waterfall_data(fit, focal = "value")
 #' }
+#' @seealso \code{\link{xhdfe_examples}} for decomposition, absorbed targets,
+#'   contrasts, tables and waterfall data on a public panel.
 #' @export
 xhdfe_gelbach <- function(y, x1, x2_groups = NULL, fes = NULL,
                           vce = "unadjusted", cluster = NULL,
@@ -933,10 +916,20 @@ print.xhdfe_gelbach <- function(x, digits = 6, ...) {
     cat("FE X1-row split: single_fe_dimension\n")
   }
   if (isTRUE(x$gpu_requested)) {
-    cat(sprintf("GPU absorption: %s (backend=%s, used=%s, iterations=%d)\n",
-                x$gpu_status, x$gpu_backend,
-                if (isTRUE(x$gpu_used)) "yes" else "no",
-                x$gpu_absorption_iterations))
+    if (legacy_cuda_tail(x)) {
+      cat("GPU absorption: CUDA was attempted. The source of the accepted MLSMR input is unavailable in this stored result.\n")
+    } else {
+      backend <- x$gpu_backend
+      if (identical(x$gpu_status, "cpu_restart_after_cuda")) {
+        backend <- "cpu (MLSMR restart from the original data)"
+      } else if (identical(x$cuda_tail_source, "cuda_sweeps")) {
+        backend <- "cuda with CPU MLSMR"
+      }
+      cat(sprintf("GPU absorption: %s (backend=%s, used=%s, iterations=%d)\n",
+                  x$gpu_status, backend,
+                  if (isTRUE(x$gpu_used)) "yes" else "no",
+                  x$gpu_absorption_iterations))
+    }
   }
   p <- length(x$b_base)
   selected <- if (isTRUE(x$focal_selection_explicit)) {
@@ -1155,11 +1148,12 @@ print.xhdfe_gelbach <- function(x, digits = 6, ...) {
 #' reporting identities and do not re-estimate either model.
 #' @examples
 #' \dontrun{
+#' # Use fit from the Gelbach decomposition block in ?xhdfe_examples.
 #' rows <- xhdfe_gelbach_tidy(
-#'   fit, focal = "target", include_total = TRUE,
+#'   fit, focal = "value", include_total = TRUE,
 #'   include_full = TRUE, conf_level = 0.95, share = "movement"
 #' )
-#' subset(rows, coefficient == "target")
+#' subset(rows, coefficient == "value")
 #' }
 #' @export
 xhdfe_gelbach_tidy <- function(x, focal = NULL, include_intercept = FALSE,
@@ -1437,14 +1431,15 @@ xhdfe_gelbach_tidy <- function(x, focal = NULL, include_intercept = FALSE,
 #'   preserves the conditional-FE inference qualification.
 #' @examples
 #' \dontrun{
+#' # Use fit from the Gelbach decomposition block in ?xhdfe_examples.
 #' # Sum two components with unit weights
 #' xhdfe_gelbach_contrast(
-#'   fit, focal = "target", groups = c("human_capital", "job")
+#'   fit, focal = "value", groups = c("capital", "firm")
 #' )
 #'
 #' # Difference between two components
 #' xhdfe_gelbach_contrast(
-#'   fit, focal = "target", groups = c(human_capital = 1, job = -1)
+#'   fit, focal = "value", groups = c(capital = 1, firm = -1)
 #' )
 #' }
 #' @export

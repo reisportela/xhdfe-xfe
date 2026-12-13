@@ -14,6 +14,7 @@
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <locale>
 #include <limits>
 #include <memory>
 #include <new>
@@ -34,6 +35,8 @@
 #include "hdfe/ieee_bits.hpp"
 #include "hdfe/parallel_work_observer.hpp"
 #include "fe_absorption_cuda.hpp"
+#include "fit_optimisation_log.hpp"
+#include "network_device.hpp"
 #include "xhdfe_stata_buildinfo.hpp"
 #include "xhdfe_wide_id_rank.hpp"
 
@@ -50,6 +53,11 @@
 #endif
 
 namespace {
+
+namespace opt = hdfe::detail::optimisation;
+using OptFeature = opt::Feature;
+using hdfe::detail::runtime_cached;
+using hdfe::detail::runtime_value;
 
 using hdfe::AbsorptionMethod;
 using hdfe::ConvergenceCriterion;
@@ -139,74 +147,11 @@ hdfe::detail::GpuBackend parse_gpu_backend_override(
     return hdfe::detail::GpuBackend::Cpu;
 }
 
-void set_env_value(const std::string& key, const std::string& value) {
-#ifdef _WIN32
-    if (_putenv_s(key.c_str(), value.c_str()) != 0) {
-        throw_with_prefix("xhdfe plugin: ", "failed to set environment variable " + key);
-    }
-#else
-    if (setenv(key.c_str(), value.c_str(), 1) != 0) {
-        throw_with_prefix("xhdfe plugin: ", "failed to set environment variable " + key);
-    }
-#endif
-}
-
-void unset_env_value(const std::string& key) {
-#ifdef _WIN32
-    if (_putenv_s(key.c_str(), "") != 0) {
-        throw_with_prefix("xhdfe plugin: ", "failed to unset environment variable " + key);
-    }
-#else
-    if (unsetenv(key.c_str()) != 0) {
-        throw_with_prefix("xhdfe plugin: ", "failed to unset environment variable " + key);
-    }
-#endif
-}
-
-struct ScopedEnvVar {
-    std::string key;
-    std::optional<std::string> previous;
-    bool active = false;
-
-    ScopedEnvVar() = default;
-    ScopedEnvVar(const std::string& key_in, const std::string& value)
-        : key(key_in) {
-        const char* prev = std::getenv(key.c_str());
-        if (prev) {
-            previous = std::string(prev);
-        }
-        set_env_value(key, value);
-        active = true;
-    }
-
-    ~ScopedEnvVar() noexcept {
-        if (!active) {
-            return;
-        }
-        try {
-            if (previous.has_value()) {
-                set_env_value(key, *previous);
-            } else {
-                unset_env_value(key);
-            }
-        } catch (...) {
-            // Avoid throwing from destructor.
-        }
-    }
-};
-
 bool plugin_savefe_profile_enabled() {
-    static int cached = -1;
-    if (cached >= 0) {
-        return cached == 1;
-    }
-    const char* raw = std::getenv("XHDFE_PROFILE_SAVEFE");
-    if (!raw || *raw == '\0' || *raw == '0') {
-        cached = 0;
-        return false;
-    }
-    cached = 1;
-    return true;
+    return runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_PROFILE_SAVEFE");
+        return raw && *raw != '\0' && *raw != '0';
+    });
 }
 
 void plugin_savefe_profile_log(const std::string& msg) {
@@ -242,17 +187,10 @@ private:
 };
 
 bool plugin_cpu_profile_enabled() {
-    static int cached = -1;
-    if (cached >= 0) {
-        return cached == 1;
-    }
-    const char* raw = std::getenv("XHDFE_PROFILE_CPU");
-    if (!raw || *raw == '\0' || *raw == '0') {
-        cached = 0;
-        return false;
-    }
-    cached = 1;
-    return true;
+    return runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_PROFILE_CPU");
+        return raw && *raw != '\0' && *raw != '0';
+    });
 }
 
 void plugin_cpu_profile_log_elapsed(
@@ -316,8 +254,9 @@ private:
 // as before. XHDFE_STATA_LEGACY_RESIDUAL_REFINE=1, read at every fit, restores that re-absorption, and only
 // it, for A/B and regression tests.
 bool legacy_stored_residual_refinement() {
-    const char* raw = std::getenv("XHDFE_STATA_LEGACY_RESIDUAL_REFINE");
-    return raw != nullptr && std::strcmp(raw, "1") == 0;
+    const char* raw = runtime_value("XHDFE_STATA_LEGACY_RESIDUAL_REFINE");
+    return opt::env_tuning("XHDFE_STATA_LEGACY_RESIDUAL_REFINE", raw != nullptr && std::strcmp(raw, "1") == 0,
+                           raw != nullptr ? opt::Environment : opt::Builtin);
 }
 
 bool approx_equal(double a, double b) {
@@ -430,6 +369,62 @@ double parse_double(const std::string& raw, const char* what) {
         throw_with_prefix("xhdfe plugin: ", std::string("invalid numeric for ") + what + ": " + raw);
     }
     return v;
+}
+
+std::optional<hdfe::detail::RuntimeControls> read_runtime_controls(const ParsedArgs& args) {
+    using hdfe::detail::RuntimeControls;
+    using hdfe::detail::RuntimeOrigin;
+    using hdfe::detail::RuntimeSetting;
+
+    const bool versioned = args.has("runtime_config");
+    if (versioned && args.get_required("runtime_config") != "1") {
+        throw_with_prefix("xhdfe plugin: ", "unsupported optsettings() transport version");
+    }
+    const bool legacy = !versioned || parse_bool(args.get_required("runtime_environment"), "runtime_environment");
+    const int size = versioned ? parse_int(args.get_required("runtime_bytes"), "runtime_bytes") : 0;
+    constexpr int max_size = 32768;
+    if (size < 0 || size > max_size) {
+        throw_with_prefix("xhdfe plugin: ", "optsettings() transport exceeds its size limit");
+    }
+    RuntimeControls::Values choices;
+    if (size != 0) {
+        std::string packed(static_cast<std::size_t>(size) + 1, '\0');
+        const auto rc = SF_macro_use(const_cast<char*>("_xhdfe_runtime_payload"), packed.data(), size + 1);
+        if (rc != 0 || std::strlen(packed.c_str()) != static_cast<std::size_t>(size)) {
+            throw_with_prefix("xhdfe plugin: ", "incomplete optsettings() transport");
+        }
+        packed.resize(static_cast<std::size_t>(size));
+        std::istringstream input(std::move(packed));
+        std::string line;
+        while (std::getline(input, line)) {
+            const auto bar = line.find('|');
+            if (bar == std::string::npos || bar <= 6 || bar > 64 || line.size() <= bar + 2 ||
+                line.compare(0, 6, "XHDFE_") != 0 || line[bar + 2] != '|' ||
+                (line[bar + 1] != '1' && line[bar + 1] != '2' && line[bar + 1] != '3')) {
+                throw_with_prefix("xhdfe plugin: ", "invalid optsettings() record");
+            }
+            const auto origin = line[bar + 1] == '1' ? RuntimeOrigin::Option :
+                                line[bar + 1] == '2' ? RuntimeOrigin::StataGlobal : RuntimeOrigin::Environment;
+            if (!choices.emplace(line.substr(0, bar), RuntimeSetting{line.substr(bar + 3), origin}).second) {
+                throw_with_prefix("xhdfe plugin: ", "duplicate optsettings() record");
+            }
+        }
+    }
+    constexpr std::pair<const char*, const char*> dedicated[] = {
+        {"mobility_profile", "XHDFE_MOBILITY_PROFILE"},
+        {"mobility_profile_mode", "XHDFE_MOBILITY_MODE"},
+        {"absorption_cache", "XHDFE_ABSORPTION_CACHE"},
+        {"absorption_cache_mode", "XHDFE_ABSORPTION_CACHE_MODE"},
+        {"fe_structure_cache", "XHDFE_FE_STRUCTURE_CACHE"},
+        {"fe_structure_cache_mode", "XHDFE_FE_STRUCTURE_MODE"}
+    };
+    for (const auto& [argument, setting] : dedicated) {
+        if (auto value = args.get_optional(argument); value && !value->empty()) {
+            choices.insert_or_assign(setting, RuntimeSetting{std::move(*value), RuntimeOrigin::Option});
+        }
+    }
+    if (!versioned && choices.empty()) return std::nullopt;
+    return std::optional<RuntimeControls>(std::in_place, std::move(choices), legacy, opt::observe_setting);
 }
 
 std::vector<int> parse_csv_ints_0based(const std::string& raw) {
@@ -1110,13 +1105,9 @@ bool exact_int32_id(double value, int& out) {
 // value outside exact int32 is left to its column reader, which owns the dense
 // coding and its temporary storage. XHDFE_FUSED_READ=0 disables the pass.
 bool fused_read_enabled() {
-    static int cached = -1;
-    if (cached >= 0) {
-        return cached == 1;
-    }
-    const char* raw = std::getenv("XHDFE_FUSED_READ");
-    cached = (raw && raw[0] == '0' && raw[1] == '\0') ? 0 : 1;
-    return cached == 1;
+    const auto request = runtime_cached([] { return opt::exact_switch("XHDFE_FUSED_READ", true); });
+    opt::inherited(OptFeature::FusedRead, request);
+    return request;
 }
 
 struct FusedDoubleColumn {
@@ -1194,34 +1185,26 @@ constexpr long long kParallelReadMinValues = 2000000;
 
 // -1 when unset or neither 0 nor 1 (the host table decides), 0 off, 1 forced.
 int parallel_read_switch() {
-    static int cached = -2;
-    if (cached != -2) {
-        return cached;
-    }
-    const char* raw = std::getenv("XHDFE_PARALLEL_READ");
-    cached = -1;
-    if (raw && (raw[0] == '0' || raw[0] == '1') && raw[1] == '\0') {
-        cached = raw[0] - '0';
-    }
-    return cached;
+    return runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_PARALLEL_READ");
+        return raw && (raw[0] == '0' || raw[0] == '1') && raw[1] == '\0' ? raw[0] - '0' : -1;
+    });
 }
 
 long long parallel_read_min_values() {
-    static long long cached = -1;
-    if (cached >= 0) {
-        return cached;
-    }
-    cached = kParallelReadMinValues;
-    const char* raw = std::getenv("XHDFE_PARALLEL_READ_MIN_VALUES");
-    if (raw && *raw != '\0') {
-        char* end = nullptr;
-        errno = 0;
-        const long long value = std::strtoll(raw, &end, 10);
-        if (errno == 0 && *end == '\0' && value >= 0) {
-            cached = value;
+    const auto resolved = runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_PARALLEL_READ_MIN_VALUES");
+        if (raw && *raw != '\0') {
+            char* end = nullptr;
+            errno = 0;
+            const long long value = std::strtoll(raw, &end, 10);
+            if (errno == 0 && *end == '\0' && value >= 0) {
+                return std::pair{value, opt::Environment};
+            }
         }
-    }
-    return cached;
+        return std::pair{kParallelReadMinValues, opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_PARALLEL_READ_MIN_VALUES", resolved.first, resolved.second);
 }
 
 // The first touch of the pages the parallel read writes (package D, 23nov2026).
@@ -1231,24 +1214,14 @@ long long parallel_read_min_values() {
 // and by the tests; changing it is a one-line edit here plus the documentation.
 constexpr bool kParallelReadPretouchBuiltIn = false;  // 2.37.0 (30nov2026): the readers touch first by default
 
-// The process value: XHDFE_PARALLEL_READ_PRETOUCH exactly 1 (on) or exactly 0
-// (off), otherwise the built-in value. Read once per process. `source` receives
-// 2 when the environment decided, 3 for the built-in value.
+// The fallback can come from the fit's runtime controls or the legacy reader.
 bool parallel_read_pretouch(int& source) {
-    static int cached = -1;
-    static int cached_source = 3;
-    if (cached < 0) {
-        const char* raw = std::getenv("XHDFE_PARALLEL_READ_PRETOUCH");
-        if (raw && (raw[0] == '0' || raw[0] == '1') && raw[1] == '\0') {
-            cached = raw[0] == '1' ? 1 : 0;
-            cached_source = 2;
-        } else {
-            cached = kParallelReadPretouchBuiltIn ? 1 : 0;
-            cached_source = 3;
-        }
-    }
-    source = cached_source;
-    return cached == 1;
+    const auto request = runtime_cached([] {
+        return opt::exact_switch("XHDFE_PARALLEL_READ_PRETOUCH", kParallelReadPretouchBuiltIn);
+    });
+    source = request.source == opt::Option ? 1 : request.source == opt::Environment ? 2 :
+             request.source == opt::Global ? 4 : 3;
+    return request.value;
 }
 
 // Hosts on which concurrent SF_vdata calls were qualified: every byte equal to
@@ -1334,6 +1307,7 @@ struct ParallelReadPlan {
     int read_workers = 0;       // threads of that team that read a block
     bool read_used = false;
     bool read_fallback = false;
+    long long kept_pretouch_stores = 0;
     // The team read of wide identifier columns (read_wide_id_on_team), kept or
     // discarded: the largest team observed and the most active workers of its
     // read, ordering and rank regions, over all the columns it took.
@@ -1371,6 +1345,8 @@ ParallelReadPlan plan_parallel_read(const ParsedArgs& args, int marker_var,
         plan.pretouch = parallel_read_pretouch(plan.pretouch_source);
     }
     const int forced = parallel_read_switch();
+    opt::configure(OptFeature::Read, forced, opt::setting_source("XHDFE_PARALLEL_READ",
+                   forced < 0 ? opt::Builtin : opt::Environment));
     const std::optional<std::string> alias = args.get_optional("alias_vars");
     if (!fused_read_enabled()) {
         plan.reason = "fused_read_off";
@@ -1727,9 +1703,11 @@ bool read_inputs_parallel(ParallelReadPlan& plan, const ObservationMap& obs,
     if (team <= 1 || plan.read_values < plan.min_values) {
         return false;
     }
+    opt::start(OptFeature::Read);
     int observed = 1;
     int workers = 0;
     bool done = false;
+    const long long pretouch_before = pretouch_stores();
     try {
         done = read_columns_fused_parallel(obs, doubles, ids, team, plan.pretouch, observed,
                                            workers);
@@ -1740,6 +1718,11 @@ bool read_inputs_parallel(ParallelReadPlan& plan, const ObservationMap& obs,
     plan.read_workers = workers;
     plan.read_used = done;
     plan.read_fallback = !done;
+    if (done) {
+        plan.kept_pretouch_stores += pretouch_stores() - pretouch_before;
+        opt::accept(OptFeature::Read, observed);
+    }
+    else opt::reject(OptFeature::Read, "read_anomaly");
     return done;
 }
 
@@ -1782,13 +1765,10 @@ int parallel_read_workers_active(const ParallelReadPlan& plan) {
 // (xhdfe_wide_id::rank_sorted), giving the codes of the column reader.
 // XHDFE_WIDE_ID_READ=0, read once per process, keeps the column reader.
 bool wide_id_read_enabled() {
-    static int cached = -1;
-    if (cached >= 0) {
-        return cached == 1;
-    }
-    const char* raw = std::getenv("XHDFE_WIDE_ID_READ");
-    cached = (raw && raw[0] == '0' && raw[1] == '\0') ? 0 : 1;
-    return cached == 1;
+    const auto request = runtime_cached([] { return opt::exact_switch("XHDFE_WIDE_ID_READ", true); });
+    opt::configure(OptFeature::WideRead, request);
+    if (!request) opt::off(OptFeature::WideRead);
+    return request;
 }
 
 // Test hook, read once per process: XHDFE_TEST_WIDE_ID_READ_ANOMALY=k (k >= 0)
@@ -2020,6 +2000,8 @@ bool read_wide_id_on_team(ParallelReadPlan& plan, bool parallel_pass_done,
         if (team <= 1 || n < 1) {
             reason = "serial_team";
         } else {
+            opt::start(OptFeature::WideRead);
+            const long long pretouch_before = pretouch_stores();
             try {
                 // Everything is allocated before the regions, so nothing
                 // inside them allocates or throws.
@@ -2072,7 +2054,15 @@ bool read_wide_id_on_team(ParallelReadPlan& plan, bool parallel_pass_done,
                 reason = "exception";
                 ok = false;
             }
+            if (ok) {
+                plan.kept_pretouch_stores += pretouch_stores() - pretouch_before;
+                opt::accept(OptFeature::WideRead, ranked.team);
+            }
+            else opt::reject(OptFeature::WideRead, reason, opt::Serial);
         }
+    }
+    if (!ok && team <= 1 && std::strcmp(reason, "switch_off") != 0) {
+        opt::gate(OptFeature::WideRead, false, reason);
     }
     if (!ok) {
         codes = Eigen::VectorXi();
@@ -2142,6 +2132,67 @@ void maybe_save_local(const std::optional<std::string>& name, const std::string&
     }
 }
 
+void save_optimisation_log(const std::optional<std::string>& name,
+                           const std::optional<std::string>& tuning_name,
+                           const std::optional<std::string>& pairs_name,
+                           const opt::FitLog& log, int schema) {
+    std::ostringstream data;
+    data.imbue(std::locale::classic());
+    data.precision(std::numeric_limits<double>::max_digits10);
+    const auto value = [&](const std::optional<double>& x) {
+        if (x && hdfe::detail::ieee_finite(*x)) data << *x;
+        else data << '.';
+    };
+    if (log.tuning_failed) throw_with_prefix("xhdfe plugin: ", "optimisation diagnostics allocation failed");
+    constexpr std::size_t legacy_rows = static_cast<std::size_t>(OptFeature::JointCuda);
+    static_assert(legacy_rows == 85 && opt::FitLog::size == legacy_rows + 1);
+    const std::size_t rows = schema == 2 ? opt::FitLog::size : legacy_rows;
+    data << schema << ' ' << rows;
+    for (std::size_t i = 0; i < rows; ++i) {
+        const auto& row = log.rows[i];
+        data << ' ' << opt::names[i] << ' ';
+        value(row.request);
+        data << ' ' << static_cast<int>(row.source)
+             << ' ' << row.eligible << ' ' << row.attempts << ' ' << row.rejected
+             << ' ' << row.used << ' ';
+        value(row.effective);
+        data << ' ' << static_cast<int>(row.reason) << ' ' << static_cast<int>(row.fallback)
+             << ' ' << row.detail;
+    }
+    const auto publish = [&](const std::optional<std::string>& destination) {
+        const auto report = data.str();
+        if (report.size() > 16384) {
+            throw_with_prefix("xhdfe plugin: ", "optimisation diagnostics exceed the transport limit");
+        }
+        maybe_save_local(destination, report);
+    };
+    publish(name);
+    data.str("");
+    data << "1 " << log.tunings.size();
+    for (const auto& entry : log.tunings) {
+        const auto& tuning = entry.second;
+        data << ' ' << entry.first << ' ';
+        value(tuning.value);
+        data << ' ' << static_cast<int>(tuning.source);
+    }
+    publish(tuning_name);
+    if (pairs_name && !log.mlsmr_skipped_pairs.empty() && log[OptFeature::MlsmrSkip].used == 1) {
+        auto pairs = log.mlsmr_skipped_pairs;
+        std::sort(pairs.begin(), pairs.end());
+        pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+        data.str("");
+        for (const auto& pair : pairs) data << ' ' << pair.first + 1 << '-' << pair.second + 1;
+        maybe_save_local(pairs_name, data.str());
+    }
+}
+
+void configure_fit_switch(OptFeature feature, hdfe::ReducedPcgRequest request) {
+    if (request != hdfe::ReducedPcgRequest::Default) {
+        opt::configure(feature, request == hdfe::ReducedPcgRequest::On, opt::Option);
+        if (request == hdfe::ReducedPcgRequest::Off) opt::off(feature);
+    }
+}
+
 struct SlopeSolverOutputs {
     std::optional<std::string> request, source, used, status, reason, tried;
     std::optional<std::string> discarded_iters, scores_used, csr_owner_used;
@@ -2181,7 +2232,7 @@ struct SlopeSolverOutputs {
 };
 
 const char* source_name(int source) {
-    return source == 1 ? "request" : source == 2 ? "environment" : "built-in";
+    return source == 1 ? "request" : source == 2 ? "environment" : source == 4 ? "global" : "built-in";
 }
 
 void maybe_save_fine_and_read(const FineReadResults& names, const HdfeRegressorV11& reg,
@@ -3609,6 +3660,11 @@ STDLL stata_call(int argc, char* argv[]) {
 
         if (auto task = args.get_optional("task")) {
             if (*task == "buildinfo") {
+                const auto rc = SF_macro_save(const_cast<char*>("_xhdfe_buildinfo_optsettings"), const_cast<char*>("1"));
+                if (rc != 0) return rc;
+                const auto joint_rc = SF_macro_save(const_cast<char*>("_xhdfe_buildinfo_joint_cuda"),
+                                                   const_cast<char*>("2"));
+                if (joint_rc != 0) return joint_rc;
                 return xhdfe_stata::save_buildinfo("xhdfe");
             }
             if (*task == "akm_kss") {
@@ -3622,7 +3678,43 @@ STDLL stata_call(int argc, char* argv[]) {
             }
             throw_with_prefix("xhdfe plugin: ", "unknown task: " + *task);
         }
+        const auto runtime_controls = read_runtime_controls(args);
+        std::optional<hdfe::detail::ScopedAuditEnvironment> runtime_scope;
+        if (runtime_controls) {
+            runtime_scope.emplace(*runtime_controls);
+            if (args.has("runtime_config")) {
+                const auto rc = SF_macro_save(const_cast<char*>("_xhdfe_runtime_schema"), const_cast<char*>("1"));
+                if (rc != 0) return rc;
+            }
+        }
         PluginProfileLaps laps(plugin_total_t0);
+        const auto m_optimisation = args.get_optional("m_optimisation");
+        const auto m_optimisation_tuning = args.get_optional("m_optimisation_tuning");
+        const auto m_optimisation_pairs = args.get_optional("m_optimisation_pairs");
+        std::optional<opt::FitLog> optimisation_log;
+        if (m_optimisation && !m_optimisation->empty()) optimisation_log.emplace();
+        opt::Scope optimisation_scope(optimisation_log ? &*optimisation_log : nullptr);
+        const auto diagnostics_schema = args.get_optional("opt_diagnostics_schema");
+        if (diagnostics_schema && *diagnostics_schema != "2") {
+            throw_with_prefix("xhdfe plugin: ", "unsupported optimisation diagnostics schema");
+        }
+        const int report_schema = diagnostics_schema ? 2 : 1;
+        constexpr char joint_cuda_name[] = "XHDFE_REDUCED_PCG_JOINT_CUDA";
+        const auto* joint_cuda_setting = runtime_controls ? runtime_controls->find(joint_cuda_name) : nullptr;
+        if (joint_cuda_setting) {
+            if (report_schema != 2 || joint_cuda_setting->origin == hdfe::detail::RuntimeOrigin::Environment) {
+                throw_with_prefix("xhdfe plugin: ", "reduced_pcg_joint_cuda requires fit or session optsettings()");
+            }
+            if (joint_cuda_setting->value != "0" && joint_cuda_setting->value != "1") {
+                throw_with_prefix("xhdfe plugin: ", "reduced_pcg_joint_cuda must be on or off");
+            }
+        }
+        const bool joint_cuda_requested = joint_cuda_setting && joint_cuda_setting->value == "1";
+        if (report_schema == 2) {
+            opt::configure(OptFeature::JointCuda, joint_cuda_requested,
+                           opt::setting_source(joint_cuda_name, opt::Builtin));
+            if (!joint_cuda_requested) opt::off(OptFeature::JointCuda);
+        }
 
         const std::string bmat = args.get_required("b");
         const std::string Vmat = args.get_required("V");
@@ -3789,6 +3881,17 @@ STDLL stata_call(int argc, char* argv[]) {
         };
         opts.slope_scores = slope_helper("slope_scores");
         opts.slope_csr_owner = slope_helper("slope_csr_owner");
+        configure_fit_switch(OptFeature::Reduced, opts.reduced_pcg);
+        configure_fit_switch(OptFeature::CudaReduced, opts.reduced_pcg_cuda);
+        configure_fit_switch(OptFeature::Joint, opts.reduced_pcg_joint);
+        configure_fit_switch(OptFeature::Split, opts.reduced_pcg_split);
+        configure_fit_switch(OptFeature::Device, opts.reduced_pcg_device);
+        configure_fit_switch(OptFeature::Tiled, opts.tiled_normal);
+        configure_fit_switch(OptFeature::SlopeCg, opts.cuda_slope_cg_accept);
+        opt::configure(OptFeature::Method, static_cast<int>(opts.absorption_method), opt::Builtin);
+        opt::configure(OptFeature::Threads, opts.num_threads, opt::Builtin);
+        opt::configure(OptFeature::Symmetric, opts.symmetric_sweep, opt::Builtin);
+        if (!opts.symmetric_sweep) opt::off(OptFeature::Symmetric);
         if (auto val = args.get_optional("weighted_cpu_route")) {
             opts.weighted_cpu_route = parse_bool(*val, "weighted_cpu_route");
         }
@@ -3816,6 +3919,10 @@ STDLL stata_call(int argc, char* argv[]) {
         if (auto val = args.get_optional("fe_recovery_method")) {
             opts.fe_recovery_method = parse_fe_recovery_method(*val);
         }
+        opt::configure(OptFeature::Jacobi, opts.jacobi_relaxation, opt::Builtin);
+        opt::configure(OptFeature::Recovery, static_cast<int>(opts.fe_recovery_method), opt::Builtin);
+        opt::configure(OptFeature::Residuals, store_resid, store_resid ? opt::Option : opt::Builtin);
+        if (!store_resid) opt::off(OptFeature::Residuals);
         if (auto val = args.get_optional("tolerance_mode")) {
             opts.tolerance_mode = parse_tolerance_mode(*val);
         }
@@ -3859,49 +3966,29 @@ STDLL stata_call(int argc, char* argv[]) {
         threading.target_rows_per_thread =
             parse_int(args.get_required("target_rows_per_thread"), "target_rows_per_thread");
         threading.symmetric_sweep = opts.symmetric_sweep;
+        if (optimisation_log) {
+            opt::tuning("default_threads", threading.default_threads, opt::Builtin);
+            opt::tuning("max_threads", threading.max_threads, opt::Builtin);
+            opt::tuning("min_parallel_rows", threading.min_parallel_rows, opt::Builtin);
+            opt::tuning("target_rows_per_thread", threading.target_rows_per_thread, opt::Builtin);
+            opt::tuning("max_iter", opts.max_iter, opt::Builtin);
+            opt::tuning("tolerance", opts.tol, opt::Builtin);
+            opt::tuning("fe_tolerance", opts.fe_tolerance, opt::Builtin);
+            opt::tuning("convergence", static_cast<int>(opts.convergence_criterion), opt::Builtin);
+            opt::tuning("tolerance_mode", static_cast<int>(opts.tolerance_mode), opt::Builtin);
+            opt::tuning("retain_fixed_effects", opts.retain_fixed_effects,
+                        opts.retain_fixed_effects ? opt::Option : opt::Builtin);
+        }
 
         std::optional<hdfe::detail::ScopedGpuBackendOverride> gpu_backend_scope;
         if (auto val = args.get_optional("gpu_backend")) {
             const std::string backend = normalize_gpu_backend(*val);
-            gpu_backend_scope.emplace(parse_gpu_backend_override(backend));
+            const auto requested = parse_gpu_backend_override(backend);
+            const auto source = args.get_optional("gpu_backend_source");
+            opt::configure(OptFeature::Backend, static_cast<int>(requested),
+                           source && *source == "2" ? opt::Global : opt::Option);
+            gpu_backend_scope.emplace(requested);
         }
-        std::optional<ScopedEnvVar> mobility_profile_env;
-        if (auto val = args.get_optional("mobility_profile")) {
-            if (!val->empty()) {
-                mobility_profile_env.emplace("XHDFE_MOBILITY_PROFILE", *val);
-            }
-        }
-        std::optional<ScopedEnvVar> mobility_mode_env;
-        if (auto val = args.get_optional("mobility_profile_mode")) {
-            if (!val->empty()) {
-                mobility_mode_env.emplace("XHDFE_MOBILITY_MODE", *val);
-            }
-        }
-        std::optional<ScopedEnvVar> absorption_cache_env;
-        if (auto val = args.get_optional("absorption_cache")) {
-            if (!val->empty()) {
-                absorption_cache_env.emplace("XHDFE_ABSORPTION_CACHE", *val);
-            }
-        }
-        std::optional<ScopedEnvVar> absorption_cache_mode_env;
-        if (auto val = args.get_optional("absorption_cache_mode")) {
-            if (!val->empty()) {
-                absorption_cache_mode_env.emplace("XHDFE_ABSORPTION_CACHE_MODE", *val);
-            }
-        }
-        std::optional<ScopedEnvVar> fe_structure_cache_env;
-        if (auto val = args.get_optional("fe_structure_cache")) {
-            if (!val->empty()) {
-                fe_structure_cache_env.emplace("XHDFE_FE_STRUCTURE_CACHE", *val);
-            }
-        }
-        std::optional<ScopedEnvVar> fe_structure_cache_mode_env;
-        if (auto val = args.get_optional("fe_structure_cache_mode")) {
-            if (!val->empty()) {
-                fe_structure_cache_mode_env.emplace("XHDFE_FE_STRUCTURE_MODE", *val);
-            }
-        }
-
         if (p < 0 || nfe < 0 || nslope < 0 || nclust < 0 || ninst < 0) {
             throw_with_prefix("xhdfe plugin: ", "negative dimension argument");
         }
@@ -4125,6 +4212,7 @@ STDLL stata_call(int argc, char* argv[]) {
             Eigen::MatrixXd instruments;
         } fused;
         if (fused_read_enabled()) {
+            opt::start(OptFeature::FusedRead);
             const auto read_fused_t0 = std::chrono::steady_clock::now();
             int fused_id_columns = 0;
             int fused_id_columns_left = 0;
@@ -4267,6 +4355,9 @@ STDLL stata_call(int argc, char* argv[]) {
         }
 
         const auto read_yx_t0 = std::chrono::steady_clock::now();
+        if (fused.done) opt::accept(OptFeature::FusedRead);
+        else if (fused_read_enabled()) opt::reject(OptFeature::FusedRead, "separate_columns", opt::Serial);
+        else opt::off(OptFeature::FusedRead);
         if (!fused.done) {
             for (int i = 0; i < n; ++i) {
                 y(i) = read_numeric(idx_y, obs.obs_no(i));
@@ -4532,6 +4623,7 @@ STDLL stata_call(int argc, char* argv[]) {
         const std::optional<std::string> s_tss = args.get_optional("s_tss");
         const std::optional<std::string> s_tss_within = args.get_optional("s_tss_within");
         const std::optional<std::string> s_saturated = args.get_optional("s_saturated");
+        const auto m_saturation_basis = args.get_optional("m_saturation_basis");
         const std::optional<std::string> s_iterations = args.get_optional("s_iterations");
         const std::optional<std::string> s_converged = args.get_optional("s_converged");
         const std::optional<std::string> s_abs_residual =
@@ -4665,7 +4757,152 @@ STDLL stata_call(int argc, char* argv[]) {
             maybe_save_scalar(s_auto_routing_retry_elapsed_seconds,
                               result.auto_routing_retry_elapsed_seconds);
         };
+        const auto save_saturation_basis = [&] {
+            if (m_saturation_basis && !m_saturation_basis->empty()) {
+                std::string local = "_" + *m_saturation_basis;
+                if (SF_macro_save(local.data(), const_cast<char*>("design_df")))
+                    throw_with_prefix("xhdfe plugin: ", "failed to save macro: " + *m_saturation_basis);
+            }
+        };
         HdfeRegressorV11 reg(opts, threading);
+        const auto publish_optimisation = [&] {
+            if (!optimisation_log) return;
+            auto& log = *optimisation_log;
+            const auto filed_source = [](int source) {
+                return source == 1 ? opt::Option : source == 2 ? opt::Environment :
+                       source == 4 ? opt::Global : opt::Builtin;
+            };
+            const auto& fine = reg.reduced_pcg_fine();
+            opt::configure(OptFeature::Fine, fine.request, filed_source(fine.source));
+            opt::configure(OptFeature::Pretouch, parallel_read.pretouch,
+                           filed_source(parallel_read.pretouch_source));
+            opt::tuning("parallel_read_min_values", parallel_read.min_values, opt::Automatic);
+            if (parallel_read.read_fallback && fused.done) log[OptFeature::Read].fallback = opt::Serial;
+            if (!parallel_read.read_used && !parallel_read.read_fallback) {
+                if (log[OptFeature::Read].request == 0.0) opt::off(OptFeature::Read);
+                else opt::gate(OptFeature::Read, false, parallel_read.allowed ?
+                    (parallel_read.read_values < parallel_read.min_values ? "min_values" : "team_or_blocks") :
+                    parallel_read.reason);
+            }
+            if (!parallel_read.pretouch) opt::off(OptFeature::Pretouch);
+            else if (pretouch_stores() == 0) opt::gate(OptFeature::Pretouch, false, "no_parallel_buffers");
+            else {
+                opt::start(OptFeature::Pretouch);
+                if (pretouch_stores() > parallel_read.kept_pretouch_stores)
+                    opt::reject(OptFeature::Pretouch, "read_discarded", opt::Serial);
+                if (parallel_read.kept_pretouch_stores > 0) {
+                    opt::accept(OptFeature::Pretouch, parallel_read.kept_pretouch_stores);
+                }
+            }
+
+            opt::gate(OptFeature::Threads, reg.openmp_enabled(), "openmp_unavailable");
+            const int actual_team = std::max(reg.threads_used(), parallel_read_threads_used(parallel_read));
+            opt::tuning("fit_team_observed", reg.threads_used(), opt::Automatic);
+            opt::tuning("read_team_observed", parallel_read_threads_used(parallel_read), opt::Automatic);
+            opt::tuning("selection_team_observed", parallel_read.select_team, opt::Automatic);
+            opt::tuning("selection_discarded", parallel_read.select_fallback, opt::Automatic);
+            log[OptFeature::Threads].effective = actual_team;
+            if (actual_team > 1) {
+                opt::start(OptFeature::Threads);
+                opt::accept(OptFeature::Threads, actual_team);
+            }
+            if (reg.thread_limit_code() != 0) {
+                opt::state(OptFeature::Threads, opt::NotTriggered, reg.thread_limit_reason().c_str());
+            }
+            if (nfe > 0) {
+                auto& method = log[OptFeature::Method];
+                method.start();
+                method.accept(static_cast<int>(reg.absorption_method_used()));
+                if (fine.cache_hit) method.state(opt::CacheProvenance, "cached_method", opt::Cache);
+            } else opt::gate(OptFeature::Method, false, "no_fe");
+
+            auto& gpu = log[OptFeature::Backend];
+            const bool gpu_requested = gpu.request.value_or(0.0) != 0;
+            gpu.effective = reg.gpu_used() ? 1.0 : 0.0;
+            if (reg.gpu_attempted()) gpu.start();
+            if (reg.gpu_used()) gpu.accept(1.0);
+            else if (!gpu_requested) {
+                gpu.start();
+                gpu.accept(0.0);
+            } else {
+                using namespace hdfe::detail;
+                const int code = reg.gpu_status_code();
+                const char* reason = code == 2 ? "unavailable" : code == 3 ? "non_convergence" :
+                                     code == 4 ? "backend_failure" : code == 5 ? "cache_or_profile" :
+                                     code == kGpuStatusWeightedCpuRoute ? "weighted_cpu_route" :
+                                     code == kGpuStatusCpuRestartAfterCuda ? "cold_restart" :
+                                     nfe == 0 ? "no_fe" : "no_cuda_contribution";
+                if (reg.gpu_attempted()) gpu.reject(reason, opt::Cpu);
+                else {
+                    gpu.gate(false, reason);
+                    gpu.state(code == 2 ? opt::Unavailable : opt::Ineligible, reason, opt::Cpu);
+                }
+            }
+            if (reg.cuda_tail_code() != 0) {
+                auto& tail = log[OptFeature::CudaTail];
+                tail.effective = reg.cuda_tail_code();
+                if (reg.cuda_tail_code() == 1 && tail.rejected) tail.fallback = opt::Cuda;
+            }
+            if (log[OptFeature::Reduced].rejected && !log[OptFeature::Reduced].used) {
+                log[OptFeature::Reduced].fallback = reg.gpu_used() ? opt::Cuda : opt::Baseline;
+            }
+            if (log[OptFeature::CudaReduced].rejected && !log[OptFeature::CudaReduced].used) {
+                log[OptFeature::CudaReduced].fallback = reg.gpu_used() ? opt::Cuda : opt::Cpu;
+            }
+
+            const auto& slope = reg.slope_solver_diagnostics();
+            const auto slope_source = slope.source == hdfe::SlopeSolverSource::Global ? opt::Global :
+                                      slope.source == hdfe::SlopeSolverSource::Option ? opt::Option :
+                                      slope.source == hdfe::SlopeSolverSource::Environment ? opt::Environment :
+                                      opt::Builtin;
+            auto& slope_row = log[OptFeature::Slope];
+            slope_row.configure(static_cast<int>(slope.request), slope_source);
+            using SlopeStatus = hdfe::SlopeSolverStatus;
+            if (slope.status == SlopeStatus::Off) opt::off(OptFeature::Slope);
+            else if (slope.status == SlopeStatus::Ineligible) slope_row.gate(false, slope.reason);
+            else if (slope.status == SlopeStatus::NotTriggered) slope_row.gate(true);
+            if (slope.tried != hdfe::SlopeSolverRequest::Unset) {
+                slope_row.start();
+                if (slope.status == SlopeStatus::Accepted) slope_row.accept(static_cast<int>(slope.used));
+                else slope_row.reject(slope.reason, opt::Map);
+            }
+            if (slope.csr_owner_used) {
+                if (!log[OptFeature::Csr].attempts) opt::start(OptFeature::Csr);
+                if (slope.status == SlopeStatus::Accepted) opt::accept(OptFeature::Csr);
+                else opt::reject(OptFeature::Csr, slope.reason, opt::Map);
+            }
+            if (slope.scores_used) {
+                if (!log[OptFeature::Scores].attempts) opt::start(OptFeature::Scores);
+                opt::accept(OptFeature::Scores);
+            } else if (log[OptFeature::Scores].attempts) {
+                opt::reject(OptFeature::Scores, "unused_in_final_covariance", opt::Baseline);
+            }
+            if (log[OptFeature::Tiled].eligible < 0 && log[OptFeature::Tiled].request == 1.0) {
+                opt::gate(OptFeature::Tiled, false, !reg.gpu_used() ? "backend" :
+                          ninst > 0 ? "iv" : nslope > 0 ? "slopes" :
+                          has_weight ? "weights" : opts.retain_fixed_effects ? "savefe" : "mode_or_scope");
+            }
+            if (report_schema == 2) {
+                auto& joint = log[OptFeature::JointCuda];
+                if (joint_cuda_requested && joint.eligible < 0 && joint.attempts == 0) {
+                    opt::gate(OptFeature::JointCuda, false, has_weight ? "weights" :
+                              opts.retain_fixed_effects ? "savefe" :
+                              ninst > 0 ? "iv" : nslope > 0 ? "slopes" :
+                              !reg.gpu_used() ? "backend" : "mode_or_scope");
+                }
+                if (joint.used == 1) opt::setting_used(joint_cuda_name);
+            }
+            save_optimisation_log(m_optimisation, m_optimisation_tuning, m_optimisation_pairs, log, report_schema);
+            if (runtime_controls && !runtime_controls->choices().empty()) {
+                std::ostringstream settings;
+                for (const auto& [name, setting] : runtime_controls->choices()) {
+                    const auto activity = log.setting_outcomes.find(&setting);
+                    settings << to_lower(name.substr(6)) << '='
+                             << (activity == log.setting_outcomes.end() ? "not_read" : activity->second) << ' ';
+                }
+                maybe_save_local(args.get_optional("m_runtime_outcomes"), settings.str());
+            }
+        };
 
         // Group/individual mode: estimate on collapsed group observations and map results back to a
         // representative row per group (first occurrence).
@@ -4839,6 +5076,7 @@ STDLL stata_call(int argc, char* argv[]) {
                                   stata_krylov_diagnostic(
                                       r.krylov_max_condition_times_backward_error));
                 save_auto_routing_retry(r);
+                save_saturation_basis();
                 maybe_save_scalar(s_slope_block_checked, r.slope_block_checked ? 1.0 : 0.0);
                 maybe_save_scalar(s_slope_block_residual_rel, r.slope_block_residual_rel);
                 maybe_save_scalar(s_slope_block_frobenius_rel, r.slope_block_frobenius_rel);
@@ -4877,6 +5115,7 @@ STDLL stata_call(int argc, char* argv[]) {
                                        s_reduced_pcg_discarded_iterations, reg);
                 maybe_save_fine_and_read(fine_read_results, reg, parallel_read);
                 slope_outputs.save(reg);
+                publish_optimisation();
                 maybe_save_scalar(s_num_clusters, static_cast<double>(r.num_clusters));
                 maybe_save_scalar(s_cluster_scale, r.cluster_scale);
                 maybe_save_scalar(s_vcv_psd_fixed, r.vcv_psd_fixed ? 1.0 : 0.0);
@@ -4996,6 +5235,7 @@ STDLL stata_call(int argc, char* argv[]) {
                               stata_krylov_diagnostic(
                                   r.krylov_max_condition_times_backward_error));
             save_auto_routing_retry(r);
+            save_saturation_basis();
             maybe_save_scalar(s_slope_block_checked, r.slope_block_checked ? 1.0 : 0.0);
             maybe_save_scalar(s_slope_block_residual_rel, r.slope_block_residual_rel);
             maybe_save_scalar(s_slope_block_frobenius_rel, r.slope_block_frobenius_rel);
@@ -5034,6 +5274,7 @@ STDLL stata_call(int argc, char* argv[]) {
                                    s_reduced_pcg_discarded_iterations, reg);
             maybe_save_fine_and_read(fine_read_results, reg, parallel_read);
             slope_outputs.save(reg);
+            publish_optimisation();
             maybe_save_scalar(s_num_clusters, static_cast<double>(r.num_clusters));
             maybe_save_scalar(s_cluster_scale, r.cluster_scale);
             maybe_save_scalar(s_vcv_psd_fixed, r.vcv_psd_fixed ? 1.0 : 0.0);
@@ -5122,6 +5363,7 @@ STDLL stata_call(int argc, char* argv[]) {
                           stata_krylov_diagnostic(
                               r.krylov_max_condition_times_backward_error));
         save_auto_routing_retry(r);
+        save_saturation_basis();
         maybe_save_scalar(s_slope_block_checked, r.slope_block_checked ? 1.0 : 0.0);
         maybe_save_scalar(s_slope_block_residual_rel, r.slope_block_residual_rel);
         maybe_save_scalar(s_slope_block_frobenius_rel, r.slope_block_frobenius_rel);
@@ -5154,6 +5396,7 @@ STDLL stata_call(int argc, char* argv[]) {
                                s_reduced_pcg_discarded_iterations, reg);
         maybe_save_fine_and_read(fine_read_results, reg, parallel_read);
         slope_outputs.save(reg);
+        publish_optimisation();
         maybe_save_scalar(s_num_clusters, static_cast<double>(r.num_clusters));
         maybe_save_scalar(s_cluster_scale, r.cluster_scale);
         maybe_save_scalar(s_vcv_psd_fixed, r.vcv_psd_fixed ? 1.0 : 0.0);
@@ -5288,6 +5531,10 @@ STDLL stata_call(int argc, char* argv[]) {
         plugin_cpu_profile_log_elapsed("plugin_total", plugin_total_t0);
 
         return static_cast<ST_retcode>(0);
+    } catch (const hdfe::detail::CudaSchurLibraryError& error) {
+        std::string message = error.message_for("Stata") + '\n';
+        SF_error(message.data());
+        return static_cast<ST_retcode>(498);
     } catch (const std::exception& e) {
         std::string msg = e.what();
         if (msg.find("no observations remain for estimation") != std::string::npos) {

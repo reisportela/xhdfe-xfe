@@ -39,7 +39,8 @@ native dependency-free result is already a data frame.}
 \item{include_other}{Aggregate filtered components as
 \code{Other (filtered)} so each panel preserves the accounting identity.
 The aggregate SE uses the summed sub-block of the joint covariance,
-including cross-component terms. Setting this to \code{FALSE} restores
+including cross-component terms. It remains analytic when individual
+rows display bootstrap intervals. Setting this to \code{FALSE} restores
 the former filtered shape and warns that displayed rows do not close.}
 
 \item{digits}{Number of printed decimals.}
@@ -77,9 +78,10 @@ the model. Default notes retain the point estimator's diagnostic
 }
 \examples{
 \dontrun{
+# Use fit from the Gelbach decomposition block in ?xhdfe_examples.
 tab <- xhdfe_gelbach_etable(
-  fit, panels = "all", keep = "human", exact_match = TRUE,
-  labels = c(human = "Human capital"), include_other = TRUE,
+  fit, panels = "all", keep = "capital", exact_match = TRUE,
+  labels = c(capital = "Capital stock"), include_other = TRUE,
   share_t_min = 3
 )
 }

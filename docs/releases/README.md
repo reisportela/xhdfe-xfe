@@ -5,6 +5,7 @@ on installation, build, and package metadata.
 
 | Version | Date | Notes |
 | --- | --- | --- |
+| 2.42.0 | 13 December 2026 | [Runtime settings, optimisation diagnostics and CUDA corrections](RELEASE_NOTES_2.42.0.20261213.md) · [validation and scope](VALIDATION_2.42.0.20261213.md) |
 | 2.41.0 | 8 December 2026 | [Corrections, performance in reghdfe-comparable mode, new options and commands](RELEASE_NOTES_2.41.0.20261208.md) · [validation and scope](VALIDATION_2.41.0.20261208.md) |
 | 2.35.1 | 25 November 2026 | [CUDA installer CPU target and plugin status](RELEASE_NOTES_2.35.1.20261125.md) · [validation and scope](VALIDATION_2.35.1.20261125.md) |
 | 2.35.0 | 25 November 2026 | [Reduced-system options, slope solver and savefe cache](RELEASE_NOTES_2.35.0.20261125.md) · [validation and scope](VALIDATION_2.35.0.20261125.md) |

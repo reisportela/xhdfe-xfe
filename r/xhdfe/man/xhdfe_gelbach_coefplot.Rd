@@ -60,8 +60,9 @@ This base-R graphics helper has no built-in file argument. Use an
 }
 \examples{
 \dontrun{
+# Use fit from the Gelbach decomposition block in ?xhdfe_examples.
 xhdfe_gelbach_coefplot(
-  fit, focal = "target", keep = "human", annotate_shares = TRUE,
+  fit, focal = "value", keep = "capital", annotate_shares = TRUE,
   include_other = TRUE
 )
 }

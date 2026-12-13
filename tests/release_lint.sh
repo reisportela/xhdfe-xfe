@@ -31,3 +31,9 @@ if [ "$fail" -ne 0 ]; then
     exit 1
 fi
 printf 'HELP-LINE-1 PASS: SMCL source lines <=160 bytes and braces balanced\n'
+python3 -B -m unittest discover -s "$repo_root/tests" -p test_optimisation_diagnostics_schema.py || fail=1
+(
+    cd "$repo_root" || exit 1
+    python3 -B -m unittest discover -s tests -p test_release_public_text.py
+) || fail=1
+exit "$fail"

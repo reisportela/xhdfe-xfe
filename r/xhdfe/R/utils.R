@@ -262,7 +262,19 @@ gpu_status_label <- function(code) {
          "4" = "gpu_backend_failed",
          "5" = "cpu_cache_or_profile_result",
          "7" = "weighted_cpu_route",
+         "9" = "cpu_restart_after_cuda",
          "unknown")
+}
+
+cuda_tail_source <- function(tail) {
+  switch(tail,
+         "host-mlsmr" = "cuda_sweeps",
+         "host-mlsmr-restart" = "original_data",
+         NULL)
+}
+
+legacy_cuda_tail <- function(x) {
+  identical(x$cuda_tail, "host-mlsmr") && is.null(x$cuda_tail_source)
 }
 
 # Generalized symmetric inverse used for the Wald model F test (mirrors

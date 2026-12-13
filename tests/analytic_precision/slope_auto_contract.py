@@ -321,9 +321,14 @@ def compare(product, hooks, frozen, check):
     for p in ("difficult_100k", "difficult_199990", "difficult_200k"):
         for solver in ("off", "schur", "direct"):
             a, b = product[f"{p}/{solver}"], frozen[f"{p}/{solver}"]
-            check(f"identity/{p}/{solver}", same_outcome(a, b) and
-                  {k: d(a).get(k) for k in OLD_DIAGNOSTICS} == d(b),
-                  iterations=a.get("num_iterations_"), status=d(a).get("status"), reason=d(a).get("reason"))
+            candidate_diag, frozen_diag = d(a), d(b)
+            fields = DIAGNOSTICS if "tried" in frozen_diag else OLD_DIAGNOSTICS
+            diagnostics_match = (set(candidate_diag) == set(DIAGNOSTICS) and
+                                 set(frozen_diag) == set(fields) and
+                                 all(candidate_diag[k] == frozen_diag[k] for k in fields))
+            check(f"identity/{p}/{solver}", same_outcome(a, b) and diagnostics_match,
+                  iterations=a.get("num_iterations_"), status=candidate_diag.get("status"),
+                  reason=candidate_diag.get("reason"), frozen_diagnostics=len(frozen_diag))
     check("identity/simple_100k/off", same_outcome(product["simple_100k/off"], frozen["simple_100k/off"]))
     for mode in ("reghdfe-comparable", "xhdfe-fast"):
         check(f"identity/ordinary/{mode}", same_outcome(product[f"ordinary/{mode}"], frozen[f"ordinary/{mode}"]))

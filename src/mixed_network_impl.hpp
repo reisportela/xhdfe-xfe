@@ -1,5 +1,6 @@
 // This experimental translation unit shares the production level coding and team.
 #include "mixed_network.hpp"
+#include "fit_optimisation_log.hpp"
 #include "network_device.hpp"
 #include "slope_auto.hpp"
 #include <Eigen/SparseCholesky>
@@ -304,7 +305,7 @@ struct System {
 };
 
 bool enabled(const char *name) {
-    const char *value = std::getenv(name);
+    const char *value = runtime_value(name);
     return value && std::strcmp(value, "1") == 0;
 }
 
@@ -753,6 +754,7 @@ System assemble(const Data &d, const Team &team, int blocks, bool forest,
     bool owner = false;
     std::uint64_t owner_bytes = 0;
     if (use_owner) {
+        optimisation::start(optimisation::Feature::Csr);
         try {
             owner = owner_firm_csr(g, diag, edges, team, owner_bytes, g.H);
         } catch (const std::bad_alloc &) {
@@ -765,6 +767,9 @@ System assemble(const Data &d, const Team &team, int blocks, bool forest,
         verify_firm_csr(g.H, reference, reference_envelope);
     if (!owner)
         legacy_firm_csr(g, diag, edges, team, false, g.H);
+    if (use_owner && !owner) {
+        optimisation::reject(optimisation::Feature::Csr, "owner_assembly", optimisation::Serial);
+    }
     csr_owner_used = owner;
     if (mixed_network_trace_enabled()) {
         const double seconds = std::chrono::duration<double>(Clock::now() - csr_start).count();
@@ -1307,12 +1312,15 @@ bool MixedNetworkScores::form(const Eigen::Ref<const Eigen::MatrixXd> &x, const 
 }
 
 bool mixed_network_trace_enabled() noexcept {
-    return std::getenv("XHDFE_EXPERIMENT_SLOPE_TRACE") != nullptr;
+    const char* value = runtime_value("XHDFE_EXPERIMENT_SLOPE_TRACE");
+    if (!value) return false;
+    const auto source = optimisation::setting_source("XHDFE_EXPERIMENT_SLOPE_TRACE", optimisation::Environment);
+    return source == optimisation::Environment || *value == '1';
 }
 
 MixedNetworkMode mixed_network_mode() noexcept {
     auto on = [](const char *k) {
-        const char *v = std::getenv(k);
+        const char *v = runtime_value(k);
         return v && std::strcmp(v, "1") == 0;
     };
     if (on("XHDFE_EXPERIMENT_SLOPE_DIRECT"))
@@ -1347,7 +1355,15 @@ SlopeSolverDiagnostics resolve_slope_solver(const HdfeOptions& options, bool& sc
         case MixedNetworkMode::Diagonal: resolved.request = SlopeSolverRequest::Schur; break;
         case MixedNetworkMode::Off: break;
         }
-        if (legacy != MixedNetworkMode::Off) resolved.source = SlopeSolverSource::Environment;
+        if (legacy != MixedNetworkMode::Off) {
+            namespace opt = optimisation;
+            const char* name = legacy == MixedNetworkMode::Direct ? "XHDFE_EXPERIMENT_SLOPE_DIRECT" :
+                               legacy == MixedNetworkMode::Forest ? "XHDFE_EXPERIMENT_SLOPE_NETWORK" :
+                               "XHDFE_EXPERIMENT_SLOPE_SCHUR";
+            const auto source = opt::setting_source(name, opt::Environment);
+            resolved.source = source == opt::Option ? SlopeSolverSource::Option :
+                              source == opt::Global ? SlopeSolverSource::Global : SlopeSolverSource::Environment;
+        }
     }
     scores = false;
     csr_owner = false;
@@ -1355,8 +1371,25 @@ SlopeSolverDiagnostics resolve_slope_solver(const HdfeOptions& options, bool& sc
         // A request by option or global, and auto however it is reached, turn both helpers on by default; only a mode
         // that the environment switches chose reads them from the environment.
         const bool by_default = explicit_request || resolved.request == SlopeSolverRequest::Auto;
-        scores = options.slope_scores.value_or(by_default || mixed_network::enabled("XHDFE_EXPERIMENT_NETWORK_SCORES"));
-        csr_owner = options.slope_csr_owner.value_or(by_default || mixed_network::enabled("XHDFE_EXPERIMENT_NETWORK_CSR_OWNER"));
+        namespace opt = optimisation;
+        const auto helper = [&](const std::optional<bool>& request, const char* name, opt::Feature feature) {
+            const auto source = opt::setting_source(name, opt::Environment);
+            const bool configured = source == opt::Option || source == opt::Global;
+            const auto inherited = by_default && !configured ? opt::Switch{true, opt::Builtin}
+                                                             : opt::exact_switch(name, by_default);
+            const bool value = request.value_or(inherited.value);
+            opt::configure(feature, value, request ? opt::Option : inherited.source);
+            if (!value) opt::off(feature);
+            return value;
+        };
+        scores = helper(options.slope_scores, "XHDFE_EXPERIMENT_NETWORK_SCORES", opt::Feature::Scores);
+        csr_owner = helper(options.slope_csr_owner, "XHDFE_EXPERIMENT_NETWORK_CSR_OWNER", opt::Feature::Csr);
+    } else {
+        namespace opt = optimisation;
+        if (options.slope_scores) opt::configure(opt::Feature::Scores, *options.slope_scores, opt::Option);
+        if (options.slope_csr_owner) opt::configure(opt::Feature::Csr, *options.slope_csr_owner, opt::Option);
+        opt::gate(opt::Feature::Scores, false, "slope_solver_off");
+        opt::gate(opt::Feature::Csr, false, "slope_solver_off");
     }
     resolved.reset_outcome();
     return resolved;

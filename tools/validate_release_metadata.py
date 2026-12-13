@@ -48,6 +48,43 @@ def _package_files(relative: str) -> set[str]:
     return files
 
 
+def _validate_public_text(readme: str, stata_help: str, expected_version: str) -> None:
+    base_version = expected_version.rsplit(".", 1)[0]
+    citation = re.findall(
+        r'regression via a C\+\+ backend\."\s+Version\s+([0-9]+\.[0-9]+\.[0-9]+)\.',
+        stata_help,
+    )
+    _require(citation == [base_version], "stata/xhdfe.sthlp citation has a stale version")
+
+    comparison = re.findall(
+        r"(?m)^\| Package \| Capabilities outside xhdfe ([^|]+?) \| Documentation \|$",
+        readme,
+    )
+    _require(comparison == [base_version], "README.md capability comparison has a stale version")
+
+    top = readme.split("\n## ", 1)[0]
+    links = re.findall(r"\[([^\]\n]+)\]\(([^()\n]+)\)", top)
+    expected_links = {
+        "Installation and examples": "#choose-your-language",
+        "Benchmarks": "#benchmarks",
+        "Working paper": "https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7271338",
+        "Release notes": f"docs/releases/RELEASE_NOTES_{expected_version}.md",
+        f"{base_version} validation": f"docs/releases/VALIDATION_{expected_version}.md",
+    }
+    for label, destination in expected_links.items():
+        _require(
+            [target for name, target in links if name == label] == [destination],
+            f"README.md top link {label!r} must point to {destination}",
+        )
+        if destination.startswith("#"):
+            heading = destination[1:].replace("-", " ")
+            _require(f"## {heading}" in readme.lower().splitlines(),
+                     f"README.md top link {label!r} has no section")
+        elif not destination.startswith("https://"):
+            _require((ROOT / destination).is_file(),
+                     f"README.md top link {label!r} has no destination file")
+
+
 def validate(expected_version: str) -> None:
     parts = expected_version.split(".")
     _require(
@@ -128,6 +165,7 @@ def validate(expected_version: str) -> None:
         f"* Version {base_version}." in readme,
         f"README.md citation must record version {base_version}",
     )
+    _validate_public_text(readme, _read("stata/xhdfe.sthlp"), expected_version)
     for required_credit in (
         "by Alexander Fischer and Kristof Schröder",
         "Direct algorithmic starting point for `xhdfe`'s "
@@ -172,13 +210,14 @@ def validate(expected_version: str) -> None:
         _capture("stata/xhdfe.pkg", r"^v\s+(\S+)") == base_version,
         "stata/xhdfe.pkg version is not aligned",
     )
+    xfepout_version = "1.14.10"
     _require(
-        _capture("stata/xfepout.pkg", r"^v\s+(\S+)") == "1.14.9",
-        "stata/xfepout.pkg must record version 1.14.9",
+        _capture("stata/xfepout.pkg", r"^v\s+(\S+)") == xfepout_version,
+        f"stata/xfepout.pkg must record version {xfepout_version}",
     )
     _require(
         _capture("stata/xfepout.ado", r'^\s*return local package_version\s+"([^"]+)"')
-        == f"1.14.9 {stata_date}",
+        == f"{xfepout_version} {stata_date}",
         "xfepout's shared estimation/version-query identity is stale",
     )
     for retired in (

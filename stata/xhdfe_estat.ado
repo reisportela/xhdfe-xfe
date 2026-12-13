@@ -1,4 +1,4 @@
-*! version 2.41.0 08dec2026
+*! version 2.42.0 13dec2026
 program xhdfe_estat, rclass
     version `=cond(c(version)<14, c(version), 13)'
     if ("`e(cmd)'" != "xhdfe") {
@@ -57,6 +57,12 @@ program define _xhdfe_firststage, rclass
         local exog "`e(exogenous)'"
         local inst "`e(instruments)'"
         local fsopts `"`e(firststage_options)'"'
+        local firststage_settings `"`e(opt_firststage_settings)'"'
+        local replay
+        if (`"`firststage_settings'"' != "") {
+            if (strpos(`"`firststage_settings'"', "snapshot(") == 1) local replay replay
+            local fsopts `"`fsopts' optsettings(`firststage_settings')"'
+        }
         local wopt
         if ("`e(wtype)'" != "") local wopt "[`e(wtype)'`e(wexp)']"
         local exogopt
@@ -65,7 +71,7 @@ program define _xhdfe_firststage, rclass
         _estimates hold `held', copy restore
         capture `output' _xhdfe_firststage_fit, sample(`touse') ///
             endogenous(`endog') instruments(`inst') `exogopt' ///
-            fitoptions(`fsopts') weightoptions(`wopt') `first' level(`level')
+            fitoptions(`fsopts') weightoptions(`wopt') `first' `replay' level(`level')
         local rc = _rc
         if (!`rc') {
             matrix `results' = r(first)
@@ -83,7 +89,7 @@ program define _xhdfe_firststage_fit, rclass
     version 16.0
     syntax, SAMPLE(varname numeric) ENDOGenous(varlist numeric) ///
         INSTRuments(varlist numeric) [EXOGenous(varlist numeric) ///
-        FITOptions(string asis) WEIGHTOptions(string asis) FIRST Level(cilevel)]
+        FITOptions(string asis) WEIGHTOptions(string asis) FIRST REPLAY Level(cilevel)]
     tempname results gpuused rssu
     local nendog : word count `endogenous'
     matrix `results' = J(5, `nendog', .)
@@ -92,10 +98,11 @@ program define _xhdfe_firststage_fit, rclass
     matrix `gpuused' = J(2, `nendog', .)
     matrix rownames `gpuused' = unrestricted restricted
     matrix colnames `gpuused' = `endogenous'
+    if ("`replay'" != "") local replay ":xhdfe_firststage:"
     local j 0
     foreach d of local endogenous {
         local ++j
-        quietly xhdfe `d' `exogenous' `instruments' if `sample' `weightoptions', `fitoptions'
+        quietly xhdfe `replay' `d' `exogenous' `instruments' if `sample' `weightoptions', `fitoptions'
         quietly assert e(sample) == `sample'
         scalar `rssu' = e(rss)
         matrix `gpuused'[1, `j'] = e(gpu_used)
@@ -112,7 +119,7 @@ program define _xhdfe_firststage_fit, rclass
             matrix `results'[4, `j'] = r(df_r)
             matrix `results'[5, `j'] = r(p)
         }
-        quietly xhdfe `d' `exogenous' if `sample' `weightoptions', `fitoptions'
+        quietly xhdfe `replay' `d' `exogenous' if `sample' `weightoptions', `fitoptions'
         quietly assert e(sample) == `sample'
         matrix `gpuused'[2, `j'] = e(gpu_used)
         if (!missing(e(rss), `rssu') & e(rss) > 0) {

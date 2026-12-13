@@ -1,4 +1,4 @@
-*! version 1.6.2  08dec2026
+*! version 1.6.2  13dec2026
 *! Gelbach (2016) conditional decomposition, HDFE-aware (xhdfe backend).
 *! Same compiled implementation as Python xhdfe.gelbach and R xhdfe_gelbach;
 *! inference matches Gelbach's b1x2 (unadjusted/robust/cluster, gamma0/cov0).
@@ -685,9 +685,11 @@ program define xhdfegelbach, rclass sortpreserve
     else if (scalar(__xgel_gpu_status_code) == 5) local gpu_status "cpu_cache"
     else if (scalar(__xgel_gpu_status_code) == 6) local gpu_status "not_applicable"
     else if (scalar(__xgel_gpu_status_code) == 7) local gpu_status "weighted_cpu_route"
+    else if (scalar(__xgel_gpu_status_code) == 9) local gpu_status "cpu_restart_after_cuda"
     local cuda_tail "none"
     if (scalar(__xgel_cuda_tail_code) == 1) local cuda_tail "device-lsmr"
     else if (scalar(__xgel_cuda_tail_code) == 2) local cuda_tail "host-mlsmr"
+    else if (scalar(__xgel_cuda_tail_code) == 3) local cuda_tail "host-mlsmr-restart"
     local gpu_backend = cond(scalar(__xgel_gpu_used) == 1, "cuda", "cpu")
     local backend_display = upper("`gpu_backend'")
     if ("`gpu'" != "" & "`gpu_status'" != "used") {
@@ -698,6 +700,8 @@ program define xhdfegelbach, rclass sortpreserve
         else if ("`gpu_status'" == "not_applicable") local backend_display "CPU (CUDA not applicable)"
         else if ("`gpu_status'" == "weighted_cpu_route") local backend_display "CPU (weighted fit, CPU route)"
     }
+    if ("`gpu_status'" == "cpu_restart_after_cuda") local backend_display "CPU (restart after CUDA attempt)"
+    else if ("`cuda_tail'" == "host-mlsmr") local backend_display "CUDA + CPU MLSMR"
 
     di as txt _n "{hline 78}"
     di as res "Gelbach decomposition of coefficient movement"

@@ -34,14 +34,15 @@ covariance; no model is re-estimated.
 }
 \examples{
 \dontrun{
+# Use fit from the Gelbach decomposition block in ?xhdfe_examples.
 # Sum two components with unit weights
 xhdfe_gelbach_contrast(
-  fit, focal = "target", groups = c("human_capital", "job")
+  fit, focal = "value", groups = c("capital", "firm")
 )
 
 # Difference between two components
 xhdfe_gelbach_contrast(
-  fit, focal = "target", groups = c(human_capital = 1, job = -1)
+  fit, focal = "value", groups = c(capital = 1, firm = -1)
 )
 }
 }

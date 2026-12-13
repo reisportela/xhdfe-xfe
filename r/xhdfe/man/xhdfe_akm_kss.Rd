@@ -45,8 +45,9 @@ machinery runs.}
 \item{leave_out_level}{\code{"match"} (default, Saggio's default) or
 \code{"obs"}.}
 
-\item{leverages}{\code{"auto"} (exact when the input has at most
-\code{exact_max_rows} rows, else JLA), \code{"exact"} or \code{"jla"}.}
+\item{leverages}{\code{"auto"} (exact up to \code{exact_max_rows} input
+person-years before leave-out pruning, else JLA), \code{"exact"} or
+\code{"jla"}. Frequency weights count their sum at this threshold.}
 
 \item{jla_draws}{Rademacher simulations for the JLA path (default 200).}
 
@@ -189,4 +190,7 @@ print(fit)
 Kline P., Saggio R., Soelvsten M. (2020), Econometrica;
   Andrews M. et al. (2008), JRSS-A; Abowd J., Kramarz F., Margolis D.
   (1999), Econometrica.
+}
+\seealso{
+\code{\link{xhdfe_akm_leave_out_set}}, \code{\link{xhdfe_examples}}
 }

@@ -1,6 +1,6 @@
 # xhdfe Python help
 
-Package documentation version: 2.41.0.20261208. Use `python -m xhdfe --version`
+Package documentation version: 2.42.0.20261213. Use `python -m xhdfe --version`
 to inspect the installed package rather than relying on this static document.
 
 Version 2.32.0 adds the reduced-system tier, on by default for eligible CPU
@@ -232,9 +232,9 @@ Those columns are encoded as identifiers and passed to the unchanged HDFE
 absorber. They are never materialized as a dense Formulaic dummy matrix. Put a
 high-cardinality effect such as `firm` after `|`; `C(firm)` on the regression
 RHS intentionally creates explicit dummy columns and can require substantial
-memory. FE interactions or transforms after `|` and the `.` shorthand are
-rejected explicitly in this first version; list RHS columns or use the array
-API for `group`, `individual`, or native heterogeneous-slope workflows.
+memory. List RHS columns explicitly to expand the formula and precompute FE
+interactions and transforms as named columns. Use the array API for native
+heterogeneous slopes.
 
 ### Instrumental variables / 2SLS
 
@@ -418,13 +418,16 @@ Main options:
 - `drop_singletons`: drop singleton observations before estimation.
 - `keepsingletons`: reghdfe-compatible override for `drop_singletons`.
 - `retain_fes`: recover per-observation fixed-effect contributions.
-- `absorption_method`: `auto`, `gauss-seidel`, `symmetric-gauss-seidel`,
-  `jacobi`, `mlsmr`, `lsmr`, or `auto-mlsmr` with documented aliases.
-  `reduced-pcg` is only reported (see "Reduced-system tier" below);
-  requesting it raises an error. `krylov-pcg`
-  (`xhdfe.AbsorptionMethod.krylov_pcg`, code 9 in Stata and R) is only
-  reported, when the Krylov-PCG route is forced, for example by a mobility
-  profile that suggests it; requesting it raises an error. In
+- `absorption_method` accepts `auto`, `gauss-seidel` (`gs`, `gauss_seidel`),
+  `symmetric-gauss-seidel` (`symmetric`, `sym`, `symgs`, `symmetric_gauss_seidel`),
+  `jacobi`, `schwarz` (`pcg`, `schwarz-pcg`), `lsmr` (`plain-lsmr`, `plain_lsmr`),
+  `mlsmr` (`modified-lsmr`, `modified_lsmr`, `within`, `within-additive`,
+  `within_additive`), and `auto-mlsmr` (`auto_mlsmr`, `mlsmr-auto`, `mlsmr_auto`).
+  The output label `reduced-pcg` (code 8 in Stata and R) identifies a fit
+  published by the reduced-system tier. `krylov-pcg`
+  (`xhdfe.AbsorptionMethod.krylov_pcg`, code 9 in Stata and R) identifies a fit
+  published by a forced Krylov-PCG route, for example from a mobility profile,
+  or by the reduced slope solver. Both labels are reserved for output. In
   `absorption_method_used`, `gauss_seidel`, `symmetric_gauss_seidel` and
   `jacobi` (codes 1 to 3) name the sweep selected for the fit; they are also
   reported when a route without a code of its own served it: the exact
@@ -442,16 +445,17 @@ Main options:
   regressor (on by default since 2.37.0): `True` on, `False` off, `None`
   (default) the process value (see "Joint factor of the tier" below). Any other
   value raises `TypeError`.
-- `reduced_pcg_device`: the device PCG controller of the CUDA tier for the fits of
-  this regressor (new in 2.37.1): `True` on, `False` off, `None` (default) the
-  environment variable `XHDFE_READY_RESIDENT_TEST` (`device` on), else off. It is
-  the controller of the resident Ready study and acts only in builds with that API
-  (the private Stata plugin); the CMake Python modules ignore it. Any other value
+- `reduced_pcg_device` accepts `True`, `False` or `None` (default) and is inert
+  in the CMake Python modules. The request controls the experimental
+  device PCG controller only in builds with the resident Ready study API.
+  In such builds, `None` follows `XHDFE_READY_RESIDENT_TEST`. Any other value
   raises `TypeError`.
-- `tiled_normal`: tiled accumulation of the normal equations of the OLS moments for
-  the fits of this regressor (new in 2.37.1): `True` on, `False` off, `None`
-  (default) the environment variable `XHDFE_ORIGINAL_NORMAL_TILED` (`1` on), else
-  off. Any other value raises `TypeError`.
+- `tiled_normal` requests tiled accumulation in the original normal-equation
+  check for unweighted CUDA OLS in `reghdfe-comparable` mode without slopes
+  or retained effects. The tiled kernel requires a GCC build on x86-64 Linux
+  with x87 extended-precision `long double`. `True` requests tiling, `False`
+  disables it, and `None` (default) follows `XHDFE_ORIGINAL_NORMAL_TILED`
+  (off by default). Any other value raises `TypeError`.
 - `slope_cg_accept`: in the automatic refinement of a `reghdfe-comparable` CUDA
   fit with heterogeneous slopes, when the slow-mode stall rule stops a stage's
   block conjugate-gradient stage, the iterate it left is accepted if the stage's
@@ -471,8 +475,7 @@ Main options:
   (default) the process value (see "Finer blocks of the segment pass" below).
   An integer is read through `__index__` (numpy integers are accepted; `bool`
   and `numpy.bool_` are not). Any other integer or string raises `ValueError`,
-  any other type `TypeError`. It is the last argument, after
-  `weighted_cpu_route`; the property of the same name reads it and sets it
+  any other type `TypeError`. The property of the same name reads and sets it
   between fits, so that one regressor can fit under several requests.
 - `tolerance_mode`: `reghdfe-comparable` (default), `xhdfe-fast`, or
   `strict-residual`. Since 2.38.0, in `reghdfe-comparable` fits the
@@ -519,8 +522,9 @@ Main options:
   Aggregate failures can still trigger refinement or refusal. The default
   comparable mode retains its block checks. `slope_block_checked_` reports
   whether they ran; block metrics are zero placeholders when it is false.
-- `dofadjustments`: `all`, `none`, `firstpair`, `pairwise`, `clusters`, and
-  `continuous`, as a string or sequence.
+- `dofadjustments` accepts `all`, `none`, `firstpair`, `pairwise`, `clusters`,
+  and `continuous`, as a string or sequence. Use `exact` for the bounded
+  exact-rank calculation with both `group` and `individual`.
 - `ssc_*`: fixest-style small-sample correction controls.
 
 ## Fit
@@ -652,11 +656,14 @@ reg.fit(
 for eligible unweighted OLS with two ordinary effects and two slope dimensions
 on the same identifiers, at least one with an intercept. `"network"` requests
 the forest preconditioner and `"direct"` sparse direct factorisation, both CPU
-only. The route requires the reduced-system tier to be on, automatic absorption
-and convergence in `reghdfe-comparable` mode, and no retained effects or saved
-group variable. Turn off the absorption cache, FE-structure cache and mobility
-profile for these fits. On CUDA it also needs the tier's CUDA variant, on by
-default since 2.37.0 (`reduced_pcg_cuda=False` turns it off). Accepted fits report method code 9 and pass the slope certificate.
+only. On CPU, `"schur"` and `"direct"` also cover three fixed-effect dimensions,
+one carrying a slope with its intercept. The route requires the reduced-system
+tier to be on, automatic absorption and convergence in `reghdfe-comparable`
+mode, and no retained effects or saved group variable. Disable the absorption
+cache, FE-structure cache and mobility profile. CUDA also requires the tier's
+CUDA variant, on by default since 2.37.0 (`reduced_pcg_cuda=False` turns it off).
+Accepted fits report `xhdfe.AbsorptionMethod.krylov_pcg` and pass the slope
+certificate.
 
 Set the option in the `HdfeRegressor` constructor or set its `slope_solver`
 property between fits. Supply slope terms to the array `fit` method as above.
@@ -697,7 +704,8 @@ respectively.
 After a fit, read `slope_solver_request_`, `slope_solver_source_`,
 `slope_solver_used_`, `slope_solver_status_`, and `slope_solver_reason_`
 for the request and outcome. `slope_solver_discarded_iters_` counts iterations
-lost in a declined attempt. `slope_solver_scores_used_` identifies covariance
+lost in a declined attempt or superseded by an accepted `"auto"` handover.
+`slope_solver_scores_used_` identifies covariance
 that consumed the scores and `slope_solver_csr_owner_used_` identifies successful
 parallel assembly even when a later step declined. Set
 `XHDFE_EXPERIMENT_SLOPE_TRACE=1` in the environment for the optional trace.
@@ -707,10 +715,11 @@ parallel assembly even when a later step declined. Set
 `group` without `individual` collapses data by group and estimates on the
 collapsed sample.
 
-`group` with `individual` uses the group/individual absorber. The individual
-identifier must also be present among `fes`. This mode does not support IV or
-heterogeneous slopes. Fixed-effect recovery through `retain_fes` is not
-available for the combined group/individual path.
+`group` with `individual` uses the group/individual absorber. In `reg.fit()`,
+include the individual identifier in `fes`. In `feols()`, `group` and
+`individual` accept column names or positional vectors, and the formula
+interface appends the individual effect if needed. Combined group/individual
+fits do not support IV, heterogeneous slopes or `retain_fes`.
 
 On CPU, `absorption_method="auto"` uses a joint matrix-free LSMR operator for
 the standard and individual fixed effects; `absorption_method="lsmr"` selects
@@ -889,8 +898,7 @@ tolerances below `1.25e-12` retain the former criterion with either setting.
   `reghdfe-comparable` and `strict-residual` for ordinary weighted fits
   with two to four effects and unweighted fits with four effects. A failed
   check can trigger one device LSMR projection within the iteration budget.
-  For analytic, probability and importance weights, the Comparable
-  correction covers up to 2,000,000 estimation rows.
+  The check applies at all supported sample sizes.
   For eligible fits, `weighted_cpu_route=True`
   requests the CPU fit and reports `gpu_status_code_ == 7` (see "Weighted fits
   on CUDA" below). Weighted `group` fits with `individual` keep the GPU
@@ -984,7 +992,9 @@ After `fit`, the regressor exposes:
 - Fit stats: `r2_`, `r2_within_`, `rss_`, `tss_`, `tss_within_`,
   `saturated_`, `num_iterations_`, `converged_`. `r2_` and `r2_within_` are
   `NaN` when the corresponding total sum of squares is zero (a constant
-  outcome), matching Stata's `regress` and `reghdfe`.
+  outcome), matching Stata's `regress` and `reghdfe`. `saturated_` is true
+  when the fit's design convention gives non-positive residual degrees of
+  freedom, before the cluster limit or a user-specified inference value.
 - Comparable CUDA `absorption_method="auto"` uses device LSMR for ordinary
   unweighted two-FE graphs identified by the existing low group-occupancy detector.
   It preserves ordinary degrees of freedom and the ordinary Krylov floor
@@ -1014,14 +1024,10 @@ After `fit`, the regressor exposes:
   stopping rule described under "Reduced-system tier"; it leaves these four
   fields at zero itself.
 
-  When a fit stops with `precision_certified_` false, `fit` emits a
-  `py_hdfe_v11.PrecisionWarning` (a `RuntimeWarning` subclass, so it can be
-  filtered with `warnings.simplefilter`). On badly conditioned absorption
-  graphs the stopping rule can be satisfied while the coefficients are still
-  materially further from the exact within solution than the nominal
-  tolerance suggests; inspect `abs_residual_rel_` and consider
-  `tolerance_mode="strict-residual"` or a tighter `tol`. The warning changes
-  no estimate.
+  `fit` raises `RuntimeError` if convergence, precision certification or
+  fixed-effect recovery fails. On badly conditioned absorption graphs,
+  coefficients can still be sensitive to the residual from the projection.
+  `abs_residual_rel_` reports that residual on an accepted fit.
 - Fixed-effect stats: `fe_num_levels_`, `groupvar_`, `fe_effects_`.
 - Cluster stats: `num_clusters_`, `cluster_counts_`,
   `cluster_combo_counts_`, `cluster_scale_`. With fewer than two clusters
@@ -1053,7 +1059,7 @@ After `fit`, the regressor exposes:
   `reduced_pcg_discarded_iterations_` (see "Reduced-system tier"),
   `gpu_attempted_`, `gpu_used_`, `gpu_status_code_` (0 not requested, 1 used,
   2 unavailable, 3 not converged, 4 failed, 5 CPU cache/profile result, 7
-  weighted fit run on the CPU by design: see "Weighted fits on CUDA"),
+  weighted fit run on the CPU by design, 9 certified CPU restart after CUDA),
   `gpu_absorption_converged_`, `gpu_absorption_iterations_`,
   `cuda_tail_code_`, `cuda_tail_`.
 
@@ -1114,25 +1120,29 @@ captures a read-only snapshot at fit time for table row and column labels.
 GPU acceleration targets the fixed-effect absorber. CPU remains the reference
 path.
 
-Runtime backend selection uses:
+Select the backend through `XHDFE_GPU_BACKEND`. For example, to request CUDA
+before running a fit in Python:
 
-```bash
-XHDFE_GPU_BACKEND=cpu
-XHDFE_GPU_BACKEND=cuda
-XHDFE_GPU_BACKEND=metal
+```python
+import os
+
+os.environ["XHDFE_GPU_BACKEND"] = "cuda"
 ```
 
-CPU is the package default. CUDA requires a CUDA-enabled build and a CUDA device.
-Metal is currently reserved.
+The standard build defaults to CPU. `cpu` selects it explicitly. A `cuda`
+request requires a CUDA-enabled build and an available device and raises
+`RuntimeError` when either is unavailable. Requests for `metal` raise
+`RuntimeError`.
 
 `gpu_used_ == 1` proves GPU execution, not universal numerical certification.
 The 2.29.0 core24 validation includes the four CUDA Comparable cells that
 2.28.1 refused. Separate extreme-offset, heterogeneous-slope and group/individual
 CUDA cases retain documented refusals; use CPU for those specifications.
 Consult the versioned validation record for the exact tested artifacts and
-scope. Python callers must check
-`gpu_used_` and `gpu_status_code_`: an unavailable CUDA backend can return a
-CPU result. Fast and Comparable remain distinct approximation contracts.
+scope. Check `gpu_used_` and `gpu_status_code_` on the returned fit. The opt-in
+weighted CPU route (code 7) and a certified CPU restart from the original
+input after a CUDA attempt (code 9) return CPU estimates. Fast and Comparable
+remain distinct approximation contracts.
 
 ### Weighted fits on CUDA
 
@@ -1146,7 +1156,7 @@ and zero weights included) and two or more absorbed effect dimensions, in
 `reghdfe-comparable` or `strict-residual`, whose effective backend is CUDA
 (`XHDFE_GPU_BACKEND=cuda`, or a build whose default backend is CUDA), is
 absorbed on the CPU and says so: `gpu_used_` is 0, `gpu_attempted_` is 0, and
-`gpu_status_code_` is 7 (`weighted_cpu_route`). On CUDA such fits could pass
+`gpu_status_code_` is 7 (`weighted_cpu_route`). In earlier releases, CUDA fits could pass
 the certificate and still lie outside the comparable contract against
 `reghdfe` at tolerance 1e-12 (public 240,000-row fixture: coefficients up to
 4.5e-7 and standard errors up to 2.8e-5 relative). The dimensions are counted
@@ -1193,18 +1203,20 @@ with MLSMR from the state the GPU sweeps reached, at the same tolerance, within
 the same iteration budget and under the same precision certificate, using the
 fit's thread team. `cuda_tail_` names it: `device-lsmr`, `host-mlsmr` (then
 `gpu_used_` stays 1 and `absorption_method_used` is MLSMR), or `none` when no
-completion ran; `cuda_tail_code_` is 0, 1 or 2. At tight tolerances the GPU
+completion ran. At tight tolerances the GPU
 sweeps can instead hand over to a conjugate-gradient stage; when that stage
 stops without converging, the fit restarts from the original data with GPU
 LSMR. The same probe and the same CPU decision apply to that restart: when both
 point to the CPU, the CPU solves the fit with MLSMR from the original data
-(never from the conjugate-gradient state) and `cuda_tail_` is `host-mlsmr`; a
-restart kept on the GPU reports `none` (2.30.1 behaviour), so `none` also
-covers that GPU restart (the trace below names it `restart->device-lsmr`).
-`num_iterations_` and `gpu_absorption_iterations_` count all of it: the GPU
-sweeps (including those before a conjugate-gradient stage that is then
-restarted), the conjugate-gradient iterations, the GPU solver and the CPU
-iterations, all charged to one `max_iter` budget that is never reset: the
+and reports `cuda_tail_="host-mlsmr-restart"` (code 3), `gpu_status_code_=9`,
+`gpu_attempted_=True` and `gpu_used_=False`. The certified CPU fit is returned
+with this diagnostic even for an explicit CUDA request. A restart completed
+on CUDA retains `cuda_tail_="none"` (code 0). The other codes are 1 for
+`device-lsmr` and 2 for `host-mlsmr`. Earlier releases used `host-mlsmr`
+(code 2) for both host routes.
+`num_iterations_` counts the complete sequence of GPU and CPU iterations.
+On either host route, `gpu_absorption_iterations_` counts the CUDA work alone.
+All stages share one `max_iter` budget: the
 conjugate-gradient stage only receives what the sweeps left, and a fit whose
 sweeps and conjugate-gradient stage use the whole budget raises with no
 estimates (`iterations=max_iter/max_iter`). One exception, on the CPU and on

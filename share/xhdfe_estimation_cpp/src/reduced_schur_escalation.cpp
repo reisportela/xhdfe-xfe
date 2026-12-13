@@ -19,6 +19,7 @@
 // compiled with -ffast-math.
 
 #include "reduced_schur_escalation.hpp"
+#include "fit_optimisation_log.hpp"
 
 #include "hdfe/deterministic_parallel.hpp"
 
@@ -162,19 +163,23 @@ void live_maps(const internal::Geometry& g, std::vector<int>& live_of_reduced, s
 // probe's segment loop or the pattern's counts in series (the same kernels, the same bits); anything else, or
 // nothing, lets the fit's team run them. Each read once per process, as the G1's switch.
 bool probe_parallel_switch() {
-    static const bool on = [] {
-        const char* e = std::getenv("XHDFE_REDUCED_PCG_JOINT_PROBE_PARALLEL");
-        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
-    }();
-    return on;
+    namespace opt = hdfe::detail::optimisation;
+    const auto request = detail::runtime_cached([] {
+        return opt::exact_switch("XHDFE_REDUCED_PCG_JOINT_PROBE_PARALLEL", true);
+    });
+    opt::configure(opt::Feature::JointProbe, request);
+    if (!request) opt::off(opt::Feature::JointProbe);
+    return request;
 }
 
 bool pattern_parallel_switch() {
-    static const bool on = [] {
-        const char* e = std::getenv("XHDFE_REDUCED_PCG_JOINT_PATTERN_PARALLEL");
-        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
-    }();
-    return on;
+    namespace opt = hdfe::detail::optimisation;
+    const auto request = detail::runtime_cached([] {
+        return opt::exact_switch("XHDFE_REDUCED_PCG_JOINT_PATTERN_PARALLEL", true);
+    });
+    opt::configure(opt::Feature::JointPattern, request);
+    if (!request) opt::off(opt::Feature::JointPattern);
+    return request;
 }
 
 // One function for the serial path and the team, never inlined into either caller (as values_columns).
@@ -429,12 +434,26 @@ bool probe_on_team(const internal::Geometry& g, const Shape& shape, ProbeData& d
                    StepTeam& team) {
     reset_report(team);
     const int L = g.L_op;
-    if (team.threads < 2 || L < 2 || !probe_parallel_switch() || step_in_region()) return false;
+    namespace opt = hdfe::detail::optimisation;
+    constexpr auto feature = opt::Feature::JointProbe;
+    if (team.threads < 2 || L < 2) {
+        opt::gate(feature, false, "team_or_shape");
+        return false;
+    }
+    if (!probe_parallel_switch()) return false;
+    if (step_in_region()) {
+        opt::gate(feature, false, "nested");
+        return false;
+    }
     const int parts = step_parts(L);
     // The parts' bounds, cells before them, weights and order.
     const u64 shared = sadd(smul(4 + 8 + 8 + 4, uv(parts) + 1), 4 * 64);
     const u64 per = probe_worker_bytes(uv(shape.widest), uv(g.nb), uv(shape.xper));
-    if (team.room < sadd(shared, smul(2, per))) return false;
+    if (team.room < sadd(shared, smul(2, per))) {
+        opt::gate(feature, false, "room");
+        return false;
+    }
+    opt::start(feature);
     int workers = static_cast<int>(std::min<u64>((team.room - shared) / per, static_cast<u64>(team.threads)));
     std::vector<int> bounds, order;
     std::vector<i64> before, weight;
@@ -446,6 +465,7 @@ bool probe_on_team(const internal::Geometry& g, const Shape& shape, ProbeData& d
         order.resize(static_cast<std::size_t>(parts));
         areas.resize(static_cast<std::size_t>(workers));
     } catch (const std::bad_alloc&) {
+        opt::reject(feature, "alloc", opt::Serial);
         return false;
     }
     const std::size_t items_room = static_cast<std::size_t>(sadd(smul(uv(shape.widest), uv(g.nb)), kProbePadItems));
@@ -462,7 +482,10 @@ bool probe_on_team(const internal::Geometry& g, const Shape& shape, ProbeData& d
             break;
         }
     }
-    if (reserved < 2) return false;
+    if (reserved < 2) {
+        opt::reject(feature, "worker_storage", opt::Serial);
+        return false;
+    }
     workers = reserved;
     bounds[0] = 0;
     before[0] = 0;
@@ -619,12 +642,26 @@ bool pattern_on_team(const internal::Geometry& g, const ProbeData& d, const std:
     reset_report(team);
     const int m = g.m;
     const int mlive = a.n;
-    if (team.threads < 2 || m < 2 || mlive < 2 || !pattern_parallel_switch() || step_in_region()) return false;
+    namespace opt = hdfe::detail::optimisation;
+    constexpr auto feature = opt::Feature::JointPattern;
+    if (team.threads < 2 || m < 2 || mlive < 2) {
+        opt::gate(feature, false, "team_or_shape");
+        return false;
+    }
+    if (!pattern_parallel_switch()) return false;
+    if (step_in_region()) {
+        opt::gate(feature, false, "nested");
+        return false;
+    }
     const int parts = step_parts(m);
     // The prefix of the weights, the parts' weights, bounds and order.
     const u64 shared = sadd(sadd(smul(8, uv(m) + 1), smul(8 + 4 + 4, uv(parts) + 1)), 4 * 64);
     const u64 per = pattern_worker_bytes(uv(mlive));
-    if (team.room < sadd(shared, smul(2, per))) return false;
+    if (team.room < sadd(shared, smul(2, per))) {
+        opt::gate(feature, false, "room");
+        return false;
+    }
+    opt::start(feature);
     int workers = static_cast<int>(std::min<u64>((team.room - shared) / per, static_cast<u64>(team.threads)));
     std::vector<i64> prefix, weight;
     std::vector<int> bounds, order;
@@ -636,6 +673,7 @@ bool pattern_on_team(const internal::Geometry& g, const ProbeData& d, const std:
         order.resize(static_cast<std::size_t>(parts));
         areas.resize(static_cast<std::size_t>(workers));
     } catch (const std::bad_alloc&) {
+        opt::reject(feature, "alloc", opt::Serial);
         return false;
     }
     int reserved = 0;
@@ -648,7 +686,10 @@ bool pattern_on_team(const internal::Geometry& g, const ProbeData& d, const std:
             break;
         }
     }
-    if (reserved < 2) return false;
+    if (reserved < 2) {
+        opt::reject(feature, "worker_storage", opt::Serial);
+        return false;
+    }
     workers = reserved;
     prefix[0] = 0;
     for (int j = 0; j < m; ++j) {
@@ -728,11 +769,13 @@ bool run_pattern(const internal::Geometry& g, const ProbeData& d, const std::vec
 // same kernel, the same bits); anything else, or nothing, lets the fit's team run it. Read once
 // per process.
 bool values_parallel_switch() {
-    static const bool on = [] {
-        const char* e = std::getenv("XHDFE_REDUCED_PCG_JOINT_VALUES_PARALLEL");
-        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
-    }();
-    return on;
+    namespace opt = hdfe::detail::optimisation;
+    const auto request = detail::runtime_cached([] {
+        return opt::exact_switch("XHDFE_REDUCED_PCG_JOINT_VALUES_PARALLEL", true);
+    });
+    opt::configure(opt::Feature::JointValues, request);
+    if (!request) opt::off(opt::Feature::JointValues);
+    return request;
 }
 
 // One function for the serial path and the team, never inlined into either caller.
@@ -871,9 +914,18 @@ bool values_on_team(const internal::Geometry& g, const ProbeData& d, const std::
     team.workers = 1;
     team.units = 0;
     team.bytes = 0;
-    if (team.threads < 2 || g.m < 2 || !values_parallel_switch()) return false;
+    namespace opt = hdfe::detail::optimisation;
+    constexpr auto feature = opt::Feature::JointValues;
+    if (team.threads < 2 || g.m < 2) {
+        opt::gate(feature, false, "team_or_shape");
+        return false;
+    }
+    if (!values_parallel_switch()) return false;
 #if defined(_OPENMP)
-    if (omp_in_parallel()) return false;
+    if (omp_in_parallel()) {
+        opt::gate(feature, false, "nested");
+        return false;
+    }
 #endif
     const int m = g.m;
     const int mlive = a.n;
@@ -881,7 +933,11 @@ bool values_on_team(const internal::Geometry& g, const ProbeData& d, const std::
     // The prefix of the weights, the parts' weights, bounds and order.
     const u64 shared = sadd(sadd(smul(8, uv(m) + 1), smul(8 + 4 + 4, uv(parts) + 1)), 4 * 64);
     const u64 per = values_worker_bytes(uv(mlive), uv(max_t));
-    if (team.room < sadd(shared, smul(2, per))) return false;
+    if (team.room < sadd(shared, smul(2, per))) {
+        opt::gate(feature, false, "room");
+        return false;
+    }
+    opt::start(feature);
     int workers = static_cast<int>(std::min<u64>((team.room - shared) / per, static_cast<u64>(team.threads)));
     std::vector<i64> prefix, weight;
     std::vector<int> bounds, order;
@@ -893,6 +949,7 @@ bool values_on_team(const internal::Geometry& g, const ProbeData& d, const std::
         order.resize(static_cast<std::size_t>(parts));
         areas.resize(static_cast<std::size_t>(workers));
     } catch (const std::bad_alloc&) {
+        opt::reject(feature, "alloc", opt::Serial);
         return false;
     }
     int reserved = 0;
@@ -909,7 +966,10 @@ bool values_on_team(const internal::Geometry& g, const ProbeData& d, const std::
             break;
         }
     }
-    if (reserved < 2) return false;
+    if (reserved < 2) {
+        opt::reject(feature, "worker_storage", opt::Serial);
+        return false;
+    }
     workers = reserved;
     prefix[0] = 0;
     for (int j = 0; j < m; ++j) {

@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.3.0  08dec2026}{...}
+{* *! version 1.3.0  13dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xhdfeakm" "help xhdfeakm"}{...}
 {vieweralsosee "xhdfegelbach" "help xhdfegelbach"}{...}
@@ -25,7 +25,7 @@
 {synopt :{opth gen:erate(newvar)}}save the leave-out-set flag; {bf:required}{p_end}
 {synopt :{opt replace}}replace an existing target variable{p_end}
 {synopt :{opt threads(#)}}OpenMP threads (0 = library default){p_end}
-{synopt :{opt gpu}}use stable CUDA radix sorting when measured profitable{p_end}
+{synopt :{opt gpu}}request stable CUDA radix sorting for at least 10,000,000 marked rows{p_end}
 {synopt :{opt verbose}}stream deterministic graph-construction progress live{p_end}
 {synoptline}
 {p2colreset}{...}
@@ -40,9 +40,11 @@ Soelvsten 2020) leave-out variance decomposition is identified — without
 running any estimation: largest connected component (component size measured
 in firms), iterative removal of workers that are articulation points of the
 mover-firm graph, and dropping of workers observed once. The semantics match
-Saggio's LeaveOutTwoWay and the sample step of {helpb xhdfeakm}; the flag it
-generates equals {it:stub}{cmd:_keep} from
-{cmd:xhdfeakm, generate(}{it:stub}{cmd:)}.
+Saggio's LeaveOutTwoWay and the sample step of {helpb xhdfeakm}. When both
+commands start with the same marked sample, the flag matches
+{it:stub}{cmd:_keep} from {cmd:xhdfeakm, generate(}{it:stub}{cmd:)}.
+Apply the intended outcome and control missing-value restrictions when
+building a sample for {cmd:xhdfeakm}.
 
 {pstd}
 With {cmd:fweight}, row {it:i} stands for {it:w_i} identical person-year
@@ -69,7 +71,7 @@ internally without changing the graph or the selected sample.
 
 {phang}{opth generate(newvar)} saves a byte flag equal to one for evaluated
 observations in the leave-one-out connected set and zero for evaluated rows
-outside it. Rows excluded by {it:if}/{it:in} or missing worker/firm ids remain
+outside it. Rows excluded by {it:if}/{it:in} or missing worker/firm ids or weights remain
 missing; use {cmd:if newvar == 1}, not merely {cmd:if newvar}, in a subsequent
 command. {opt replace} drops an existing target before graph estimation.
 
@@ -81,14 +83,15 @@ sample is deterministic and invariant to the thread count.
 {phang}{opt gpu} requests a hybrid CUDA path. Stable 64-bit match keys are
 sorted with CUB radix sort on the GPU; exact largest-component, union-find,
 Tarjan articulation-point pruning, and final sample construction remain on
-CPU. The CUDA sort is used only at 10,000,000 selected input rows or more, the measured
-cold-context crossover on the local H100/OpenMP workstation. Below that gate,
-the faster CPU path is retained and {cmd:r(gpu_status)} is
+CPU. The CUDA sort is eligible at 10,000,000 marked input rows or more.
+This threshold counts physical rows before frequency-weight expansion and
+was calibrated on an H100/OpenMP workstation. Below it, the CPU path is used
+and {cmd:r(gpu_status)} is
 {cmd:not_beneficial}. An unavailable or failed GPU also falls back without
 changing the sample. {cmd:r(gpu_used)} equals one only after a real CUDA sort.
 
 {phang}{opt verbose} streams phase progress live for id compaction, CUDA
-selection, largest-component construction, pruning, and finalization. Each
+selection, largest-component construction, pruning, and finalisation. Each
 line is flushed before the next phase; it does not alter the graph or returned
 flag.
 

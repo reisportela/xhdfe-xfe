@@ -179,14 +179,14 @@ parse_ssc <- function(ssc) {
 
 # Run the fit with a task-local native backend override and fail-closed GPU
 # semantics (mirrors Stata's error 498 contract for gpubackend(cuda|metal)): a
-# CUDA request that ends without the GPU stops, except status 7
-# (weighted_cpu_route), a weighted fit with two or more absorbed effects that
-# the core ran on the CPU by design and reports as such.
+# CUDA request that ends without the GPU stops except for a documented CPU
+# projection (weighted_cpu_route or cpu_restart_after_cuda).
 run_with_backend <- function(backend, fun) {
   backend <- match.arg(backend, c("default", "cpu", "cuda", "metal"))
   res <- .xhdfe_cpp_run_with_backend(backend, fun)
+  status_code <- as.integer(res$gpu_status_code)
   if (backend %in% c("cuda", "metal") && !isTRUE(res$gpu_used) &&
-      !identical(as.integer(res$gpu_status_code), 7L)) {
+      !identical(status_code, 7L) && !identical(status_code, 9L)) {
     stop("backend = \"", backend, "\" was requested but the GPU was not used (status: ",
          gpu_status_label(res$gpu_status_code),
          "). xhdfe refuses to return silent CPU-fallback results; rebuild the ",
@@ -321,7 +321,9 @@ finalize_xhdfe <- function(res, coef_names, n_input, rows_used, call, level,
   canonical_saturated <- reghdfe_stats &&
     is.finite(used_df_r) && used_df_r <= 0 && is.finite(df_r) && df_r <= 0 &&
     res$tss > 0 && res$rss >= 0 && res$rss <= 1e-8 * res$tss
-  if (!reghdfe_stats && isTRUE(res$saturated)) {
+  legacy_perfect_fit <- !reghdfe_stats && isTRUE(
+    res$df_m > 0 && res$tss_within > 0 && res$rss <= 1e-9 * res$tss_within)
+  if (legacy_perfect_fit) {
     r2_a <- 1
     r2_a_within <- 1
   } else if (canonical_saturated) {
@@ -409,6 +411,7 @@ finalize_xhdfe <- function(res, coef_names, n_input, rows_used, call, level,
     ll = ll,
     ll_0 = ll0,
     saturated = res$saturated,
+    saturation_basis = res$saturation_basis,
     fe_num_levels = res$fe_num_levels,
     fe_base_levels = res$fe_base_levels,
     fe_base_redundant = res$fe_base_redundant,
@@ -499,7 +502,9 @@ finalize_xhdfe <- function(res, coef_names, n_input, rows_used, call, level,
     gpu_absorption_iterations = res$gpu_absorption_iterations,
     cuda_tail_code = res$cuda_tail_code,
     cuda_tail = res$cuda_tail,
+    cuda_tail_source = cuda_tail_source(res$cuda_tail),
     backend_requested = backend,
+    gpu_backend = if (isTRUE(res$gpu_used)) "cuda" else "cpu",
     fe_effects = fe_effects,
     fe_recovery_iterations = res$fe_recovery_iterations,
     fe_recovery_max_delta = res$fe_recovery_max_delta,
@@ -551,9 +556,12 @@ finalize_xhdfe <- function(res, coef_names, n_input, rows_used, call, level,
     warning("the multiway-cluster VCV required the Cameron-Gelbach-Miller ",
             "positive-semi-definite adjustment (as in reghdfe)", call. = FALSE)
   }
-  if (isTRUE(res$saturated)) {
-    message("note: the absorbed model fits the data perfectly (saturated ",
-            "design); standard errors are not identified")
+  if (identical(res$saturation_basis, "design_df") && isTRUE(res$saturated)) {
+    message("Note: the fitted design has no positive residual degrees of freedom. ",
+            "Standard errors are unavailable.")
+  }
+  if (identical(out$gpu_status, "cpu_restart_after_cuda")) {
+    message("Note: CPU MLSMR restarted absorption from the original data after the CUDA attempt.")
   }
   out
 }

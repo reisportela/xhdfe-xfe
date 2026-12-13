@@ -227,7 +227,7 @@ public:
     bool gpu_absorption_converged() const noexcept { return gpu_absorption_converged_; }
     int gpu_absorption_iterations() const noexcept { return gpu_absorption_iterations_; }
     // How the three-FE Comparable CUDA completion ran (detail::kCudaTail*):
-    // 0 none, 1 device LSMR, 2 host MLSMR; cuda_tail_name() is its label.
+    // 0 none, 1 device LSMR, 2 warm host MLSMR, 3 independent CPU restart.
     int cuda_tail_code() const noexcept { return cuda_tail_code_; }
     const char* cuda_tail_name() const noexcept {
         return detail::cuda_tail_name(cuda_tail_code_);
@@ -291,6 +291,7 @@ private:
     void begin_parallel_observation(const ThreadResolution& resolution);
     void end_parallel_observation();
     void clear_consumable_state() noexcept;
+    void record_absorption_backend(const detail::AbsorptionResult& absorption) noexcept;
     void begin_attempt();
     void fail_attempt() noexcept;
     void commit_attempt(LifecycleState ready_state) noexcept;

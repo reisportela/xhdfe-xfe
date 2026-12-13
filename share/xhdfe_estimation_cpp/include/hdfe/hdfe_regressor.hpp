@@ -343,19 +343,11 @@ struct HdfeResults {
     std::vector<int> cluster_combo_counts; //!< Cluster counts for each multiway combination (optional).
     double cluster_scale = 1.0;    //!< Final scale applied to the cluster covariance matrix.
     bool vcv_psd_fixed = false;    //!< Multiway-cluster VCV needed the Cameron-Gelbach-Miller PSD adjustment.
+    bool saturated_design = false;       //!< Non-positive residual DoF under the fit's design convention.
 
-    //! Saturated / perfect-fit design: the absorbed FEs plus the regressors span
-    //! the data, so the within residuals are ~0 (within R-sq = 1). The point
-    //! estimates are exact, but the error variance — and hence the standard
-    //! errors — is not identified. True only with estimated regressors
-    //! (df_m > 0) and a residual sum of squares negligible relative to the
-    //! within total. Purely derived from already-computed quantities, so it adds
-    //! no work to estimation. Lets a consumer distinguish a legitimate zero SE
-    //! (saturated, e.g. synthetic-zigzag) from a zero/garbage SE produced by a
-    //! failed or unstable solve (where rss is not ~0).
-    bool is_saturated() const {
-        return df_m > 0.0 && tss_within > 0.0 && rss <= 1.0e-9 * tss_within;
-    }
+    //! The design DoF decision used by estimation, before the cluster or
+    //! user-specified inference DoF and before importance-weight reporting.
+    bool is_saturated() const noexcept { return saturated_design; }
 };
 
 }  // namespace hdfe

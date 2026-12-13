@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 2.41.0 08dec2026}{...}
+{* *! version 2.42.0 13dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {title:xhdfeupload}
 
@@ -10,7 +10,7 @@ VRAM for repeated {help xhdfe} fits.
 {title:Syntax}
 
 {p 8 16 2}
-{cmd:xhdfeupload} {it:varlist}
+{cmd:xhdfeupload} {it:varlist} [{cmd:,} {opt optsettings(settings)}]
 
 {p 8 16 2}
 {cmd:xhdfeupload} [{cmd:, status}]
@@ -23,6 +23,7 @@ VRAM for repeated {help xhdfe} fits.
 {p 4 4 2}
 After loading, merging, transforming, or subsetting your data in Stata,
 pass the model, fixed-effect and clustering columns to {cmd:xhdfeupload}.
+List each numeric column once and use a frame with at least one observation.
 The command takes a double-precision copy in
 observation order and transfers it to CUDA VRAM. All Stata numeric missing
 values are represented as NaN in the copied columns.
@@ -34,7 +35,7 @@ to use the new state on the GPU. With a compatible CUDA environment,
 {cmd:xhdfe, rgpu} can explicitly select the resident path.
 
 {p 4 4 2}
-The resident build requires Linux x86-64, an SM90 CUDA device, Stata's Python
+The resident build requires Stata 16 or later on Linux x86-64, an SM90 CUDA device, Stata's Python
 integration, NumPy, CuPy and the packaged CUDA libraries. Without this
 environment, {cmd:xhdfeupload} reports CPU and the same do-file continues with
 ordinary {cmd:xhdfe} fits. A capture
@@ -51,9 +52,12 @@ build dated 04nov2026 when rows times columns is at least 2,000,000.
 The team is limited by Stata's processor setting, CPU affinity, the OpenMP
 thread limit and the number of 16,384-row blocks. The capture is serial for
 one available reader, smaller inputs, frame aliases, other Stata builds or
-an already active OpenMP region. Set {cmd:XHDFE_PARALLEL_READ=0} in the
-environment before starting Stata to select serial capture. After a
-successful upload, {cmd:display r(capture_threads)} reports the number of
+an already active OpenMP region. Set {cmd:parallel_read(off)} in
+{opt optsettings()} for one upload or in the Stata session global
+{cmd:XHDFE_OPTSETTINGS} for subsequent commands. The per-command setting
+takes priority. See {help xhdfe##runtime_settings:Runtime settings}.
+The parallel reader requires the matching ABI-2 binding. After a successful
+upload, {cmd:display r(capture_threads)} reports the number of
 workers that actually read observations.
 
 {p 4 4 2}
@@ -64,9 +68,11 @@ estimation results in place.
 
 {title:Example}
 
-{pstd}With the package installed or its {cmd:stata/} directory on the ado-path,
-run {cmd:do xhdfe_example_upload.do} after obtaining that example with
-{cmd:net get xhdfe}.{p_end}
+{pstd}Run the commands below with the package installed or its {cmd:stata/}
+directory on the ado-path. Use {cmd:net get xhdfe} from the package site to
+copy the longer example {cmd:xhdfe_example_upload.do} to the Stata directory
+for ancillary files. The project's source tree also includes it under
+{cmd:stata/}.{p_end}
 
 {phang2}{cmd:. sysuse auto, clear}{p_end}
 {phang2}{cmd:. keep if !missing(price, weight, foreign)}{p_end}
@@ -86,7 +92,7 @@ run {cmd:do xhdfe_example_upload.do} after obtaining that example with
 {synopt:{cmd:r(columns)}}number of captured columns{p_end}
 {synopt:{cmd:r(host_bytes)}}bytes in the FP64 RAM copy{p_end}
 {synopt:{cmd:r(gpu_bytes)}}bytes in the FP64 VRAM copy{p_end}
-{synopt:{cmd:r(capture_threads)}}workers that read rows for the reported snapshot, 1 for serial or SFI capture{p_end}
+{synopt:{cmd:r(capture_threads)}}workers that read rows, 1 for serial or SFI capture, 0 when no snapshot is reported{p_end}
 {synopt:{cmd:r(capture_seconds)}}elapsed time to create the RAM copy{p_end}
 {synopt:{cmd:r(transfer_seconds)}}elapsed time for the copy and CUDA stream synchronisation{p_end}
 {synopt:{cmd:r(names)}}names of captured columns{p_end}

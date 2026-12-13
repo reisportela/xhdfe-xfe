@@ -1592,7 +1592,13 @@ for this call.
                 return std::string("No estimation result available (state: ") +
                        self.lifecycle_state_name() + ")\n";
             }
-            return summarize(self.results(), self.threads_used(), self.absorption_method_used());
+            auto report = summarize(self.results(), self.threads_used(), self.absorption_method_used());
+            if (self.gpu_status_code() == hdfe::detail::kGpuStatusCpuRestartAfterCuda) {
+                report += "Note: CPU MLSMR restarted absorption from the original data after the CUDA attempt.\n";
+            } else if (self.cuda_tail_code() == hdfe::detail::kCudaTailHostMlsmr) {
+                report += "Note: CUDA sweeps contributed to absorption. CPU MLSMR completed the projection.\n";
+            }
+            return report;
         })
         .def_property_readonly("coef_", [](const HdfeRegressorV11& self) {
             return self.results().coefficients;

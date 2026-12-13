@@ -8,11 +8,54 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace hdfe {
 namespace detail {
+
+enum class RuntimeOrigin : unsigned char { Builtin = 0, Option = 1, StataGlobal = 2, Environment = 3 };
+
+struct RuntimeSetting {
+    std::string value;
+    RuntimeOrigin origin;
+};
+
+class RuntimeControls {
+public:
+    using Values = std::map<std::string, RuntimeSetting, std::less<>>;
+    using Observe = void (*)(const RuntimeSetting*) noexcept;
+
+    RuntimeControls(Values choices, bool legacy_environment, Observe observe = nullptr)
+        : choices_(std::move(choices)), legacy_environment_(legacy_environment), observe_(observe) {}
+
+    const RuntimeSetting* find(std::string_view name) const noexcept {
+        if (choices_.empty()) return nullptr;
+        const auto it = choices_.find(name);
+        return it == choices_.end() ? nullptr : &it->second;
+    }
+
+    const char* value(const char* name) const noexcept {
+        if (const auto* setting = find(name)) {
+            if (observe_) observe_(setting);
+            return setting->value.c_str();
+        }
+        return legacy_environment_ ? std::getenv(name) : nullptr;
+    }
+
+    bool legacy_environment() const noexcept { return legacy_environment_; }
+    const Values& choices() const noexcept { return choices_; }
+
+private:
+    const Values choices_;
+    const bool legacy_environment_;
+    const Observe observe_;
+};
+
+inline const char* runtime_value(const char* name) noexcept;
 
 // These switches were introduced with the performance candidate. A snapshot
 // belongs to one fit, including its CPU and CUDA certificate work.
@@ -33,10 +76,13 @@ struct AuditEnvironment {
     std::array<bool, kFlags> supplied{};
     std::string build = "assembled";
     std::string edge_order = "sorted";
+    bool supplied_build = false;
+    bool supplied_edge_order = false;
     int packed_block_bytes = 0;
+    const RuntimeControls* controls = nullptr;
 
-    static std::string value(const char* name) {
-        const char* raw = std::getenv(name);
+    static std::string value(const char* name, const RuntimeControls* controls = nullptr) {
+        const char* raw = controls ? controls->value(name) : runtime_value(name);
         if (!raw) return {};  // Unset uses the caller's default; empty fails.
         std::string text(raw);
         const std::size_t first = text.find_first_not_of(" \t\n\r\f\v");
@@ -51,8 +97,8 @@ struct AuditEnvironment {
         return text;
     }
 
-    static bool boolean(const char* name, bool fallback) {
-        const std::string v = value(name);
+    static bool boolean(const char* name, bool fallback, const RuntimeControls* controls = nullptr) {
+        const std::string v = value(name, controls);
         if (v.empty()) return fallback;
         if (v == "1" || v == "on" || v == "true" || v == "yes") return true;
         if (v == "0" || v == "off" || v == "false" || v == "no") return false;
@@ -61,24 +107,27 @@ struct AuditEnvironment {
 
     static std::string choice(const char* name, const char* fallback,
                               const char* first, const char* second,
-                              const char* third = nullptr) {
-        std::string v = value(name);
+                              const char* third = nullptr, bool* from_environment = nullptr,
+                              const RuntimeControls* controls = nullptr) {
+        std::string v = value(name, controls);
+        if (from_environment) *from_environment = !v.empty();
         if (v.empty()) return fallback;
         if (v == first || v == second || (third && v == third)) return v;
         throw std::runtime_error(std::string(name) + " has invalid value '" + v + "'");
     }
 
-    static AuditEnvironment read() {
+    static AuditEnvironment read(const RuntimeControls* controls = nullptr) {
         AuditEnvironment out;
+        out.controls = controls;
         for (std::size_t i = 0; i < kFlags; ++i) {
-            out.supplied[i] = std::getenv(out.names[i]) != nullptr;
-            out.flags[i] = boolean(out.names[i], out.flags[i]);
+            out.supplied[i] = (controls ? controls->value(out.names[i]) : runtime_value(out.names[i])) != nullptr;
+            out.flags[i] = boolean(out.names[i], out.flags[i], controls);
         }
         out.build = choice("XHDFE_MLSMR_BUILD", "assembled",
-                           "assembled", "reference", "legacy");
+                           "assembled", "reference", "legacy", &out.supplied_build, controls);
         out.edge_order = choice("XHDFE_MLSMR_EDGE_ORDER", "sorted",
-                                "sorted", "hash");
-        const std::string v = value("XHDFE_PACKED_BLOCK_BYTES");
+                                "sorted", "hash", nullptr, &out.supplied_edge_order, controls);
+        const std::string v = value("XHDFE_PACKED_BLOCK_BYTES", controls);
         if (!v.empty()) {
             errno = 0;
             char* end = nullptr;
@@ -93,10 +142,11 @@ struct AuditEnvironment {
         return out;
     }
 
-    bool find_flag(const char* name, bool fallback, bool* found) const noexcept {
+    bool find_flag(const char* name, bool fallback, bool* found, bool* from_environment = nullptr) const noexcept {
         for (std::size_t i = 0; i < kFlags; ++i) {
             if (std::strcmp(name, names[i]) == 0) {
                 *found = true;
+                if (from_environment) *from_environment = supplied[i];
                 return i >= kDynamicFallbackFirst && !supplied[i]
                            ? fallback : flags[i];
             }
@@ -111,6 +161,23 @@ inline const AuditEnvironment*& active_audit_environment() noexcept {
     return current;
 }
 
+inline const RuntimeControls* active_runtime_controls() noexcept {
+    const auto* snapshot = active_audit_environment();
+    return snapshot ? snapshot->controls : nullptr;
+}
+
+inline const char* runtime_value(const char* name) noexcept {
+    const auto* controls = active_runtime_controls();
+    return controls ? controls->value(name) : std::getenv(name);
+}
+
+template <typename Reader>
+auto runtime_cached(Reader reader) {
+    if (active_runtime_controls()) return reader();
+    static const auto legacy = reader();
+    return legacy;
+}
+
 class ScopedAuditEnvironment {
 public:
     ScopedAuditEnvironment() : previous_(active_audit_environment()) {
@@ -118,6 +185,10 @@ public:
             owned_ = AuditEnvironment::read();
             active_audit_environment() = &owned_;
         }
+    }
+    explicit ScopedAuditEnvironment(const RuntimeControls& controls)
+        : owned_(AuditEnvironment::read(&controls)), previous_(active_audit_environment()) {
+        active_audit_environment() = &owned_;
     }
     ~ScopedAuditEnvironment() { active_audit_environment() = previous_; }
     ScopedAuditEnvironment(const ScopedAuditEnvironment&) = delete;
@@ -140,26 +211,27 @@ private:
     const AuditEnvironment* previous_;
 };
 
-inline bool audit_flag(const char* name, bool fallback, bool* found) {
+inline bool audit_flag(const char* name, bool fallback, bool* found, bool* from_environment = nullptr) {
     const AuditEnvironment* current = active_audit_environment();
-    if (current) return current->find_flag(name, fallback, found);
+    if (current) return current->find_flag(name, fallback, found, from_environment);
     static const AuditEnvironment defaults;
     (void)defaults.find_flag(name, fallback, found);
     if (!*found) return fallback;
     const AuditEnvironment snapshot = AuditEnvironment::read();
-    const bool result = snapshot.find_flag(name, fallback, found);
+    const bool result = snapshot.find_flag(name, fallback, found, from_environment);
     return *found ? result : fallback;
 }
 
-inline std::string audit_choice(const char* name) {
+inline std::string audit_choice(const char* name, bool* from_environment = nullptr) {
     const AuditEnvironment* current = active_audit_environment();
+    const bool build = std::strcmp(name, "XHDFE_MLSMR_BUILD") == 0;
     if (!current) {
         const AuditEnvironment snapshot = AuditEnvironment::read();
-        return std::strcmp(name, "XHDFE_MLSMR_BUILD") == 0
-                   ? snapshot.build : snapshot.edge_order;
+        if (from_environment) *from_environment = build ? snapshot.supplied_build : snapshot.supplied_edge_order;
+        return build ? snapshot.build : snapshot.edge_order;
     }
-    return std::strcmp(name, "XHDFE_MLSMR_BUILD") == 0
-               ? current->build : current->edge_order;
+    if (from_environment) *from_environment = build ? current->supplied_build : current->supplied_edge_order;
+    return build ? current->build : current->edge_order;
 }
 
 inline int audit_packed_block_bytes() {

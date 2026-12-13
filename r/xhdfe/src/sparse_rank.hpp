@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -42,6 +43,7 @@
 
 #include "hdfe/deterministic_parallel.hpp"
 #include "hdfe/parallel_work_observer.hpp"
+#include "fit_optimisation_log.hpp"
 
 // The runner uses OpenMP whenever the translation unit is compiled with it
 // (the core defines HDFE_USE_OPENMP as well; a test built with -fopenmp alone
@@ -61,20 +63,19 @@ constexpr std::uint64_t kBudgetBytes = std::uint64_t{256} << 20;
 // XHDFE_SPARSE_RANK: "0" restores today's serial branches; anything else, or
 // nothing, keeps the ranking. Read once per process.
 inline bool enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("XHDFE_SPARSE_RANK");
-        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
-    }();
+    namespace opt = optimisation;
+    const auto on = runtime_cached([] { return opt::exact_switch("XHDFE_SPARSE_RANK", true); });
+    opt::inherited(opt::Feature::SparseRank, on);
+    if (!on) opt::off(opt::Feature::SparseRank);
     return on;
 }
 
 // The rule of cpu_profile_enabled() in the core.
 inline bool profile_enabled() {
-    static const bool on = [] {
-        const char* raw = std::getenv("XHDFE_PROFILE_CPU");
+    return runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_PROFILE_CPU");
         return raw != nullptr && *raw != '\0' && *raw != '0';
-    }();
-    return on;
+    });
 }
 
 inline int popcount64(std::uint64_t x) noexcept {
@@ -549,6 +550,14 @@ bool nested_by_rank(const int* fe, const int* clusters, int n, const Index& inde
 inline void profile_line(const char* site, const char* path, const char* reason, int n,
                          int min_id, int max_id, int levels, int team,
                          const std::chrono::steady_clock::time_point& start) {
+    // The rank sites already call this after the choice, even with no trace.
+    if (optimisation::current && std::strcmp(path, "bitmap") == 0) {
+        optimisation::start(optimisation::Feature::SparseRank);
+        optimisation::accept(optimisation::Feature::SparseRank, team);
+    } else if (optimisation::current && std::strcmp(path, "serial") == 0 &&
+               std::strcmp(reason, "off") != 0) {
+        optimisation::gate(optimisation::Feature::SparseRank, false, "budget");
+    }
     if (!profile_enabled()) {
         return;
     }

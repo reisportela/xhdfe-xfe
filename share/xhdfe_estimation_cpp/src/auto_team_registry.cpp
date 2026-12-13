@@ -2,6 +2,7 @@
 // include/hdfe/auto_team_registry.hpp for the contract and the file layout.
 
 #include "hdfe/auto_team_registry.hpp"
+#include "fit_optimisation_log.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -77,36 +78,48 @@ thread_local AutoTeamRegistration* t_outermost = nullptr;
 // Leases whose release could not be written. Any later registry operation of
 // this process removes them. Lock-free so that it stays usable after fork().
 constexpr std::size_t kPendingReleaseSlots = 16;
-std::atomic<std::uint64_t> g_pending_release[kPendingReleaseSlots];
+struct PendingRelease {
+    std::atomic_flag locked = ATOMIC_FLAG_INIT;
+    std::uint64_t lease = 0;
+    std::uint64_t device = 0;
+    std::uint64_t inode = 0;
+};
+PendingRelease g_pending_release[kPendingReleaseSlots];
 
-void remember_pending_release(std::uint64_t lease) noexcept {
+template <typename Visit>
+bool visit_pending_release(Visit visit) noexcept {
     for (auto& slot : g_pending_release) {
-        std::uint64_t expected = 0;
-        if (slot.compare_exchange_strong(expected, lease)) {
-            return;
-        }
-    }
-}
-
-bool pending_release(std::uint64_t lease) noexcept {
-    if (lease == 0) {
-        return false;
-    }
-    for (const auto& slot : g_pending_release) {
-        if (slot.load() == lease) {
-            return true;
-        }
+        // Never wait on inherited state in a child after fork.
+        if (slot.locked.test_and_set(std::memory_order_acquire)) continue;
+        const bool finished = visit(slot);
+        slot.locked.clear(std::memory_order_release);
+        if (finished) return true;
     }
     return false;
 }
 
-void forget_pending_release(std::uint64_t lease) noexcept {
-    for (auto& slot : g_pending_release) {
-        std::uint64_t expected = lease;
-        if (slot.compare_exchange_strong(expected, 0)) {
-            return;
-        }
-    }
+void remember_pending_release(std::uint64_t device, std::uint64_t inode, std::uint64_t lease) noexcept {
+    visit_pending_release([&](PendingRelease& slot) {
+        if (slot.lease != 0) return false;
+        slot.device = device;
+        slot.inode = inode;
+        slot.lease = lease;
+        return true;
+    });
+}
+
+bool pending_release(std::uint64_t device, std::uint64_t inode, std::uint64_t lease) noexcept {
+    return lease != 0 && visit_pending_release([&](const PendingRelease& slot) {
+        return slot.lease == lease && slot.device == device && slot.inode == inode;
+    });
+}
+
+void forget_pending_release(std::uint64_t device, std::uint64_t inode, std::uint64_t lease) noexcept {
+    visit_pending_release([&](PendingRelease& slot) {
+        if (slot.lease != lease || slot.device != device || slot.inode != inode) return false;
+        slot.lease = 0;
+        return true;
+    });
 }
 
 bool blank(char c) noexcept {
@@ -156,8 +169,8 @@ std::string usable_directory(const char* raw) {
     return dir;
 }
 
-std::string registry_path() {
-    std::string dir = usable_directory(std::getenv("XHDFE_AUTO_TEAM_REGISTRY_DIR"));
+std::string registry_path(const char* override_path) {
+    std::string dir = usable_directory(override_path);
     if (dir.empty()) {
         struct stat st;
         if (::stat("/dev/shm", &st) == 0 && S_ISDIR(st.st_mode)) {
@@ -176,10 +189,14 @@ std::string registry_path() {
            std::to_string(static_cast<unsigned long long>(::getuid()));
 }
 
-// Chosen once per process.
-const std::string& cached_registry_path() {
-    static const std::string path = registry_path();
-    return path;
+std::string fit_registry_path() {
+    if (active_runtime_controls()) {
+        if (const char* path = runtime_value("XHDFE_AUTO_TEAM_REGISTRY_DIR")) return registry_path(path);
+        static const std::string builtin = registry_path(nullptr);
+        return builtin;
+    }
+    static const std::string legacy = registry_path(std::getenv("XHDFE_AUTO_TEAM_REGISTRY_DIR"));
+    return legacy;
 }
 
 // Opaque process start time; only equality is used. 0 when unknown.
@@ -367,8 +384,13 @@ public:
             close();
             return false;
         }
+        device = st.st_dev;
+        inode = st.st_ino;
         return true;
     }
+
+    std::uint64_t device = 0;
+    std::uint64_t inode = 0;
 
     void close() noexcept {
         if (fd_ >= 0) {
@@ -471,7 +493,7 @@ struct Census {
 // Discards dead or malformed records and this process's pending releases,
 // and counts the live records of others.
 Census sweep(std::vector<AutoTeamRecord>& records, std::uint64_t own_lease,
-             pid_t self, std::uint64_t self_start,
+             pid_t self, std::uint64_t self_start, const RegistryFile& file,
              std::vector<std::uint64_t>& released) {
     Census census;
     census.own = records.size();
@@ -485,7 +507,7 @@ Census sweep(std::vector<AutoTeamRecord>& records, std::uint64_t own_lease,
             census.own = i;
             continue;
         }
-        if (same_process && pending_release(record.lease)) {
+        if (same_process && pending_release(file.device, file.inode, record.lease)) {
             released.push_back(record.lease);
             record = AutoTeamRecord{};
             continue;
@@ -506,8 +528,14 @@ Census sweep(std::vector<AutoTeamRecord>& records, std::uint64_t own_lease,
 }  // namespace
 
 bool auto_team_coordination_enabled() noexcept {
-    static const bool enabled =
-        !switched_off(std::getenv("XHDFE_AUTO_TEAM_COORDINATION"));
+    namespace opt = optimisation;
+    const auto enabled = runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_AUTO_TEAM_COORDINATION");
+        return opt::Switch{!switched_off(raw), raw && *raw ?
+            opt::setting_source("XHDFE_AUTO_TEAM_COORDINATION", opt::Environment) : opt::Builtin};
+    });
+    opt::inherited(opt::Feature::AutoTeam, enabled);
+    if (!enabled) opt::off(opt::Feature::AutoTeam);
     return enabled;
 }
 
@@ -541,14 +569,21 @@ AutoTeamGrant AutoTeamRegistration::acquire(std::uint32_t kind, int requested,
     try {
         RegistryFile file;
         std::vector<AutoTeamRecord> records;
-        if (!file.open_locked(cached_registry_path(), kAcquireLockAttempts) ||
+        if (lease_ == 0) path_ = fit_registry_path();
+        if (!file.open_locked(path_, kAcquireLockAttempts) ||
             !file.load(records)) {
             return grant;
         }
+        if (lease_ != 0 && (device_ != file.device || inode_ != file.inode)) {
+            remember_pending_release(device_, inode_, lease_);
+            lease_ = 0;
+        }
+        device_ = file.device;
+        inode_ = file.inode;
         const pid_t self = ::getpid();
         const std::uint64_t self_start = self_start_time(self);
         std::vector<std::uint64_t> released;
-        Census census = sweep(records, lease_, self, self_start, released);
+        Census census = sweep(records, lease_, self, self_start, file, released);
 
         int team = grant.team;
         if (!explicit_request) {
@@ -582,7 +617,7 @@ AutoTeamGrant AutoTeamRegistration::acquire(std::uint32_t kind, int requested,
             return grant;
         }
         for (const std::uint64_t lease : released) {
-            forget_pending_release(lease);
+            forget_pending_release(device_, inode_, lease);
         }
         grant.reduced = team < grant.team;
         grant.team = team;
@@ -601,30 +636,33 @@ void AutoTeamRegistration::release() noexcept {
     try {
         RegistryFile file;
         std::vector<AutoTeamRecord> records;
-        if (file.open_locked(cached_registry_path(), kReleaseLockAttempts) &&
+        if (file.open_locked(path_, kReleaseLockAttempts) &&
+            device_ == file.device && inode_ == file.inode &&
             file.load(records)) {
             const pid_t self = ::getpid();
             std::vector<std::uint64_t> released;
             const Census census = sweep(records, lease, self,
-                                        self_start_time(self), released);
+                                        self_start_time(self), file, released);
             if (census.own < records.size()) {
                 records[census.own] = AutoTeamRecord{};
             }
             if (file.store(records)) {
                 for (const std::uint64_t done : released) {
-                    forget_pending_release(done);
+                    forget_pending_release(device_, inode_, done);
                 }
                 return;
             }
         }
     } catch (...) {
     }
-    remember_pending_release(lease);
+    remember_pending_release(device_, inode_, lease);
 }
 
 #else  // no registry on this platform: every grant is the request
 
 bool auto_team_coordination_enabled() noexcept {
+    optimisation::state(optimisation::Feature::AutoTeam, optimisation::Unavailable,
+                        "platform");
     return false;
 }
 

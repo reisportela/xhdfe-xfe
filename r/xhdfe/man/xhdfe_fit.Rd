@@ -171,7 +171,8 @@ heuristics; see \code{\link{xhdfe}}.}
 reduced-system tier for this fit; see \code{\link{xhdfe}}.}
 
 \item{weighted_cpu_route}{Logical scalar, default \code{FALSE}. With
-\code{TRUE}, request CPU for eligible weighted CUDA fits. See \code{\link{xhdfe}}.}
+\code{TRUE}, request CPU for eligible weighted CUDA fits and report
+\code{gpu_status_code} 7. See \code{\link{xhdfe}}.}
 
 \item{reduced_pcg_cuda}{\code{NULL} (default), \code{TRUE} or \code{FALSE}:
 the CUDA variant of that tier for this fit, on CUDA fits only; see

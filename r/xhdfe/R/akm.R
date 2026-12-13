@@ -55,8 +55,11 @@
 #'   \code{n_matches}, \code{n_movers}, \code{n_stayers}, ...), plus truthful
 #'   thread/backend diagnostics including \code{threads_requested},
 #'   \code{threads_effective}, \code{threads_used},
-#'   \code{parallel_workers_active}, and \code{thread_capacity}.
-#' @seealso \code{\link{xhdfe_akm_kss}}
+#'   \code{parallel_workers_active}, and \code{thread_capacity}. With
+#'   frequency weights, \code{n_obs_input}, \code{n_obs_connected} and
+#'   \code{n_obs} count weighted person-years. The \code{keep} mask still
+#'   indexes input rows.
+#' @seealso \code{\link{xhdfe_akm_kss}}, \code{\link{xhdfe_examples}}
 #' @export
 xhdfe_akm_leave_out_set <- function(worker, firm, fweights = NULL,
                                     num_threads = 0L, gpu = FALSE,
@@ -110,8 +113,9 @@ xhdfe_akm_leave_out_set <- function(worker, firm, fweights = NULL,
 #'   machinery runs.
 #' @param leave_out_level \code{"match"} (default, Saggio's default) or
 #'   \code{"obs"}.
-#' @param leverages \code{"auto"} (exact when the input has at most
-#'   \code{exact_max_rows} rows, else JLA), \code{"exact"} or \code{"jla"}.
+#' @param leverages \code{"auto"} (exact up to \code{exact_max_rows} input
+#'   person-years before leave-out pruning, else JLA), \code{"exact"} or
+#'   \code{"jla"}. Frequency weights count their sum at this threshold.
 #' @param jla_draws Rademacher simulations for the JLA path (default 200).
 #' @param seed Seed for deterministic JLA streams. Different thread counts or
 #'   backends preserve the estimator and FP64 tolerance but can differ at the
@@ -211,6 +215,7 @@ xhdfe_akm_leave_out_set <- function(worker, firm, fweights = NULL,
 #' @references Kline P., Saggio R., Soelvsten M. (2020), Econometrica;
 #'   Andrews M. et al. (2008), JRSS-A; Abowd J., Kramarz F., Margolis D.
 #'   (1999), Econometrica.
+#' @seealso \code{\link{xhdfe_akm_leave_out_set}}, \code{\link{xhdfe_examples}}
 #' @examples
 #' \donttest{
 #' n_w <- 100; n_f <- 12; reps <- 4

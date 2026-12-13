@@ -3,6 +3,8 @@
 
 #include <Eigen/Dense>
 
+#include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <memory>
 #include <vector>
@@ -44,17 +46,19 @@ struct GroupIndividualStructure {
 // predicts a long device solve and the CPU's own route selector would use
 // MLSMR on this fit, on the host with MLSMR. kCudaTailNone when no completion
 // ran (CPU fits, other routes, cache hits). The cold restart after a broken
-// CG stage (F2-B) is probed the same way: kCudaTailHostMlsmr when the host
-// MLSMR solved it from the original data; a restart kept on the device
-// reports kCudaTailNone, as in 2.30.1.
+// CG stage (F2-B) uses the same host method for the solver's internal routing.
+// Public diagnostics distinguish its fresh CPU projection from a continuation
+// on CUDA-transformed data. A restart kept on the device reports kCudaTailNone.
 constexpr int kCudaTailNone = 0;
 constexpr int kCudaTailDeviceLsmr = 1;
 constexpr int kCudaTailHostMlsmr = 2;
+constexpr int kCudaTailCpuRestartMlsmr = 3;
 
 inline const char* cuda_tail_name(int code) noexcept {
     return code == kCudaTailDeviceLsmr ? "device-lsmr"
          : code == kCudaTailHostMlsmr  ? "host-mlsmr"
-                                       : "none";
+         : code == kCudaTailCpuRestartMlsmr ? "host-mlsmr-restart"
+                                            : "none";
 }
 
 // Package C (18nov2026): the GPU status code of a weighted fit with two or more
@@ -64,6 +68,9 @@ inline const char* cuda_tail_name(int code) noexcept {
 // weighted_cpu_route. Only the code says so: the other GPU fields are the CPU
 // call's. 6 is taken (Gelbach reads it as not_applicable).
 constexpr int kGpuStatusWeightedCpuRoute = 7;
+// The accepted projection is from an independent CPU restart after CUDA work.
+// Code 8 is the AKM FWL CPU-reference policy.
+constexpr int kGpuStatusCpuRestartAfterCuda = 9;
 
 // Phase 5a: false under XHDFE_SLOPE_TEAM_INDEXERS=0 (read once per process in
 // fe_absorption.cpp), which keeps the serial identifier builds of the route with
@@ -188,6 +195,27 @@ struct AbsorptionResult {
     // rule (the only exit whose iterate the heterogeneous-slope continuation may certify and accept, see
     // HdfeOptions::slope_stage_accept), 2 any other breakdown or the budget.
     int cuda_cg_breakdown_reason = 0;
+    // Host continuations separate actual device work from the host iterations
+    // included in gpu_absorption_iterations. The internal flags above still
+    // select the numerical checks for the CUDA route that was requested.
+    int cuda_device_iterations = -1;
+    bool cuda_host_restarted_from_input = false;
+
+    bool cpu_restart_after_cuda() const noexcept {
+        return gpu_used && cuda_host_restarted_from_input;
+    }
+    int reported_gpu_iterations() const noexcept {
+        return cuda_device_iterations >= 0 ? cuda_device_iterations : gpu_absorption_iterations;
+    }
+    void add_prior_cuda_iterations(const AbsorptionResult& prior) noexcept {
+        if (cuda_device_iterations < 0 && prior.cuda_device_iterations < 0) return;
+        const auto total = static_cast<std::int64_t>(prior.reported_gpu_iterations()) + reported_gpu_iterations();
+        cuda_device_iterations = total > std::numeric_limits<int>::max()
+            ? std::numeric_limits<int>::max() : static_cast<int>(total);
+    }
+    int reported_cuda_tail() const noexcept {
+        return cpu_restart_after_cuda() ? kCudaTailCpuRestartMlsmr : cuda_tail;
+    }
 };
 
 struct HeterogeneousSlopeTerm {

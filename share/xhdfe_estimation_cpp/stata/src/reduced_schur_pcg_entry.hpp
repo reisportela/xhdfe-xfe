@@ -119,6 +119,9 @@ struct ReducedPcgOutcome {
     // exception); the result is the tier's without S1 and the fit writes no absorption-cache entry.
     bool joint_transient = false;
     bool split_transient = false;  // memory refusal or failed reservation; suppresses the cache write
+    bool joint_cuda_requested = false;  // input: the Stata fit admitted this route
+    int joint_cuda_discarded = 0;        // begun search steps of a declined hybrid attempt
+    int joint_cuda_applications = 0;     // factor applications in the certified CUDA transform
 };
 
 // Explicit per-fit options override the default, which reads the process

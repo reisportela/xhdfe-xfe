@@ -102,10 +102,11 @@ reporting identities and do not re-estimate either model.
 
 \examples{
 \dontrun{
+# Use fit from the Gelbach decomposition block in ?xhdfe_examples.
 rows <- xhdfe_gelbach_tidy(
-  fit, focal = "target", include_total = TRUE,
+  fit, focal = "value", include_total = TRUE,
   include_full = TRUE, conf_level = 0.95, share = "movement"
 )
-subset(rows, coefficient == "target")
+subset(rows, coefficient == "value")
 }
 }

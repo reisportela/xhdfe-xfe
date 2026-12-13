@@ -560,6 +560,7 @@ Rcpp::List build_results(const hdfe::v11::HdfeRegressorV11& reg) {
     out["tss"] = res.tss;
     out["tss_within"] = res.tss_within;
     out["saturated"] = res.is_saturated();
+    out["saturation_basis"] = "design_df";
 
     out["fe_num_levels"] = wrap_vector(res.fe_num_levels);
     out["fe_base_levels"] = wrap_vector(res.fe_base_levels);
@@ -1702,6 +1703,11 @@ Rcpp::List xhdfe_cpp_gelbach(Rcpp::NumericVector y,
     out["gpu_absorption_iterations"] = r.gpu_absorption_iterations;
     out["cuda_tail_code"] = r.cuda_tail_code;
     out["cuda_tail"] = std::string(hdfe::detail::cuda_tail_name(r.cuda_tail_code));
+    if (r.cuda_tail_code == hdfe::detail::kCudaTailHostMlsmr) {
+        out["cuda_tail_source"] = "cuda_sweeps";
+    } else if (r.cuda_tail_code == hdfe::detail::kCudaTailCpuRestartMlsmr) {
+        out["cuda_tail_source"] = "original_data";
+    }
     out["notes"] = r.notes;
     return out;
 }

@@ -35,7 +35,10 @@ A list with a logical \code{keep} mask over the input rows and the
   \code{n_matches}, \code{n_movers}, \code{n_stayers}, ...), plus truthful
   thread/backend diagnostics including \code{threads_requested},
   \code{threads_effective}, \code{threads_used},
-  \code{parallel_workers_active}, and \code{thread_capacity}.
+  \code{parallel_workers_active}, and \code{thread_capacity}. With
+  frequency weights, \code{n_obs_input}, \code{n_obs_connected} and
+  \code{n_obs} count weighted person-years. The \code{keep} mask still
+  indexes input rows.
 }
 \description{
 Computes the largest connected set of the worker-firm bipartite graph such
@@ -45,5 +48,5 @@ articulation workers are removed iteratively and workers observed only
 once are dropped).
 }
 \seealso{
-\code{\link{xhdfe_akm_kss}}
+\code{\link{xhdfe_akm_kss}}, \code{\link{xhdfe_examples}}
 }

@@ -131,20 +131,31 @@
 #' @param ci_method \code{"percentile"} or \code{"basic"}.
 #' @param min_valid_reps Minimum valid replications; defaults to 90 percent.
 #' @param store_draws Store complete valid-replication draws.
-#' @param require_gpu_used Fail a requested-GPU replication on fallback.
+#' @param require_gpu_used Require \code{gpu = TRUE} and actual GPU use in
+#'   the point fit and every counted replication. CPU use stops the point
+#'   fit or invalidates the corresponding replication.
 #' @param share_tol Absolute denominator threshold for bootstrap shares.
 #' @param ... Further arguments passed to \code{xhdfe_gelbach()}, including
 #'   \code{common_fes}, VCE, analytic weights and absorbed targets.
 #' @return An \code{xhdfe_gelbach} object with a \code{bootstrap} member.
 #' @examples
 #' \dontrun{
-#' boot <- xhdfe_gelbach_bootstrap(
-#'   y, x1, x2_groups = list(job = job_controls),
-#'   common_fes = list(year = year), method = "cluster_pairs",
-#'   bootstrap_cluster = worker, reps = 499, seed = 42
+#' library(xhdfe)
+#' data <- utils::read.csv(paste0(
+#'   "https://raw.githubusercontent.com/statsmodels/statsmodels/main/",
+#'   "statsmodels/datasets/grunfeld/grunfeld.csv"
+#' ))
+#' # The 39 replications illustrate the API.
+#' fit <- xhdfe_gelbach_bootstrap(
+#'   data$invest, data["value"],
+#'   x2_groups = list(capital = data["capital"]),
+#'   common_fes = list(year = data$year), fes = list(firm = data$firm),
+#'   method = "cluster_pairs", bootstrap_cluster = data$firm, reps = 39, seed = 42
 #' )
-#' boot$bootstrap$ledger
+#' cat(xhdfe_gelbach_etable(fit, panels = "levels", format = "markdown",
+#'                          interval = "bootstrap"))
 #' }
+#' @seealso \code{\link{xhdfe_examples}} for a public cluster-pairs example.
 #' @export
 xhdfe_gelbach_bootstrap <- function(
     y, x1, x2_groups = NULL, fes = NULL,
@@ -627,7 +638,8 @@ xhdfe_gelbach_bootstrap <- function(
 #' @param include_other Aggregate filtered components as
 #'   \code{Other (filtered)} so each panel preserves the accounting identity.
 #'   The aggregate SE uses the summed sub-block of the joint covariance,
-#'   including cross-component terms. Setting this to \code{FALSE} restores
+#'   including cross-component terms. It remains analytic when individual
+#'   rows display bootstrap intervals. Setting this to \code{FALSE} restores
 #'   the former filtered shape and warns that displayed rows do not close.
 #' @param digits Number of printed decimals.
 #' @param caption,notes Optional table text.
@@ -652,9 +664,10 @@ xhdfe_gelbach_bootstrap <- function(
 #' \code{x$notes} rather than silently dropping warnings.
 #' @examples
 #' \dontrun{
+#' # Use fit from the Gelbach decomposition block in ?xhdfe_examples.
 #' tab <- xhdfe_gelbach_etable(
-#'   fit, panels = "all", keep = "human", exact_match = TRUE,
-#'   labels = c(human = "Human capital"), include_other = TRUE,
+#'   fit, panels = "all", keep = "capital", exact_match = TRUE,
+#'   labels = c(capital = "Capital stock"), include_other = TRUE,
 #'   share_t_min = 3
 #' )
 #' }
@@ -1009,9 +1022,10 @@ xhdfe_gelbach_etable <- function(
 #'   does not add causal or path-dependent interpretation.
 #' @examples
 #' \dontrun{
+#' # Use fit from the Gelbach decomposition block in ?xhdfe_examples.
 #' specification <- xhdfe_gelbach_waterfall_data(
-#'   fit, focal = "target", keep = "human",
-#'   labels = c(human = "Human capital"), include_other = TRUE
+#'   fit, focal = "value", keep = "capital",
+#'   labels = c(capital = "Capital stock"), include_other = TRUE
 #' )
 #' }
 #' @export
@@ -1102,8 +1116,9 @@ xhdfe_gelbach_waterfall_data <- function(
 #' @return Invisibly, the waterfall specification.
 #' @examples
 #' \dontrun{
+#' # Use fit from the Gelbach decomposition block in ?xhdfe_examples.
 #' xhdfe_gelbach_coefplot(
-#'   fit, focal = "target", keep = "human", annotate_shares = TRUE,
+#'   fit, focal = "value", keep = "capital", annotate_shares = TRUE,
 #'   include_other = TRUE
 #' )
 #' }

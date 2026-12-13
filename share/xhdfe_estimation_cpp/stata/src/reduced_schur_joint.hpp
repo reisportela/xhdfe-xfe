@@ -196,6 +196,15 @@ inline int joint_slot(int k) noexcept {
     return k == 3 ? 0 : k == kJointProbeEarly ? 1 : k == 7 ? 2 : k == kJointProbeLate ? 3 : -1;
 }
 
+// The hybrid uses the CUDA operator only for the iterative search product.
+// Residual replacement and the energy verdict keep their existing products.
+struct JointSearchProduct {
+    void* context = nullptr;
+    void (*apply)(void*, const double*, double*, int) = nullptr;
+    std::size_t extra_host_bytes = 0;
+    bool* probed = nullptr;  // records the decision even if a subsequent device product throws
+};
+
 // What the probe and the continuation receive from run_group: views of its live state, and copies
 // of its iteration count and clock (handed back by joint_step), so that no address of run_group's
 // own scalars escapes.
@@ -224,6 +233,7 @@ struct JointState {
     const double* minv;
     const double* diag;
     std::chrono::steady_clock::time_point t_iterate;
+    JointSearchProduct search_product;
 };
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -270,6 +280,7 @@ bool joint_probe(JointState<W>& s, bool replaced) {
     }
     if (!any) return false;
     ++er.probes;
+    if (s.search_product.probed != nullptr) *s.search_product.probed = true;
     er.probe_iteration = k;
     er.probe_rate = worst;
     er.probe_remaining = remaining;
@@ -288,11 +299,13 @@ bool joint_probe(JointState<W>& s, bool replaced) {
         er.probe_decision = "cost";
         return false;
     }
+    const std::size_t base_bytes = s.rep.bytes + s.rep.apply_extra;
+    const std::size_t room = s.cfg.memory_budget > base_bytes ? s.cfg.memory_budget - base_bytes : 0;
+    const std::size_t used = base_bytes + std::min(room, s.search_product.extra_host_bytes);
     if (!er.counted) {
         // Round 02 (Astra): the count's peak is admitted against what the attempt has left, before it runs: the key
         // buffers of the blocks (each reserved once at its widest segment, so together at most nb C_op keys of 4
         // bytes; round 03) and the per-block sums and flags.
-        const std::size_t used = s.rep.bytes + s.rep.apply_extra;
         const std::size_t left = s.cfg.memory_budget > used ? s.cfg.memory_budget - used : 0;
         const long double keys = static_cast<long double>(s.g.nb) * static_cast<long double>(s.g.C_op);
         const long double blocks = static_cast<long double>(s.g.op_bounds.size());
@@ -354,7 +367,7 @@ bool joint_probe(JointState<W>& s, bool replaced) {
     request.lanes = W;
     request.paid_passes = left > it ? static_cast<long long>(std::floor(left / it)) : 0;
     request.memory_budget = s.cfg.memory_budget;
-    request.memory_used = s.rep.bytes + s.rep.apply_extra;
+    request.memory_used = used;
     request.steps_left = s.max_iter - k;
     request.recurrence_bytes = static_cast<std::size_t>(s.g.m) * W * sizeof(double) + 64U;  // q_z
     request.fail_at = s.cfg.test_joint_fail;  // tests only (a build step; Restart is the continuation's)
@@ -747,7 +760,10 @@ Decline joint_continue(JointState<W>& s, bool replaced) {
             publish();
             return fail("ceiling", first);
         }
-        apply_operator<W>(g, team, pv, q, T, work);
+        if (s.search_product.apply != nullptr)
+            s.search_product.apply(s.search_product.context, pv, q, k + 1);
+        else
+            apply_operator<W>(g, team, pv, q, T, work);
         ++er.operator_passes;
         lane_sums<W, 1>(m, team, work, tot, [&](int i, double* acc) {
             const std::size_t base = static_cast<std::size_t>(i) * W;
@@ -884,7 +900,8 @@ RPCG_NOINLINE JointOutcome joint_step(const Problem& p, const Config& cfg, const
                                       double* T, const double* vbar, const double* corr, const double* const* col,
                                       const double* minv, const double* diag,
                                       std::chrono::steady_clock::time_point t_iterate, bool replaced, int* k_out,
-                                      std::chrono::steady_clock::time_point* t_out) {
+                                      std::chrono::steady_clock::time_point* t_out,
+                                      JointSearchProduct search_product = {}) {
     EscalationReport& er = rep.escalation;
     *k_out = k;
     *t_out = t_iterate;
@@ -894,7 +911,7 @@ RPCG_NOINLINE JointOutcome joint_step(const Problem& p, const Config& cfg, const
         er.mu[slot][w] = lane[w].active && cfg.chat_stop > 0.0 ? lane[w].chat / cfg.chat_stop : kInf;
     if (k != kJointProbeEarly && k != kJointProbeLate) return JointOutcome::Jacobi;
     JointState<W> s{p,  cfg, g, team, work, col0, width, rep,  lane, k,    max_iter, gv,
-                    x,  r,   pv, q,   T,    vbar, corr,  col,  minv, diag, t_iterate};
+                    x,  r,   pv, q,   T,    vbar, corr,  col,  minv, diag, t_iterate, search_product};
     if (!joint_probe<W>(s, replaced)) {
         *t_out = s.t_iterate;
         return JointOutcome::Jacobi;

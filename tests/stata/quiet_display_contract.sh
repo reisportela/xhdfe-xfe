@@ -72,17 +72,59 @@ leg() {
   grep -qxF "QD_LEG env=[$want_env] opt=[$want_opt]" "$log" || fail "$dir: leg setting $(grep '^QD_LEG ' "$log")"
 }
 raw() { awk -v t="$2" '$0 == "QD_BEGIN " t {on=1} on {print} $0 == "QD_END " t {on=0}' "$1/quiet_display_contract.log"; }
-# seg <folder> <tag>: the delimited segment; in an O or N leg without the option text.
+# Only the new optimisation entries are compared separately, so a pre-schema
+# reference still compares every result it posted.
 seg() {
   case "$1" in
     O_*) raw "$1" "$2" | sed "s/ $OFF//g" ;;
     N_*) raw "$1" "$2" | sed "s/ $ON//g" ;;
     *) raw "$1" "$2" ;;
-  esac
+  esac | awk '
+    function diagnostic(line) {
+      return line ~ /^[[:space:]]*e\((opt_diag_version|opt_diagnostics|opt_tuning|opt_tuning_keys|opt_diagnostic_scope|opt_diagnostic_detail|opt_compat_ignored|opt_mlsmr_skipped_pairs|opt_used|opt_outcomes|opt_settings|opt_settings_mode|opt_setting_origins|opt_firststage_settings|opt_setting_outcomes)\)[[:space:]]*[:=]/
+    }
+    {
+      # ereturn list can wrap a long name onto an indented continuation line.
+      if (heading != "") {
+        continuation = $0
+        sub(/^[[:space:]]+/, "", continuation)
+        if (diagnostic(heading continuation)) {
+          heading = ""
+          next
+        }
+        print heading
+        heading = ""
+      }
+      if (diagnostic($0)) next
+      if ($0 ~ /^[[:space:]]*e\(opt_[a-z_]+$/) {
+        heading = $0
+        next
+      }
+      print
+    }
+    END { if (heading != "") print heading }'
+}
+optimisation_seg() {
+  awk -v t="$2" '$0 == "QD_OPT_BEGIN " t {on=1} on {print} $0 == "QD_OPT_END " t {on=0}' "$1/quiet_display_contract.log"
+}
+optimisation_display() {
+  local folder=$1 tag=$2 got want_request=1 want_source=0
+  got=$(grep -F "QD_QUIET $tag " "$folder/quiet_display_contract.log")
+  [ -n "$got" ] || return 0
+  case "$folder" in O_*) want_request=0; want_source=1 ;; N_*) want_source=1 ;; esac
+  if ! awk -v request="$want_request" -v source="$want_source" '
+      $3 != request || $4 != source {exit 1}
+      request == 0 && ($6 != 0 || $7 != 0 || $8 != 0 || $10 != 2 || $12 != "quiet_display=off") {exit 1}
+      request == 1 && $8 == 1 && ($10 != 0 || $12 != "quiet_display=none") {exit 1}
+      request == 1 && $8 == 0 && ($10 != 3 && $10 != 5) {exit 1}
+    ' <<<"$got"; then
+    fail "$tag: unexpected quiet_display diagnostics in $folder"
+  fi
 }
 # same <tag> <folder> <folder>...: the segment <tag> is present and identical in every folder.
 same() {
   local tag=$1 first=$2; shift 2
+  local opt_reference="" opt_segment folder
   local ref; ref=$(seg "$first" "$tag")
   if [ "$(printf '%s\n' "$ref" | grep -c .)" -lt 3 ]; then fail "$tag: empty segment in $first"; return; fi
   if printf '%s\n' "$ref" | grep -q "quietdisplay"; then fail "$tag: $first names quietdisplay"; fi
@@ -93,6 +135,24 @@ same() {
       fail "$tag $first != $other"; diff <(printf '%s\n' "$ref") <(seg "$other" "$tag") | head -n 20
     fi
   done
+  for folder in "$first" "$@"; do
+    opt_segment=$(optimisation_seg "$folder" "$tag")
+    [ -n "$opt_segment" ] || continue
+    optimisation_display "$folder" "$tag"
+    if [ -z "$opt_reference" ]; then
+      opt_reference=$opt_segment
+    elif [ "$opt_reference" != "$opt_segment" ]; then
+      fail "$tag: other optimisation diagnostics differ in $folder"
+      diff <(printf '%s\n' "$opt_reference") <(printf '%s\n' "$opt_segment") | head -n 20
+    fi
+  done
+  if [ -n "$opt_reference" ]; then
+    for folder in "$@"; do
+      if [ -z "$(optimisation_seg "$folder" "$tag")" ]; then
+        fail "$tag: diagnostics missing from $folder"
+      fi
+    done
+  fi
 }
 # recorded <O or N folder> <tag>: e(cmdline) of the leg records its option
 # (the deletion in seg is not vacuous), and only there.

@@ -1,4 +1,5 @@
 #include "ols.hpp"
+#include "fit_optimisation_log.hpp"
 #include "mixed_network.hpp"
 #include "wide_float.hpp"
 #include "wide_covariance.hpp"
@@ -40,10 +41,10 @@ namespace detail {
 // Phase 5b: the one reader of XHDFE_CLUSTER_SHARED_PASSES (once per process); "0"
 // keeps today's passes of multi-way clustering everywhere.
 bool cluster_shared_passes_enabled() {
-    static const bool on = [] {
-        const char* raw = std::getenv("XHDFE_CLUSTER_SHARED_PASSES");
-        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
-    }();
+    namespace opt = optimisation;
+    const auto on = runtime_cached([] { return opt::exact_switch("XHDFE_CLUSTER_SHARED_PASSES", true); });
+    opt::inherited(opt::Feature::Multiway, on);
+    if (!on) opt::off(opt::Feature::Multiway);
     return on;
 }
 
@@ -52,10 +53,10 @@ namespace {
 thread_local int ols_comparable_depth = 0;
 
 bool ols_fused_cluster_switch() {
-    static const bool on = [] {
-        const char* raw = std::getenv("XHDFE_OLS_FUSED_CLUSTER");
-        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
-    }();
+    namespace opt = optimisation;
+    const auto on = runtime_cached([] { return opt::exact_switch("XHDFE_OLS_FUSED_CLUSTER", true); });
+    opt::inherited(opt::Feature::Cluster, on);
+    if (!on) opt::off(opt::Feature::Cluster);
     return on;
 }
 }  // namespace
@@ -78,16 +79,16 @@ bool ols_comparable_scope_active() noexcept {
 
 // Defined in fe_absorption.cpp: 0/off/false/no and 1/on/true/yes, anything else the default.
 bool mlsmr_env_enabled(const char* name, bool default_value);
+bool mlsmr_env_enabled(const char* name, bool default_value, optimisation::Source* source, bool record = true);
 
 namespace {
 
 // The cluster_passes lines of phase 5b, on the cpu_profile channel.
 bool ols_profile_enabled() {
-    static const bool enabled = [] {
-        const char* raw = std::getenv("XHDFE_PROFILE_CPU");
+    return runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_PROFILE_CPU");
         return raw != nullptr && *raw != '\0' && *raw != '0';
-    }();
-    return enabled;
+    });
 }
 
 // Low-memory package L3.1-C, C1: without weights the multi-way OLS stage and the
@@ -95,8 +96,30 @@ bool ols_profile_enabled() {
 // scaled by sqrt(w) only when there were weights, and are still made then.
 // XHDFE_MULTIWAY_INPUT_COPY=1 restores the three copies. Read once per process.
 bool multiway_input_copy_enabled() {
-    static const bool on = mlsmr_env_enabled("XHDFE_MULTIWAY_INPUT_COPY", false);
-    return on;
+    namespace opt = optimisation;
+    const auto request = runtime_cached([] {
+        opt::Source source = opt::Builtin;
+        const bool on = mlsmr_env_enabled("XHDFE_MULTIWAY_INPUT_COPY", false, &source);
+        return opt::Switch{on, source};
+    });
+    opt::configure(opt::Feature::MultiwayInputCopy, request);
+    return request;
+}
+
+void record_multiway_input_copy(bool copied, bool weighted, int copies) noexcept {
+    namespace opt = optimisation;
+    if (!opt::current) return;
+    auto& row = (*opt::current)[opt::Feature::MultiwayInputCopy];
+    if (weighted) {
+        row.gate(false, "weights_require_scaling");
+        row.fallback = opt::Baseline;
+    } else if (copied) {
+        row.state(opt::Off, "legacy_copy", opt::Baseline);
+    } else {
+        row.start();
+        row.accept(row.effective.value_or(0.0));
+    }
+    if (copied) row.effective = row.effective.value_or(0.0) + copies;
 }
 
 // Phase timings on the cpu_profile channel (XHDFE_PROFILE_CPU=1).
@@ -104,11 +127,7 @@ struct OlsPhaseTimer {
     explicit OlsPhaseTimer(const char* label)
         : label_(label), start_(std::chrono::steady_clock::now()) {}
     ~OlsPhaseTimer() {
-        static const bool enabled = [] {
-            const char* raw = std::getenv("XHDFE_PROFILE_CPU");
-            return raw != nullptr && *raw != '\0' && *raw != '0';
-        }();
-        if (enabled) {
+        if (ols_profile_enabled()) {
             std::fprintf(stderr, "cpu_profile label=%s ms=%g\n", label_,
                          1000.0 * std::chrono::duration<double>(
                                       std::chrono::steady_clock::now() - start_)
@@ -1445,6 +1464,7 @@ Eigen::MatrixXd compute_covariance(const Eigen::MatrixXd& xtx_inv,
         constexpr double kRunFastThreshold = 0.20;
         const bool use_run_fast = (run_frac >= kRunFastThreshold);
         if (nondecreasing && p <= 8 && ols_fused_cluster_active()) {
+            optimisation::start(optimisation::Feature::Cluster);
             // C1: reghdfe-comparable fits; the former passes follow below for every other fit.
             int fused_threads = 1;
 #ifdef HDFE_USE_OPENMP
@@ -1479,6 +1499,7 @@ Eigen::MatrixXd compute_covariance(const Eigen::MatrixXd& xtx_inv,
             cov =xtx_inv * fused.meat.selfadjointView<Eigen::Lower>() * xtx_inv;
             cov *= scale;
             if (!ieee_all_finite(cov)) throw OlsInferenceRangeError("covariance scaling overflow");
+            optimisation::accept(optimisation::Feature::Cluster, 1);
             return cov;
         }
         if (nondecreasing && p <= 8) {
@@ -1625,6 +1646,7 @@ Eigen::MatrixXd compute_covariance(const Eigen::MatrixXd& xtx_inv,
         std::unique_ptr<double[]> team_scores;
         std::unique_ptr<double[]> team_u_sums;
         if (runs_on_team) {
+            optimisation::start(optimisation::Feature::Cluster);
             const std::ptrdiff_t cells = static_cast<std::ptrdiff_t>(range) * static_cast<std::ptrdiff_t>(p);
             team_scores.reset(new double[static_cast<std::size_t>(cells)]);
             team_u_sums.reset(new double[static_cast<std::size_t>(range)]);
@@ -1853,6 +1875,7 @@ Eigen::MatrixXd compute_covariance(const Eigen::MatrixXd& xtx_inv,
         cov = xtx_inv * meat_lower * xtx_inv;
         cov *= scale;
         if (!ieee_all_finite(cov)) throw OlsInferenceRangeError("covariance scaling overflow");
+        if (runs_on_team) optimisation::accept(optimisation::Feature::Cluster, 2);
         return cov;
     }
 
@@ -3799,11 +3822,13 @@ Eigen::MatrixXd multiway_cluster_sandwich_impl(
     // The caller maps only the remaining common scale from its slope block.
     // Phase 5b: the reconstruction only reads the carrier (it never fills it).
     try {
-        return compute_covariance_multiway(bread,WS,scores,residuals,weights,sqrt_ptr,clusters,
+        auto covariance = compute_covariance_multiway(bread,WS,scores,residuals,weights,sqrt_ptr,clusters,
                                            /*df_resid=*/0.0, static_cast<double>(n),
                                            &min_clusters, g_df,
                                            g_adj && g_df == ClusterDofMethod::Conventional,
                                            "recon", nullptr, passes, ws_ones, append_constant);
+        record_multiway_input_copy(copy_scores, weights != nullptr, 1);
+        return covariance;
     } catch (const OlsInferenceRangeError&) {
         // As in the wide OLS route, keep residual products in range before
         // forming the meat. Ordinary reconstructions retain their exact path.
@@ -3834,6 +3859,7 @@ Eigen::MatrixXd multiway_cluster_sandwich_impl(
                     checked_inference_product(OlsWide(covariance(i,j)), scale), scale).value();
             }
         }
+        record_multiway_input_copy(copy_scores, weights != nullptr, 1);
         return covariance;
     }
 }
@@ -3867,8 +3893,14 @@ Eigen::MatrixXd multiway_cluster_sandwich_with_constant(
 }
 
 bool multiway_scores_copy_enabled() {
-    static const bool on = mlsmr_env_enabled("XHDFE_MULTIWAY_SCORES_COPY", false);
-    return on;
+    namespace opt = optimisation;
+    const auto request = runtime_cached([] {
+        opt::Source source = opt::Builtin;
+        const bool on = mlsmr_env_enabled("XHDFE_MULTIWAY_SCORES_COPY", false, &source);
+        return opt::Switch{on, source};
+    });
+    opt::configure(opt::Feature::MultiwayScoreCopy, request);
+    return request;
 }
 
 OlsResult run_ols_multiway(const Eigen::VectorXd& y,
@@ -4228,6 +4260,7 @@ static OlsResult run_ols_multiway_with_score_low_impl(const Eigen::VectorXd& y,
     result.nobs = n;
     result.num_clusters = min_clusters;
     result.n1_normal = std::move(n1_normal);
+    record_multiway_input_copy(copy_inputs, weights != nullptr, 2);
     return result;
 }
 

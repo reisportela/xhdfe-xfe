@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.0.2  08dec2026}{...}
+{* *! version 1.0.2  13dec2026}{...}
 {vieweralsosee "xhdfegelbach" "help xhdfegelbach"}{...}
 {vieweralsosee "xhdfegelbachetable" "help xhdfegelbachetable"}{...}
 {vieweralsosee "xhdfegelbachcoefplot" "help xhdfegelbachcoefplot"}{...}
@@ -9,7 +9,7 @@
 {p2col :{cmd:xhdfegelbachbootstrap} {hline 2}}Full-refit pairs bootstrap for Gelbach coefficient-movement accounting{p_end}
 {p2colreset}{...}
 
-{pstd}{bf:Version 1.0.2 (08dec2026), distributed with xhdfegelbach 1.6.2.}{p_end}
+{pstd}{bf:Version 1.0.2 (13dec2026), distributed with xhdfegelbach 1.6.2.}{p_end}
 
 
 {title:Syntax}
@@ -29,7 +29,7 @@
 {synopt :{opth bootcluster(varname)}}explicit resampling unit for {cmd:cluster_pairs}{p_end}
 {synopt :{opt reps(#)}}attempted replications; default 999, minimum 2{p_end}
 {synopt :{opt seed(#)}}nonnegative reproducibility seed; default 0{p_end}
-{synopt :{opt minvalid(#)}}minimum successful refits; default ceil(0.9*reps){p_end}
+{synopt :{opt minvalid(#)}}minimum successful refits, from 2 through reps. Default ceil(0.9*reps).{p_end}
 {synopt :{opt bootci(type)}}{cmd:percentile} (default) or {cmd:basic}{p_end}
 {synopt :{opt level(#)}}bootstrap confidence level; default {cmd:c(level)}{p_end}
 {synopt :{opt requiregpu}}require real CUDA use for the point estimate and every counted refit{p_end}
@@ -112,7 +112,10 @@ The command returns the ordinary point matrices {cmd:r(delta)},
 {cmd:r(se)}, {cmd:r(total)}, {cmd:r(b_base)} and {cmd:r(b_full)}; the joint
 point covariance contract {cmd:r(cov)}, {cmd:r(total_cov)},
 {cmd:r(base_cov)}, {cmd:r(cov_delta_bbase)} and
-{cmd:r(cov_total_bbase)}; plus:{p_end}
+{cmd:r(cov_total_bbase)}.{p_end}
+
+{pstd}Each bootstrap interval matrix has rows {cmd:low}, {cmd:high},
+{cmd:se}, and {cmd:valid_count}. Share matrices store fractions.{p_end}
 
 {synoptset 38 tabbed}{...}
 {synopt:{cmd:r(bootstrap_delta_draws)}}group-major contribution draws{p_end}
@@ -123,7 +126,14 @@ point covariance contract {cmd:r(cov)}, {cmd:r(total_cov)},
 {synopt:{cmd:r(bootstrap_share_movement_draws)}}component/movement draws{p_end}
 {synopt:{cmd:r(bootstrap_full_share_base_draws)}}full/base draws{p_end}
 {synopt:{cmd:r(bootstrap_total_share_base_draws)}}movement/base draws{p_end}
-{synopt:{cmd:r(bootstrap_*_ci)}}four rows: low, high, bootstrap SE, valid count{p_end}
+{synopt:{cmd:r(bootstrap_delta_ci)}}component contribution intervals{p_end}
+{synopt:{cmd:r(bootstrap_total_ci)}}total coefficient movement intervals{p_end}
+{synopt:{cmd:r(bootstrap_base_ci)}}base coefficient intervals{p_end}
+{synopt:{cmd:r(bootstrap_full_ci)}}full coefficient intervals{p_end}
+{synopt:{cmd:r(bootstrap_share_base_ci)}}component contributions as shares of the base coefficient{p_end}
+{synopt:{cmd:r(bootstrap_share_movement_ci)}}component contributions as shares of total movement{p_end}
+{synopt:{cmd:r(bootstrap_full_share_base_ci)}}full coefficients as shares of base coefficients{p_end}
+{synopt:{cmd:r(bootstrap_total_share_base_ci)}}total movement as a share of the base coefficient{p_end}
 {synopt:{cmd:r(bootstrap_ledger)}}one row per attempt: valid, rc, n_rows, n_obs, n_singletons_dropped, identity_gap, gpu_used{p_end}
 {synopt:{cmd:r(reps_requested)}, {cmd:r(reps_valid)}, {cmd:r(reps_failed)}}replication counts{p_end}
 {synopt:{cmd:r(seed)}, {cmd:r(min_valid_reps)}}reproducibility seed and fail-closed valid-replication threshold{p_end}
@@ -137,7 +147,8 @@ point covariance contract {cmd:r(cov)}, {cmd:r(total_cov)},
 {synopt:{cmd:r(gpu_used_all_valid)}}real CUDA use in every valid refit{p_end}
 {synopt:{cmd:r(point_gpu_backend)}, {cmd:r(point_gpu_status)}}point backend diagnostics{p_end}
 {synopt:{cmd:r(point_cuda_tail)}}CUDA completion of the point estimate:
-{cmd:none}, {cmd:device-lsmr}, or {cmd:host-mlsmr} (see {help xhdfe}){p_end}
+{cmd:none}, {cmd:device-lsmr}, {cmd:host-mlsmr}, or {cmd:host-mlsmr-restart}
+(see {help xhdfe##opt_gpu:backend selection}){p_end}
 {synopt:{cmd:r(interval_status)}}nonregularity qualification{p_end}
 {synopt:{cmd:r(rng)}}Stata RNG reproducibility convention{p_end}
 {synopt:{cmd:r(version)}}bootstrap-command version and date{p_end}
@@ -150,7 +161,7 @@ point covariance contract {cmd:r(cov)}, {cmd:r(total_cov)},
 
 {pstd}Resample observations from the public automobile dataset.
 The small replication count is for illustration.{p_end}
-{phang2}{cmd:. use "https://www.stata-press.com/data/r19/auto.dta", clear}{p_end}
+{phang2}{cmd:. sysuse auto, clear}{p_end}
 {phang2}{cmd:. xhdfegelbachbootstrap price, x1(weight)}
 {cmd:x2groups("size = length : efficiency = mpg") method(pairs) reps(39) seed(42)}{p_end}
 {phang2}{cmd:. xhdfegelbachetable, panels(all) format(markdown) interval(bootstrap)}{p_end}

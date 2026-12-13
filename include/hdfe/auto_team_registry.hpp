@@ -2,6 +2,7 @@
 #define HDFE_AUTO_TEAM_REGISTRY_HPP
 
 #include <cstdint>
+#include <string>
 
 namespace hdfe {
 namespace detail {
@@ -101,6 +102,9 @@ private:
 
     AutoTeamRegistration* owner_ = nullptr;
     std::uint64_t lease_ = 0;
+    std::uint64_t device_ = 0;
+    std::uint64_t inode_ = 0;
+    std::string path_;
 };
 
 }  // namespace detail

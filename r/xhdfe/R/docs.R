@@ -148,7 +148,7 @@
 #'
 #' @references
 #' Portela, Miguel, and Tiago Tavares. 2026. "xhdfe: High-dimensional fixed
-#' effects regression via a C++ backend." Version 2.41.0.
+#' effects regression via a C++ backend." Version 2.42.0.
 #' \url{https://github.com/reisportela/xhdfe-xfe}
 #'
 #' Cornelissen, Thomas. 2008. "The Stata command felsdvreg to fit a linear
@@ -596,10 +596,10 @@ NULL
 #'   \code{e(absorption_method_used)}).
 #'   The reduced-system tier is on by default; its method,
 #'   \code{"reduced-pcg"} (code 8), is reported but cannot be requested.
-#'   \code{"krylov-pcg"} (code 9) is reported, never requested, when the
-#'   Krylov-PCG route is forced, for example by a mobility profile that
-#'   suggests it. Codes 1 to 3 name the sweep selected for the fit; they are
-#'   also reported when a route without a code of its own served it: the
+#'   \code{"krylov-pcg"} (code 9) is an output label for a fit published
+#'   by a forced Krylov-PCG route, for example from a mobility profile, or by
+#'   the reduced slope solver. Codes 1 to 3 name the sweep selected for
+#'   the fit. They also cover routes without a code of their own: the
 #'   exact projections of weighted designs whose effects have few levels, the exact
 #'   sparse solve and the conjugate-gradient accelerator of small path-like
 #'   two-way graphs, and the conjugate-gradient stage that can follow the GPU
@@ -760,10 +760,10 @@ NULL
 #'   absorber), or \code{"metal"} (reserved for Metal builds; errors where
 #'   unavailable). Requesting \code{"cuda"} or \code{"metal"} is
 #'   \emph{fail-closed}: if the GPU is not effectively used the fit stops
-#'   with an error, mirroring the Stata plugin's error 498 contract. With
-#'   \code{weighted_cpu_route = TRUE}, eligible fits run on the CPU and report
-#'   \code{gpu_status_code} 7. See the \emph{GPU backends} section for the rule, the
-#'   build recipe and the diagnostics to check.
+#'   with an error, mirroring the Stata plugin's error 498 contract. The
+#'   weighted CPU route (code 7) and a certified restart from the input
+#'   on the CPU (code 9) return estimates and report their own status.
+#'   See the \emph{GPU backends} section for the build recipe and diagnostics.
 #' @param na.action \code{"omit"} (default): rows with missing values in any
 #'   estimation variable (outcome, regressors, instruments, fixed-effect
 #'   ids, slope variables, clusters, weights, group/individual ids) are
@@ -839,6 +839,8 @@ NULL
 #'   identifiers, at least one with an intercept. \code{"schur"} selects the
 #'   diagonal preconditioner (CPU and CUDA); \code{"network"} selects the
 #'   forest preconditioner and \code{"direct"} the sparse direct solve (CPU).
+#'   On CPU, \code{"schur"} and \code{"direct"} also cover three fixed-effect
+#'   dimensions, one carrying a slope with its intercept.
 #'   Enable the reduced-system tier and use automatic absorption and convergence
 #'   in Comparable mode without saved effects or a saved group variable. Turn off
 #'   the absorption cache, FE-structure cache and mobility profile for these fits.
@@ -967,8 +969,9 @@ NULL
 #' \code{"metal"}) never silently falls back to the CPU: if the backend is
 #' unavailable, fails, does not converge on the GPU, or a CPU cache/profile
 #' result would be returned, the fit stops with an error -- mirroring the
-#' Stata command, which exits with error 498 in the same situations. The one
-#' exception is reported: see \strong{Weighted fits on CUDA} below.
+#' Stata command, which exits with error 498 in the same situations. A
+#' certified CPU restart and the requested weighted CPU route below return
+#' estimates with distinct status codes.
 #' After a successful GPU fit, validate real GPU use through the
 #' diagnostics on the result object: \code{gpu_used} must be \code{1} and
 #' \code{gpu_status} must be \code{"used"} (Stata: \code{e(gpu_used)==1},
@@ -978,10 +981,8 @@ NULL
 #' \strong{Certification boundary.} A GPU-use diagnostic proves execution,
 #' not universal numerical equivalence. Validation identifies the tested data,
 #' specifications and exact artifacts. A failed convergence or precision check
-#' raises an informative error and returns no estimates. Explicit CUDA requests
-#' do not substitute CPU estimates for a device result, except the reported
-#' weighted CPU route below (\code{gpu_status_code} 7), and Metal requests are rejected until that
-#' backend is implemented. Poor conditioning can amplify a small residual;
+#' raises an informative error and returns no estimates. Metal requests are
+#' rejected until that backend is implemented. Poor conditioning can amplify a small residual;
 #' no fixed tolerance guarantees arbitrary coefficient accuracy on every model.
 #'
 #' Small group/individual designs (at most 1500 FE columns and two million
@@ -1025,7 +1026,7 @@ NULL
 #' so: \code{gpu_used} 0 and \code{gpu_status_code} 7
 #' (\code{"weighted_cpu_route"}). \code{xhdfe_demean()} keeps its CUDA
 #' partial-out route with weights. \code{backend_requested} stays \code{"default"} for a request made by the
-#' environment. On CUDA such fits could pass the certificate and still lie
+#' environment. In earlier releases, CUDA fits could pass the certificate and still lie
 #' outside the comparable contract against reghdfe at tolerance 1e-12
 #' (coefficients up to 4.5e-7 and standard errors up to 2.8e-5 relative on a
 #' public fixture). The dimensions are counted as the fit receives them,
@@ -1057,7 +1058,7 @@ NULL
 #' a fit that requests CUDA.
 #'
 #' \strong{Known limitations.}
-#' With \code{retain_fes = TRUE} in Comparable mode, a fit can publish a
+#' With \code{save_fe = TRUE} in Comparable mode, a fit can publish a
 #' separate certified within projection and recover the effects afterwards.
 #' Its outcome reconstruction is then limited by FE recovery accuracy.
 #' Explicit methods, IV, heterogeneous slopes and grouped fits can publish
@@ -1065,8 +1066,7 @@ NULL
 #' Ordinary CUDA fits with two to four weighted
 #' categorical effects or four unweighted effects check the fixed-effect moments.
 #' A measured failure can trigger one device LSMR projection within the budget.
-#' For analytic, probability and importance weights, the Comparable
-#' correction covers up to 2,000,000 estimation rows.
+#' The check applies at all supported sample sizes.
 #' On CUDA, residuals have the accuracy of the CUDA fit. On Windows,
 #' near-perfect additive-cell fixtures returned exact coefficients and
 #' certified fits with relative covariance errors of 2.65e-9, 1.74e-4 and
@@ -1119,6 +1119,8 @@ NULL
 #'     result was produced \cr
 #'   7 \tab \code{weighted_cpu_route} \tab weighted fit with two or more
 #'     absorbed effects run on the CPU by design \cr
+#'   9 \tab \code{cpu_restart_after_cuda} \tab certified CPU restart from the
+#'     original data after a CUDA attempt \cr
 #' }
 #'
 #' As an alternative to the \code{backend} argument, the environment
@@ -1250,6 +1252,10 @@ NULL
 #'     \code{reduced_pcg_cuda = NULL}; it is read
 #'     once per process. The argument \code{reduced_pcg_cuda} overrides it fit
 #'     by fit.}
+#'   \item{\code{XHDFE_REDUCED_PCG_JOINT}}{controls whether an eligible CPU
+#'     fit can use the reduced-system tier's joint factor under the confirmed
+#'     stopping rule. Set \code{0} to disable it or \code{1} to enable it (the
+#'     default) before the first fit. R reads it once per process.}
 #'   \item{\code{XHDFE_REDUCED_PCG_TRACE}}{\code{1} writes the tier's plan and
 #'     decision to stderr; \code{2} adds the verified residual of each column
 #'     of a published fit.}
@@ -1311,11 +1317,9 @@ NULL
 #'
 #' @section Warnings and notes:
 #' \itemize{
-#'   \item \emph{Saturated designs.} If the absorbed model fits the data
-#'     perfectly (zero residual degrees of freedom), a note is emitted,
-#'     \code{saturated} is set to 1, adjusted R-squared statistics are
-#'     forced to 1, and standard errors are not identified. The reported
-#'     coefficients are still the exact within-OLS solution.
+#'   \item \emph{Saturated designs.} If the fit's design convention gives
+#'     no positive residual degrees of freedom, a note is emitted,
+#'     \code{saturated} is true and standard errors are unavailable.
 #'   \item \emph{Multiway-cluster PSD adjustment.} If the multiway-cluster
 #'     variance matrix requires the Cameron-Gelbach-Miller
 #'     positive-semi-definite adjustment, a warning is printed (matching
@@ -1437,8 +1441,11 @@ NULL
 #'     covariance block.}
 #'   \item{\code{ll}, \code{ll_0}}{log-likelihood and log-likelihood at
 #'     zeroed regressors, within (\code{e(ll)}, \code{e(ll_0)}).}
-#'   \item{\code{saturated}}{1 if the fitted design is saturated /
-#'     perfect-fit, 0 otherwise (\code{e(saturated)}).}
+#'   \item{\code{saturated}}{true when residual degrees of freedom under the
+#'     fit's design convention are non-positive, before the cluster limit or
+#'     a user-specified inference value (\code{e(saturated)}).}
+#'   \item{\code{saturation_basis}}{\code{"design_df"} when the fit assigns
+#'     \code{saturated} from its design degrees of freedom.}
 #'   \item{\code{has_intercept}}{whether a constant is reported
 #'     (\code{e(report_constant)}).}
 #' }
@@ -1494,7 +1501,8 @@ NULL
 #'     \code{"symmetric-gauss-seidel"}, \code{"jacobi"}, \code{"schwarz"},
 #'     \code{"lsmr"}, \code{"mlsmr"}, \code{"auto-mlsmr"},
 #'     \code{"reduced-pcg"} when the reduced-system tier published the fit, or
-#'     \code{"krylov-pcg"} when the forced Krylov-PCG route did).}
+#'     \code{"krylov-pcg"} when a forced Krylov-PCG route or the reduced
+#'     slope solver published the fit).}
 #'   \item{\code{absorption_method_code}}{numeric code with the same table
 #'     as Stata's \code{e(absorption_method_used)}: 0 auto, 1 gauss-seidel,
 #'     2 symmetric-gauss-seidel, 3 jacobi, 4 schwarz, 5 lsmr, 6 mlsmr,
@@ -1567,29 +1575,35 @@ NULL
 #'     (\code{e(tolerance_mode)}).}
 #'   \item{\code{gpu_used}}{1 if the GPU backend was effectively used, 0 if
 #'     the CPU path was used (\code{e(gpu_used)}).}
-#'   \item{\code{gpu_status_code}, \code{gpu_status}}{status code 0-5 or 7 and
+#'   \item{\code{gpu_status_code}, \code{gpu_status}}{status code 0-5, 7 or 9 and
 #'     its label (\code{e(gpu_status_code)}, \code{e(gpu_status)}); see the
 #'     \emph{GPU backends} section for the taxonomy.}
 #'   \item{\code{gpu_attempted}}{1 if GPU absorption was attempted
 #'     (\code{e(gpu_attempted)}).}
 #'   \item{\code{gpu_absorption_converged},
 #'     \code{gpu_absorption_iterations}}{convergence flag and iteration
-#'     count of the attempted GPU absorption; missing if not attempted
+#'     count for the attempted GPU absorption. On the host completion routes
+#'     the latter counts CUDA work only. A certified CPU restart reports an
+#'     unsuccessful device attempt and a converged fit
 #'     (\code{e(gpu_absorption_converged)},
 #'     \code{e(gpu_absorption_iterations)}).}
 #'   \item{\code{cuda_tail_code}, \code{cuda_tail}}{how the CUDA path
 #'     completed the projection of an unweighted Comparable fit with three
 #'     fixed effects: 0 \code{"none"} (no completion ran, or the restart
 #'     after a conjugate-gradient stage stayed on the GPU, as in 2.30.1), 1
-#'     \code{"device-lsmr"} (on the GPU), 2 \code{"host-mlsmr"} (on the CPU
-#'     with MLSMR, after the GPU sweeps, or from the original data when a
-#'     conjugate-gradient stage stopped without converging; \code{gpu_used}
-#'     stays 1; \code{iterations} then counts every GPU and CPU iteration
-#'     within one \code{maxiter} budget; a conjugate-gradient stage that
-#'     converges counts only its own iterations, on the CPU and the GPU)
+#'     \code{"device-lsmr"} (on the GPU), 2 \code{"host-mlsmr"} (CPU MLSMR on
+#'     the CUDA-transformed data, \code{gpu_used} 1), 3
+#'     \code{"host-mlsmr-restart"} (CPU MLSMR from the original data,
+#'     \code{gpu_attempted} 1 and \code{gpu_used} 0). On the two host routes,
+#'     \code{iterations} counts every stage within one \code{maxiter} budget
 #'     (\code{e(cuda_tail_code)}, \code{e(cuda_tail)}).}
+#'   \item{\code{cuda_tail_source}}{input to CPU MLSMR, \code{"cuda_sweeps"}
+#'     or \code{"original_data"}. Earlier saved fits with \code{"host-mlsmr"}
+#'     may have either source.}
 #'   \item{\code{backend_requested}}{the \code{backend} argument value
 #'     (cf. \code{e(gpu_backend_requested)}).}
+#'   \item{\code{gpu_backend}}{effective backend for the accepted projection,
+#'     \code{"cuda"} or \code{"cpu"} (cf. \code{e(gpu_backend)}).}
 #' }
 #'
 #' \strong{Fixed-effect recovery} (populated with \code{save_fe = TRUE})
@@ -1661,7 +1675,7 @@ NULL
 #'
 #' @references
 #' Portela, Miguel, and Tiago Tavares. 2026. "xhdfe: High-dimensional fixed
-#' effects regression via a C++ backend." Version 2.41.0.
+#' effects regression via a C++ backend." Version 2.42.0.
 #' \url{https://github.com/reisportela/xhdfe-xfe}
 #'
 #' Correia, Sergio. 2016. "reghdfe: Estimating linear models with multi-way
@@ -1948,6 +1962,9 @@ NULL
 #'   \code{\link{xhdfe}}; see its \emph{GPU backends} section.
 #' @param reduced_pcg \code{NULL} (default), \code{TRUE} or \code{FALSE}: the
 #'   reduced-system tier for this fit; see \code{\link{xhdfe}}.
+#' @param weighted_cpu_route Logical scalar, default \code{FALSE}. With
+#'   \code{TRUE}, request CPU for eligible weighted CUDA fits and report
+#'   \code{gpu_status_code} 7. See \code{\link{xhdfe}}.
 #' @param reduced_pcg_cuda \code{NULL} (default), \code{TRUE} or \code{FALSE}:
 #'   the CUDA variant of that tier for this fit, on CUDA fits only; see
 #'   \code{\link{xhdfe}}.

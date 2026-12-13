@@ -5198,6 +5198,7 @@ const char* gelbach_gpu_status_name(int code) {
         case 5: return "cpu_cache";
         case 6: return "not_applicable";
         case 7: return "weighted_cpu_route";  // package C: the full-model regressor's code
+        case detail::kGpuStatusCpuRestartAfterCuda: return "cpu_restart_after_cuda";
         default: return "not_requested";
     }
 }
@@ -6341,6 +6342,9 @@ GelbachResult decompose(const Eigen::VectorXd& y_in,
         options.use_gpu || res.gpu_attempted || res.gpu_status_code != 0;
     res.gpu_backend = res.gpu_used ? "cuda" : "cpu";
     res.gpu_status = gelbach_gpu_status_name(res.gpu_status_code);
+    if (res.gpu_status_code == detail::kGpuStatusCpuRestartAfterCuda) {
+        res.notes += "CPU MLSMR restarted the full-model projection from the original data after the CUDA attempt. ";
+    }
     if (!regu.results().converged) {
         res.converged = false;
         res.notes += "full-model absorption did not converge. ";

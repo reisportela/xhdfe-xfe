@@ -40,17 +40,9 @@ constexpr int kBoundedCudaProjectionRows = 2000000;
 
 #ifdef HDFE_USE_CUDA
 inline bool cuda_projection_scope(
-    std::size_t effects, bool weighted, Eigen::Index rows, const HdfeOptions& options) {
-    const bool strict = options.tolerance_mode == ToleranceMode::StrictResidual ||
-        options.strict_provenance || options.strict_sweep_exit != nullptr;
-    // The observed throughput regression is on the weighted Comparable path.
-    // Frequency-weight replication and the unweighted four-effect repair
-    // must keep the same precision check across changes in row representation.
-    const bool bounded_weighted_comparable =
-        weighted && !options.weights_are_frequencies && !strict;
+    std::size_t effects, bool weighted, Eigen::Index, const HdfeOptions& options) {
     return (options.tolerance_mode == ToleranceMode::ReghdfeComparable ||
             options.tolerance_mode == ToleranceMode::StrictResidual) &&
-        (!bounded_weighted_comparable || rows <= kBoundedCudaProjectionRows) &&
         !options.use_sparse_solver && !options.use_krylov &&
         ((weighted && effects >= 2 && effects <= 4) || (!weighted && effects == 4));
 }

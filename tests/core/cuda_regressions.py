@@ -38,7 +38,7 @@ def main():
     cases.append(('warm_budget', 'cuda_warm_budget.do',
                   [str(ROOT/'stata'), 'cuda', str(fixture), str(oracle)],
                   'CUDA_WARM_BUDGET_PASS'))
-    for mode in ('default', 'force'):
+    for mode in ('default', 'force', 'provenance-warm', 'provenance-cold'):
         cases.append(('tail_' + mode, 'cuda_tail_handover.do',
                       [str(ROOT/'stata'), str(fixture), str(oracle), mode],
                       'CUDA_TAIL_HANDOVER_STATA_PASS ' + mode))
@@ -52,21 +52,31 @@ def main():
                       'CUDA_TAIL_HANDOVER_STATA_PASS restart'))
     else:
         skipped.append('tail_restart: public fixture absent ' + str(D10M))
-    # F2-A: only tail_force forces the hand-over of the three-FE completion. Both tail
-    # cases trace the host Krylov solves (stderr, process.log) so the solver that
+    # The original F2-A cases trace the host Krylov solves (stderr, process.log) so the solver that
     # recomputes the stored residuals is recorded (R6 observation, no assertion).
-    # tail_restart also traces the restart ledger (one cuda_tail_restart line).
+    # The directed covariance fixtures exercise each hand-over in one fit and
+    # check the public iteration count against the stage ledger.
+    forced_trace = {'XHDFE_CUDA_TAIL_HANDOVER': 'force', 'XHDFE_GI_LSMR_TRACE': '1'}
     case_overrides = {'tail_default': {'XHDFE_MLSMR_TRACE': '1'},
                       'tail_force': {'XHDFE_CUDA_TAIL_HANDOVER': 'force',
                                      'XHDFE_MLSMR_TRACE': '1'},
+                      'tail_provenance-warm': forced_trace,
+                      'tail_provenance-cold': dict(forced_trace, XHDFE_TEST_CUDA_CG_BREAKDOWN='1'),
                       'tail_restart': {'XHDFE_GI_LSMR_TRACE': '1',
                                        'XHDFE_MLSMR_TRACE': '1'}}
     tail_line = re.compile(r'^(?:THREE_FE_TAIL|XFEPOUT_TAIL|CUDA_WARM_BUDGET_TAIL|'
-                           r'CUDA_TAIL_CPU|CUDA_TAIL_HANDOVER|CUDA_TAIL_RESIDUALS|'
+                           r'CUDA_TAIL_CPU|CUDA_TAIL_HANDOVER|CUDA_TAIL_RESIDUALS|CUDA_TAIL_PROVENANCE|'
                            r'CUDA_TAIL_RESTART_CPU|CUDA_TAIL_RESTART|'
                            r'CUDA_TAIL_RESTART_NOT_EXERCISED_ROUTE|'
                            r'DEVICE_ROUTE_UNGRADED_RESIDUALS) .*$', re.M)
     restart_line = re.compile(r'^cuda_tail_restart .*$', re.M)
+    handover_line = re.compile(r'^cuda_tail_handover .*$', re.M)
+    provenance_iterations = re.compile(
+        r'^CUDA_TAIL_PROVENANCE .* iterations=\s*(\d+)\s+cuda_iterations=\s*(\d+)'
+        r'\s+host_iterations=\s*(\d+)', re.M)
+    replay_section = re.compile(
+        r'^CUDA_TAIL_(CURRENT|LEGACY)_REPLAY_BEGIN [^\n]+\n(.*?)'
+        r'^CUDA_TAIL_\1_REPLAY_END [^\n]+$', re.M | re.S)
     artifacts = [ROOT/'stata/xhdfe.ado', ROOT/'stata/xhdfe.plugin',
                  ROOT/'stata/xfepout.ado', ROOT/'stata/xfepout.plugin',
                  ROOT/'tests/core/xfepout_covariance.py']
@@ -114,6 +124,34 @@ def main():
                 host_krylov_calls=stderr_text.count('xhdfe_krylov_trace atomic_scatter='),
                 host_mlsmr_preconditioners=stderr_text.count(
                     'xhdfe_mlsmr_trace preconditioner_start'))
+        if name.startswith('tail_provenance-'):
+            cold = name.endswith('-cold')
+            stage_lines = (restart_line if cold else handover_line).findall(stderr_text)
+            outcome = 'restart->host-mlsmr' if cold else 'host-mlsmr'
+            notice = ('Note: CPU MLSMR restarted absorption from the original data after the CUDA attempt.'
+                      if cold else
+                      'Note: CUDA sweeps contributed to absorption. CPU MLSMR completed the projection.')
+            old_notice = ('Note: CPU MLSMR completed absorption. '
+                          'The source of its input is unavailable in this stored result.')
+            expected_counts = None
+            if len(stage_lines) == 1:
+                ledger = dict(re.findall(r'(\w+)=(\S+)', stage_lines[0]))
+                earlier_device = 'counted_before' if cold else 'completed'
+                if ledger.get('outcome') == outcome:
+                    device = int(ledger[earlier_device]) + int(ledger['device_iterations'])
+                    host = int(ledger['host_iterations'])
+                    expected_counts = (device + host, device, host)
+            observed_counts = [tuple(map(int, row)) for row in provenance_iterations.findall(text)]
+            replay = dict(replay_section.findall(text))
+            current_notice = notice in replay.get('CURRENT', '').splitlines()
+            legacy_notice = (old_notice in replay.get('LEGACY', '').splitlines() and
+                             notice not in replay['LEGACY'].splitlines())
+            rows[-1].update(stage_lines=stage_lines, expected_counts=expected_counts,
+                            observed_counts=observed_counts, replay_notice=current_notice,
+                            legacy_replay_notice=legacy_notice)
+            if not (expected_counts and observed_counts == [expected_counts] and
+                    current_notice and legacy_notice):
+                rows[-1]['status'] = 'FAIL'
         if name == 'tail_restart':
             # Up to five CUDA fits stop at the first restart (route not deterministic):
             # PASS needs exactly one restart, handed to the host; five fits without a

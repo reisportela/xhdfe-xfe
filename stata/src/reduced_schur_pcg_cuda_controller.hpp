@@ -5,6 +5,7 @@
 // the CPU unless package 3-lite is in force; the formed residual and the
 // stopping rules stay exact.
 #include "reduced_schur_pcg.hpp"
+#include "reduced_schur_joint.hpp"
 namespace hdfe::reduced_cuda_controller {
 namespace rp = hdfe::reduced_pcg;
 using namespace rp;
@@ -43,9 +44,10 @@ struct HostPin {
     HostPin(const HostPin&) = delete;
     HostPin& operator=(const HostPin&) = delete;
 };
-template <int W, class IterativeOperator>
+template <int W, bool Hybrid, class IterativeOperator>
 inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g, const Team& team,
-                         Work& work, int col0, int width, Report& rep, IterativeOperator& iterative_operator) {
+                         Work& work, int col0, int width, Report& rep, IterativeOperator& iterative_operator,
+                         std::size_t joint_bytes, int* joint_steps, bool* joint_probed) {
     const int m = g.m, L = g.L, n = p.n;
     double* gv = work.g.data();
     double* x = work.arena.data();
@@ -261,6 +263,8 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
                 }
             return finish(Decline::Ceiling);
         }
+        // Debit a begun step even if the device or a later check declines it.
+        if constexpr (Hybrid) *joint_steps = std::max(*joint_steps, k + 1);
         iterative_operator.template apply<W>(g, team, pv, q, T, work);
         lane_sums<W, 1>(m, team, work, tot, [&](int i, double* acc) {
             const std::size_t base = static_cast<std::size_t>(i) * W;
@@ -441,6 +445,29 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
                 ln.have_prev = true;
             }
         }
+        if constexpr (Hybrid) {
+            if (joint_slot(k) >= 0) {
+                struct Search {
+                    IterativeOperator& op;
+                    const Geometry& geometry;
+                    const Team& team;
+                    double* scratch;
+                    Work& work;
+                    int& steps;
+                } search{iterative_operator, g, team, T, work, *joint_steps};
+                const JointSearchProduct product{&search,
+                    [](void* context, const double* in, double* out, int step) {
+                        auto& state = *static_cast<Search*>(context);
+                        state.steps = std::max(state.steps, step);
+                        state.op.template apply<W>(state.geometry, state.team, in, out, state.scratch, state.work);
+                    }, joint_bytes, joint_probed};
+                const JointOutcome outcome = joint_step<W>(p, cfg, g, team, work, col0, width, rep,
+                    lane, k, max_iter, gv, x, r, pv, q, T, vbar, corr, col, minv, diag,
+                    t_iterate, false, &k, &t_iterate, product);
+                if (outcome == JointOutcome::Failed) return finish(Decline::Joint);
+                if (outcome == JointOutcome::Done) break;
+            }
+        }
         bool still[W];
         for (int w = 0; w < W; ++w) still[w] = lane[w].active;
         lane_sums<W, 1>(m, team, work, tot, [&](int i, double* acc) {
@@ -491,9 +518,10 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
     return Decline::None;
 }
 
-template<class IterativeOperator>
+template<bool Hybrid = false, class IterativeOperator>
 inline Report solve(const Problem& p, const Config& cfg, IterativeOperator& iterative_operator,
-                    SolveStamps* stamps = nullptr) {
+                    SolveStamps* stamps = nullptr, std::size_t joint_bytes = 0,
+                    int* joint_steps = nullptr, bool* joint_probed = nullptr) {
     Report rep;
     // Package E, E4 (23nov2026): as in the CPU solve(), a failure of this one
     // allocation before the try declines the attempt for memory.
@@ -570,10 +598,22 @@ inline Report solve(const Problem& p, const Config& cfg, IterativeOperator& iter
             iterative_operator.begin_group(width);  // the real width, before each group (the last may be narrower)
             Decline d = Decline::None;
             switch (lanes) {
-                case 1: d = run_group<1>(p, cfg, g, team, work, col0, width, rep, iterative_operator); break;
-                case 2: d = run_group<2>(p, cfg, g, team, work, col0, width, rep, iterative_operator); break;
-                case 4: d = run_group<4>(p, cfg, g, team, work, col0, width, rep, iterative_operator); break;
-                default: d = run_group<8>(p, cfg, g, team, work, col0, width, rep, iterative_operator); break;
+                case 1:
+                    d = run_group<1, Hybrid>(p, cfg, g, team, work, col0, width, rep, iterative_operator,
+                        joint_bytes, joint_steps, joint_probed);
+                    break;
+                case 2:
+                    d = run_group<2, Hybrid>(p, cfg, g, team, work, col0, width, rep, iterative_operator,
+                        joint_bytes, joint_steps, joint_probed);
+                    break;
+                case 4:
+                    d = run_group<4, Hybrid>(p, cfg, g, team, work, col0, width, rep, iterative_operator,
+                        joint_bytes, joint_steps, joint_probed);
+                    break;
+                default:
+                    d = run_group<8, Hybrid>(p, cfg, g, team, work, col0, width, rep, iterative_operator,
+                        joint_bytes, joint_steps, joint_probed);
+                    break;
             }
             if (d != Decline::None) {
                 rep.decline = d;

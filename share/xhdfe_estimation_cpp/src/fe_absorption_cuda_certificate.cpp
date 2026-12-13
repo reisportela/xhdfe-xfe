@@ -218,11 +218,10 @@ struct CertificateAccumulationPlan {
 // self-contained here because those helpers have internal linkage in their
 // own translation units.
 inline bool certificate_profile_enabled() {
-    static const bool enabled = [] {
-        const char* raw = std::getenv("XHDFE_PROFILE_CPU");
+    return runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_PROFILE_CPU");
         return raw != nullptr && *raw != '\0' && *raw != '0';
-    }();
-    return enabled;
+    });
 }
 
 // XHDFE_CERTIFICATE_TEAM=0 keeps the level sums of every dimension in the

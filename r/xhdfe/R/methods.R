@@ -54,12 +54,28 @@ print.xhdfe <- function(x, digits = max(3L, getOption("digits") - 3L), ...) {
   cat(sprintf("Std. errors: %s | Converged: %s in %d iterations (%s)\n",
               se_label, ifelse(x$converged, "yes", "NO"), x$iterations,
               x$absorption_method_used))
-  if (isTRUE(x$gpu_used)) {
+  legacy_tail <- legacy_cuda_tail(x)
+  if (isTRUE(x$gpu_used) && !legacy_tail) {
     cat("GPU: used (", x$gpu_status, ", ", x$gpu_absorption_iterations,
         " absorber iterations)\n", sep = "")
   }
-  if (isTRUE(x$saturated)) {
-    cat("NOTE: saturated (perfect-fit) design; standard errors are not identified\n")
+  if (identical(x$gpu_status, "cpu_restart_after_cuda")) {
+    cat("Note: CPU MLSMR restarted absorption from the original data after the CUDA attempt.\n")
+  } else if (identical(x$cuda_tail_source, "cuda_sweeps")) {
+    cat("Note: CUDA sweeps contributed to absorption. CPU MLSMR completed the projection.\n")
+  } else if (legacy_tail) {
+    cat("Note: CPU MLSMR completed absorption. The source of its input is unavailable in this stored result.\n")
+  }
+  saturated_design <- if (is.null(x$saturation_basis)) {
+    # Older fits stored a residual-size flag. Importance-weight reporting may
+    # have changed the only residual degrees of freedom available on replay.
+    !identical(x$weights_type, "importance") &&
+      isTRUE(is.finite(x$df_r_unadj) & x$df_r_unadj <= 0)
+  } else {
+    identical(x$saturation_basis, "design_df") && isTRUE(x$saturated)
+  }
+  if (saturated_design) {
+    cat("Note: the fitted design has no positive residual degrees of freedom. Standard errors are unavailable.\n")
   }
   cat("\n")
   stats::printCoefmat(coeftable(x), digits = digits, P.values = TRUE,
@@ -106,9 +122,15 @@ print.summary.xhdfe <- function(x, digits = max(3L, getOption("digits") - 3L),
                 paste(format(x$cluster_counts, big.mark = ","), collapse = ", "),
                 x$cluster_scale))
   }
+  backend <- if (legacy_cuda_tail(x)) {
+    "CUDA attempt (source of MLSMR input unavailable)"
+  } else if (identical(x$cuda_tail_source, "cuda_sweeps")) {
+    "CUDA with CPU MLSMR"
+  } else {
+    if (isTRUE(x$gpu_used)) "GPU (CUDA)" else "CPU"
+  }
   cat(sprintf("Backend: %s | threads: %d | tolerance mode: %s\n",
-              ifelse(isTRUE(x$gpu_used), "GPU (CUDA)", "CPU"),
-              x$threads_used, x$tolerance_mode))
+              backend, x$threads_used, x$tolerance_mode))
   invisible(x)
 }
 

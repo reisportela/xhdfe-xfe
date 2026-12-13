@@ -154,7 +154,8 @@ def compare_frame(binding, host, indices, names, program, requested):
         except (FileNotFoundError, ImportError, IncompatibleBinding):
             team = None
         parallel = getattr(team.native, "compare_parallel", None) if team is not None else None
-        if callable(parallel) and getattr(team.native, "COMPARE_PARALLEL_API", None) == 1:
+        if (callable(parallel) and getattr(team.native, "COMPARE_PARALLEL_API", None) == 1
+                and getattr(team.native, "RUNTIME_READER_API", None) == 1):
             # The locals that read _rc are named first, so nothing runs in Stata between a command and its code.
             define_local, call_local = SFIToolkit.getTempName(), SFIToolkit.getTempName()
             SFIToolkit.stata(f'capture quietly program define {team.program}, plugin using("{team.path}")')
@@ -234,7 +235,8 @@ def _capture_frame(names, host, program, requested):
     workers, retried = 1, False
     parallel = getattr(binding.native, "capture_parallel", None)
     with binding._attach():
-        if requested > 1 and getattr(binding.native, "CAPTURE_PARALLEL_API", None) == 1 and callable(parallel):
+        if (requested > 1 and getattr(binding.native, "CAPTURE_PARALLEL_API", None) == 1
+                and getattr(binding.native, "RUNTIME_READER_API", None) == 1 and callable(parallel)):
             status, written, workers, retried = binding._call(parallel, host, names, program, requested)
         else:
             status, written = binding._call(binding.native.capture, host, names, program)

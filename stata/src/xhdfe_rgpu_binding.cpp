@@ -409,8 +409,7 @@ constexpr int kCaptureBlockRows = 16384;
 constexpr long long kParallelCaptureMinValues = 2000000;
 
 int capture_team(int requested, int blocks) {
-    const char* setting = std::getenv("XHDFE_PARALLEL_READ");
-    if ((setting && std::strcmp(setting, "0") == 0) || omp_in_parallel()) return 1;
+    if (omp_in_parallel()) return 1;
     cpu_set_t affinity;
     CPU_ZERO(&affinity);
     if (sched_getaffinity(0, sizeof(affinity), &affinity) != 0) return 1;
@@ -806,7 +805,8 @@ PyMODINIT_FUNC PyInit__xhdfe_rgpu_binding_native_v2() {
     }
 #if defined(XHDFE_RGPU_PARALLEL_CAPTURE)
     if (PyModule_AddIntConstant(extension, "CAPTURE_PARALLEL_API", 1) != 0 ||
-        PyModule_AddIntConstant(extension, "COMPARE_PARALLEL_API", 1) != 0) {
+        PyModule_AddIntConstant(extension, "COMPARE_PARALLEL_API", 1) != 0 ||
+        PyModule_AddIntConstant(extension, "RUNTIME_READER_API", 1) != 0) {
         Py_DECREF(extension);
         return nullptr;
     }

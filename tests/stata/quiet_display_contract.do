@@ -151,7 +151,7 @@ program define qd_case
 end
 
 mata:
-void qd_matrix(string scalar name)
+void qd_matrix(string scalar name, real scalar exclude_row)
 {
     real matrix M
     string matrix rs, cs
@@ -164,8 +164,56 @@ void qd_matrix(string scalar name)
     for (i = 1; i <= rows(rs); i++) printf("QD_ROWNAME %s %s:%s\n", name, rs[i, 1], rs[i, 2])
     for (j = 1; j <= rows(cs); j++) printf("QD_COLNAME %s %s:%s\n", name, cs[j, 1], cs[j, 2])
     for (i = 1; i <= rows(M); i++) {
+        if (i == exclude_row) continue
         for (j = 1; j <= cols(M); j++) printf("QD_CELL %s %f %f %21x\n", name, i, j, M[i, j])
     }
+}
+
+void qd_optimisation(string scalar tag)
+{
+    real matrix M
+    real colvector found
+    string matrix stripes
+    string scalar detail
+    string rowvector tokens_, fields, names, expected
+    real scalar row, i
+
+    M = st_matrix("e(opt_diagnostics)")
+    stripes = st_matrixrowstripe("e(opt_diagnostics)")
+    names = stripes[.,2]'
+    if (st_global("e(opt_outcomes)") != "") {
+        assert(st_global("e(opt_used)") == invtokens(select(names, M[.,6]' :== 1)))
+        expected = names :+ "=" :+ strofreal(M[.,3]') :+ "/" :+ strofreal(M[.,6]') :+
+            "/" :+ strofreal(M[.,8]') :+ "/" :+ strofreal(M[.,9]')
+        assert(st_global("e(opt_outcomes)") == invtokens(expected))
+    }
+    found = selectindex(stripes[.,2] :== "quiet_display")
+    assert(length(found) == 1)
+    row = found[1]
+    tokens_ = tokens(st_global("e(opt_diagnostic_detail)"))
+    fields = select(tokens_, substr(tokens_,1,14) :== "quiet_display=")
+    assert(length(fields) == 1)
+    detail = fields[1]
+    printf("QD_QUIET %s %g %g %g %g %g %g %g %g %g %s\n",
+           tag, M[row,1], M[row,2], M[row,3], M[row,4], M[row,5],
+           M[row,6], M[row,7], M[row,8], M[row,9], detail)
+    printf("QD_OPT_BEGIN %s\n", tag)
+    printf("QD_OPT_VERSION %g\n", st_numscalar("e(opt_diag_version)"))
+    qd_matrix("e(opt_diagnostics)", row)
+    qd_matrix("e(opt_tuning)", 0)
+    for (i = 1; i <= length(tokens_); i++) {
+        if (tokens_[i] != detail) printf("QD_OPT_DETAIL %s\n", tokens_[i])
+    }
+    tokens_ = tokens(st_global("e(opt_tuning_keys)"))
+    for (i = 1; i <= length(tokens_); i++) printf("QD_OPT_KEY %s\n", tokens_[i])
+    printf("QD_OPT_SCOPE %s\n", st_global("e(opt_diagnostic_scope)"))
+    printf("QD_OPT_COMPAT %s\n", st_global("e(opt_compat_ignored)"))
+    printf("QD_OPT_PAIRS %s\n", st_global("e(opt_mlsmr_skipped_pairs)"))
+    printf("QD_OPT_SETTINGS_MODE %s\n", st_global("e(opt_settings_mode)"))
+    printf("QD_OPT_SETTINGS %s\n", st_global("e(opt_settings)"))
+    printf("QD_OPT_SETTING_ORIGINS %s\n", st_global("e(opt_setting_origins)"))
+    printf("QD_OPT_SETTING_OUTCOMES %s\n", st_global("e(opt_setting_outcomes)"))
+    printf("QD_OPT_END %s\n", tag)
 }
 end
 
@@ -182,20 +230,23 @@ program define qd_dump
         display "QD_RSCALAR `s' " %21x r(`s')
     }
     foreach m of local rm {
-        mata: qd_matrix("r(`m')")
+        mata: qd_matrix("r(`m')", 0)
     }
     ereturn list, all
     local es : e(scalars)
     local em : e(matrices)
     foreach s of local es {
+        if ("`s'" == "opt_diag_version") continue
         display "QD_ESCALAR `s' " %21x e(`s')
     }
     foreach m of local em {
-        mata: qd_matrix("e(`m')")
+        if (inlist("`m'", "opt_diagnostics", "opt_tuning")) continue
+        mata: qd_matrix("e(`m')", 0)
     }
     capture quietly count if e(sample)
     display "QD_ESAMPLE " _rc " " r(N)
     display "QD_END `tag'"
+    if (inlist(e(opt_diag_version), 1, 2)) mata: qd_optimisation("`tag'")
 end
 
 program define qd_control

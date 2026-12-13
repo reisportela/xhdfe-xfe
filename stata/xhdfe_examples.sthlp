@@ -1,27 +1,27 @@
 {smcl}
-{* *! version 2.41.0 08dec2026}{...}
+{* *! version 2.42.0 13dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xfepout" "help xfepout"}{...}
 {title:xhdfe examples with public data}
 
-{pstd}The two standalone examples use datasets supplied with Stata and
-run offline after installation. From SSC, use {cmd:ssc install xhdfe, all}
-in the directory where you want the example files. From the GitHub release,
-install the package first and use {cmd:net get} to download the examples.{p_end}
+{pstd}The three standalone do-files in the GitHub release use datasets supplied
+with Stata and run offline after installation. Install the package first, then
+use {cmd:net get} to copy the three files to your working directory.
+From SSC, use {cmd:ssc install xhdfe, all} to obtain the examples it supplies.{p_end}
 {asis}
     net get xhdfe, from("https://raw.githubusercontent.com/reisportela/xhdfe-xfe/gh-pages/stata")
     do xhdfe_example_cluster.do
     do xhdfe_example_partial_out.do
+    do xhdfe_example_upload.do
 {smcl}
 
 {pstd}From an extracted release or SSC ZIP, give its package directory
 to {cmd:net install xhdfe, from()} and {cmd:net get xhdfe, from()}.
 Use the directory that contains {cmd:xhdfe.pkg}.{p_end}
 
-{pstd}The private development package also includes
-{cmd:xhdfe_example_upload.do}. Run it after adding that package's
-{cmd:stata/} directory to the ado-path or obtaining the example from
-the same package directory with {cmd:net get}. See {help xhdfeupload}.{p_end}
+{pstd}The upload example captures numeric columns of Stata's automobile data
+for repeated estimation. It can continue on CPU if resident CUDA upload is
+unavailable. See {help xhdfeupload}.{p_end}
 
 {pstd}The clustered example requests the Comparable reduced-system
 route and automatic finer blocks when the fit is eligible. The
@@ -87,17 +87,19 @@ the dataset in memory.{p_end}
 {marker postestimation}{...}
 {title:Save effects and use postestimation}
 
-{pstd}The labelled effects and residuals are variables. The predictions distinguish xb, effects and the complete fitted value.{p_end}
+{pstd}Labelled effects and residuals are saved as variables. Restrict
+predictions to the estimation sample for a direct comparison of the
+linear prediction, the effects and the fitted value including those effects.{p_end}
 {asis}
     use "https://www.stata-press.com/data/r19/nlswork.dta", clear
     xhdfe ln_wage tenure i.union, absorb(person_fe=idcode year_fe=year) ///
         vce(cluster idcode) residuals(wage_u)
-    predict double slope_fit, xb
-    predict double effects_fit, d
-    predict double complete_fit, xbd
-    predict double slope_se, stdp
-    predict double saved_residual, residuals
-    predict double fe_plus_residual, dresiduals
+    predict double slope_fit if e(sample), xb
+    predict double effects_fit if e(sample), d
+    predict double complete_fit if e(sample), xbd
+    predict double slope_se if e(sample), stdp
+    predict double saved_residual if e(sample), residuals
+    predict double fe_plus_residual if e(sample), dresiduals
     estat summarize
     estat vce
     estat ic
@@ -146,7 +148,9 @@ the dataset in memory.{p_end}
 {marker iv}{...}
 {title:IV and the first stage}
 
-{pstd}The housing data illustrate a 2SLS fit with region effects. Family income supplies the excluded instrument.{p_end}
+{pstd}The housing data illustrate a 2SLS fit with region effects. Family
+income supplies the excluded instrument. The first {cmd:estat firststage}
+reuses the stored summary. The second refits and shows the first-stage model.{p_end}
 {asis}
     use "https://www.stata-press.com/data/r19/hsng2.dta", clear
     xhdfe rent pcturban hsngval, absorb(region) endogenous(hsngval) ///
@@ -180,34 +184,37 @@ the dataset in memory.{p_end}
     xfepout invest mvalue kstock, absorb(company year) ///
         generate(within_) sample(in_fit)
     regress within_invest within_mvalue within_kstock if in_fit, noconstant
+    xhdfe invest mvalue kstock if in_fit, absorb(company year)
 {smcl}
 
 {marker caches}{...}
 {title:Reuse absorption and FE structure}
 
-{pstd}Reuse the transformed columns for an identical CPU model. Reuse the FE structure for a different regressor list.{p_end}
+{pstd}Reuse the transformed columns for an identical CPU model, or reuse the
+FE structure with a different regressor list that leaves the sample unchanged.
+Check the cache rows in {help xhdfe##optimisation_results:e(opt_diagnostics)}.{p_end}
 {asis}
     use "https://www.stata-press.com/data/r19/grunfeld.dta", clear
     tempfile absorption fe_structure
     xhdfe invest mvalue kstock, absorb(company year) gpubackend(cpu) ///
-        absorptioncache("`absorption'") abscachemode(write)
+        absorptioncache("`absorption'") absorptioncachemode(write)
     xhdfe invest mvalue kstock, absorb(company year) gpubackend(cpu) ///
-        absorptioncache("`absorption'") abscachemode(read)
+        absorptioncache("`absorption'") absorptioncachemode(read)
     xhdfe invest mvalue kstock, absorb(company year) gpubackend(cpu) ///
-        fescache("`fe_structure'") fecachemode(write)
+        fescache("`fe_structure'") fescachemode(write)
     xhdfe invest mvalue, absorb(company year) gpubackend(cpu) ///
-        fescache("`fe_structure'") fecachemode(read)
+        fescache("`fe_structure'") fescachemode(read)
 {smcl}
 
 {pstd}Use a separate file for each cache to reuse both in one fit.{p_end}
 {asis}
     tempfile combined_abs combined_fe
     xhdfe invest mvalue kstock, absorb(company year) gpubackend(cpu) ///
-        absorptioncache("`combined_abs'") abscachemode(write) ///
-        fescache("`combined_fe'") fecachemode(write)
+        absorptioncache("`combined_abs'") absorptioncachemode(write) ///
+        fescache("`combined_fe'") fescachemode(write)
     xhdfe invest mvalue kstock, absorb(company year) gpubackend(cpu) ///
-        absorptioncache("`combined_abs'") abscachemode(read) ///
-        fescache("`combined_fe'") fecachemode(read)
+        absorptioncache("`combined_abs'") absorptioncachemode(read) ///
+        fescache("`combined_fe'") fescachemode(read)
 {smcl}
 
 {marker strict}{...}
@@ -305,12 +312,15 @@ is unavailable with this VCE.{p_end}
 {marker cuda}{...}
 {title:CUDA and explicit weighted routing}
 
-{pstd}These commands require a CUDA-enabled plugin and an available device. The first fit requests the reduced CUDA tier.{p_end}
+{pstd}These commands require a CUDA-enabled plugin and an available device.
+The first fit requests the reduced CUDA tier. Method code 8 with
+{cmd:e(gpu_used)} equal to 1 identifies an accepted CUDA-tier fit.
+The weighted fit explicitly requests CPU routing.{p_end}
 {asis}
     use "https://www.stata-press.com/data/r19/grunfeld.dta", clear
     xhdfe invest mvalue kstock, absorb(company year) gpubackend(cuda) ///
         reducedpcgcuda(on) numthreads(4)
-    display e(gpu_used), "`e(gpu_status)'", "`e(reduced_pcg_reason)'"
+    display e(absorption_method_used), e(gpu_used), "`e(gpu_status)'", "`e(reduced_pcg_reason)'"
     generate double aw = 1 + kstock/100
     xhdfe invest mvalue kstock [aw=aw], absorb(company year) ///
         gpubackend(cuda) weightedcpuroute(on) numthreads(4)

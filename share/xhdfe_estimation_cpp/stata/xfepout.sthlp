@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.14.9 08dec2026}{...}
+{* *! version 1.14.10 13dec2026}{...}
 {vieweralsosee "hdfe" "help hdfe"}{...}
 {vieweralsosee "reghdfe" "help reghdfe"}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
@@ -59,7 +59,9 @@
 {p 8 15 2}
 {cmd:xfepout, version}
 {p_end}
-{p 4 6 2}The version query clears the current {cmd:e()} results.{p_end}
+{p 4 6 2}The version query clears the current {cmd:e()} results and stores
+the version string in {cmd:e(version)}. A new partial-out call also clears
+previous estimates before validating the specification.{p_end}
 
 {p 4 6 2}{bf:Important:} {it:varlist} must contain existing numeric variables (no factor-variable or time-series operators in the varlist).{p_end}
 {p 4 6 2}{opt absorb(absvars)} is required.{p_end}
@@ -95,7 +97,7 @@ are rejected. They are not interpreted as categorical identifiers in {cmd:xfepou
 
 {dlgtab:HDFE-specific}
 {phang}{opt clear} overwrite the current dataset with the kept estimation sample, replacing {it:varlist}
-by its residualized version. The resulting dataset keeps the transformed variables plus absorbed/clustering
+by its residualised version. The resulting dataset keeps the transformed variables plus absorbed/clustering
 variables, weights, optional {cmd:groupvar()}, anything requested in {cmd:keepvars()}, and any
 materialized FE/cluster ids requested through {cmd:keepids}.{p_end}
 {phang}{opt generate(stub)} keep the current dataset and create new double-precision transformed variables
@@ -140,7 +142,7 @@ requests are CPU-only.{p_end}
 the implicit method or {cmd:absorptionmethod(auto)} can retry if the initial
 sweep projection fails its precision check. This automatic retry requires that
 {cmd:transform()} and {cmd:symmetricsweep} be omitted. It uses MLSMR on CPU or
-device LSMR on CUDA (up to 2,000,000 estimation rows) and shares the original
+device LSMR on CUDA and shares the original
 {cmd:maxiter()} budget. {cmd:e(method_used)} reports the accepted method.{p_end}
 {pmore}{cmd:xfepout} never enters the reduced-system tier of {help xhdfe##reduced_pcg:xhdfe}: the absorption
 runs the route selected here, whatever {cmd:XHDFE_REDUCED_PCG} is set to.{p_end}
@@ -172,12 +174,15 @@ off.{p_end}
 {dlgtab:GPU}
 {phang}{opt gpubackend(cpu|cuda|metal)} selects the backend. CUDA needs a
 CUDA-enabled plugin and an available device. Metal is reserved. An explicit
-non-CPU request returns error 498 if the selected backend cannot provide a
-converged result or if the result would come from a CPU transform.
-Check {cmd:e(gpu_used)}, {cmd:e(gpu_backend)}, {cmd:e(gpu_status)} and
-{cmd:e(cuda_tail)}. See {helpb xhdfegpu} for Linux CUDA builds. After replacing
-a plugin or changing its {cmd:adopath} entry, run {cmd:discard} with no arguments
-or restart Stata.{p_end}
+non-CPU request generally returns error 498 if the requested backend cannot
+provide an accepted result. A certified CPU restart after a CUDA attempt can
+return a result with {cmd:e(gpu_used)=0}, {cmd:e(gpu_backend)=cpu},
+{cmd:e(gpu_status)=cpu_restart_after_cuda}, and
+{cmd:e(cuda_tail)=host-mlsmr-restart}. A CPU completion that uses the CUDA
+sweeps reports {cmd:e(cuda_tail)=host-mlsmr} and retains {cmd:e(gpu_used)=1}.
+See {helpb xhdfegpu} for Linux CUDA builds. Restart Stata after replacing a
+plugin. After changing its {cmd:adopath} entry, use {cmd:discard} with no
+arguments or restart Stata.{p_end}
 
 {dlgtab:Cache and Profile}
 {phang}{opt mobilityprofile} write/update a mobility profile at the path supplied by
@@ -264,11 +269,13 @@ Use {helpb xhdfe} when you need absorbed DoF and regression inference.{p_end}
 5 automatic request made inside an active OpenMP region, 6 automatic team shared with the same user's
 simultaneous fits; its label is the macro {cmd:e(thread_limit_reason)}{p_end}
 {synopt:{cmd:e(gpu_used)}}1 if GPU backend was effectively used, 0 if CPU path was used{p_end}
-{synopt:{cmd:e(gpu_status_code)}}GPU status code: 0 not requested, 1 used, 2 unavailable, 3 not converged, 4 failed, 5 CPU cache/profile result{p_end}
+{synopt:{cmd:e(gpu_status_code)}}GPU status code: 0 not requested, 1 used, 2 unavailable, 3 not converged, 4 failed,
+5 CPU cache/profile result, 9 certified CPU restart after a CUDA attempt{p_end}
 {synopt:{cmd:e(gpu_attempted)}}1 if GPU absorption was attempted, 0 otherwise{p_end}
 {synopt:{cmd:e(gpu_absorption_converged)}}1 if attempted GPU absorption converged, 0 if not, missing if not attempted{p_end}
 {synopt:{cmd:e(gpu_absorption_iterations)}}GPU absorption iterations, missing if GPU absorption was not attempted{p_end}
-{synopt:{cmd:e(cuda_tail_code)}}CUDA completion: 0 none reported, 1 device LSMR, 2 host MLSMR (see {help xhdfe##opt_gpu:backend selection}){p_end}
+{synopt:{cmd:e(cuda_tail_code)}}CUDA completion: 0 none, 1 device LSMR, 2 CPU MLSMR from CUDA-transformed data,
+3 CPU MLSMR restarted from the original data (see {help xhdfe##opt_gpu:backend selection}){p_end}
 {synopt:{cmd:e(method_used)}}method code: 0 auto, 1 Gauss-Seidel, 2 symmetric Gauss-Seidel,
 3 Jacobi, 4 Schwarz/CG, 5 LSMR, 6 MLSMR, 7 Auto-MLSMR, 9 Krylov-PCG
 (a profile-selected route). Internal direct methods can report the chosen sweep code.{p_end}
@@ -278,12 +285,14 @@ simultaneous fits; its label is the macro {cmd:e(thread_limit_reason)}{p_end}
 {synopt:{cmd:e(absvars)}}canonical FE specification used by {cmd:absorb()}{p_end}
 {synopt:{cmd:e(extended_absvars)}}alias of {cmd:e(absvars)}{p_end}
 {synopt:{cmd:e(absorption_method)}}reported absorption method label; see {cmd:e(method_used)}{p_end}
-{synopt:{cmd:e(gpu_backend_requested)}}requested backend from {opt gpubackend()}, when provided{p_end}
-{synopt:{cmd:e(gpu_backend)}}effective backend when {opt gpubackend()} was specified{p_end}
+{synopt:{cmd:e(gpu_backend_requested)}}explicit backend request, or {cmd:cuda} after a CPU restart following a CUDA attempt{p_end}
+{synopt:{cmd:e(gpu_backend)}}effective backend after an explicit request or a CPU restart following a CUDA attempt{p_end}
 {synopt:{cmd:e(gpu_status)}}GPU status label: {cmd:not_requested}, {cmd:used},
 {cmd:backend_unavailable}, {cmd:gpu_absorption_not_converged},
-{cmd:gpu_backend_failed}, or {cmd:cpu_cache_or_profile_result}{p_end}
-{synopt:{cmd:e(cuda_tail)}}label of {cmd:e(cuda_tail_code)}: {cmd:none}, {cmd:device-lsmr}, or {cmd:host-mlsmr}{p_end}
+{cmd:gpu_backend_failed}, {cmd:cpu_cache_or_profile_result}, or {cmd:cpu_restart_after_cuda}{p_end}
+{synopt:{cmd:e(cuda_tail)}}label of {cmd:e(cuda_tail_code)}: {cmd:none}, {cmd:device-lsmr},
+{cmd:host-mlsmr}, or {cmd:host-mlsmr-restart}{p_end}
+{synopt:{cmd:e(cuda_tail_source)}}input passed to CPU MLSMR: {cmd:cuda_sweeps} or {cmd:original_data}, for the two labelled host routes{p_end}
 {synopt:{cmd:e(thread_limit_reason)}}label of {cmd:e(thread_limit_code)}{p_end}
 {synopt:{cmd:e(version)}}xfepout version string{p_end}
 {synopt:{cmd:e(cmd)}}{cmd:xfepout}{p_end}

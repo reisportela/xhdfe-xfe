@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 2.41.0  08dec2026}{...}
+{* *! version 2.42.0  13dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xfepout" "help xfepout"}{...}
 {title:Title}
@@ -17,7 +17,7 @@
 {synopthdr :build_options}
 {synoptline}
 {synopt :{opth cputarget(string)}}{cmd:portable} or {cmd:native} CPU optimisation{p_end}
-{synopt :{opt arch(#)}}CUDA compute capability, e.g. {cmd:90} for an H100{p_end}
+{synopt :{opt arch(#)}}CUDA compute capability of at least 75, e.g. {cmd:90} for an H100. Use 0 for automatic detection.{p_end}
 {synopt :{opth source(dirname)}}build from an extracted source tree{p_end}
 {synopt :{opth zip(filename)}}build from a local source archive{p_end}
 {synopt :{opt url(string)}}override the default source archive URL{p_end}
@@ -50,7 +50,7 @@ With the option omitted, the legacy variables select native only when
 {phang}
 {opt arch()} controls the GPU architecture independently of the CPU target.
 For example, {cmd:xhdfegpu, cputarget(portable) arch(90)} builds a portable
-CPU path and CUDA code for H100-class devices. Without {opt arch()},
+CPU path and CUDA code for H100-class devices. With {opt arch()} omitted or set to 0,
 the installer uses the first compute capability reported by
 {cmd:nvidia-smi}.
 
@@ -71,6 +71,12 @@ failure during replacement restores the prior files. Byte-identical plugins
 stay in place, including when {opt force} is specified.
 
 {pstd}
+CUDA {cmd:slopesolver(schur)} also requires the matching cuBLAS and cuSPARSE runtime libraries,
+including their dependencies, to be visible to the system loader. This solver opens them on first
+use. A failure to load a library or resolve a symbol returns {cmd:r(498)} and is remembered for the
+rest of the process. Make the libraries visible before starting a new Stata session.
+
+{pstd}
 Open a new Stata session after replacement. Run {cmd:xhdfegpu, status} to
 confirm the installed paths and targets, then run the
 {help xhdfe_examples##cuda:public-data CUDA example}. For a real CUDA fit
@@ -79,7 +85,7 @@ check {cmd:e(gpu_used)} equals one and {cmd:e(gpu_status)} equals {cmd:used}.
 {title:Status}
 
 {pstd}
-{cmd:xhdfegpu, status} reports the plugin paths that the current ado search
+Specify {opt status} on its own. {cmd:xhdfegpu, status} reports the plugin paths that the current ado search
 would use. When a plugin is already bound in this Stata session, its build
 metadata comes from that module. The bound path and the path on disk may refer
 to different builds after an installation. The values
@@ -106,6 +112,11 @@ After a successful install, {cmd:xhdfegpu} returns {cmd:r(gpu_ready)} equal to
 one and the macros {cmd:r(plugin)}, {cmd:r(xfepout_plugin)}, {cmd:r(arch)},
 {cmd:r(cputarget)}, {cmd:r(backup)}, and {cmd:r(workdir)}. An absent companion
 has an empty plugin path.
+
+{pstd}
+The returned {cmd:r(arch)} includes the {cmd:sm_} prefix. {cmd:r(backup)}
+identifies the recovery journal when one was created, and {cmd:r(workdir)}
+identifies the staging directory when it was kept.
 
 {pstd}
 {cmd:xhdfegpu, status} returns the fields below with

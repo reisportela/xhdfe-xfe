@@ -1,5 +1,6 @@
 #include "hdfe/hdfe_regressor_v11.hpp"
 #include "mixed_network.hpp"
+#include "fit_optimisation_log.hpp"
 #include "slope_auto.hpp"
 #include "audit/ordinary_certification.hpp"
 
@@ -289,29 +290,29 @@ constexpr int kAutoRowsPerThreadUncapped = 500000;
 // XHDFE_AUTO_ROWS_PER_THREAD=<positive integer> replaces
 // kAutoRowsPerThreadAbsorb for the whole process; other values are ignored.
 int auto_rows_per_thread_absorb() {
-    static const int value = [] {
-        const char* raw = std::getenv("XHDFE_AUTO_ROWS_PER_THREAD");
+    namespace opt = detail::optimisation;
+    const auto request = detail::runtime_cached([] {
+        const char* raw = detail::runtime_value("XHDFE_AUTO_ROWS_PER_THREAD");
         if (raw == nullptr || *raw == '\0') {
-            return kAutoRowsPerThreadAbsorb;
+            return std::pair{kAutoRowsPerThreadAbsorb, opt::Builtin};
         }
         char* end = nullptr;
         const long long parsed = std::strtoll(raw, &end, 10);
         if (end == raw || *end != '\0' || parsed <= 0 ||
             parsed > std::numeric_limits<int>::max()) {
-            return kAutoRowsPerThreadAbsorb;
+            return std::pair{kAutoRowsPerThreadAbsorb, opt::Builtin};
         }
-        return static_cast<int>(parsed);
-    }();
-    return value;
+        return std::pair{static_cast<int>(parsed), opt::Environment};
+    });
+    return opt::env_tuning("XHDFE_AUTO_ROWS_PER_THREAD", request.first, request.second);
 }
 #endif
 
 bool savefe_profile_enabled() {
-    static const bool enabled = [] {
-        const char* raw = std::getenv("XHDFE_PROFILE_SAVEFE");
+    return detail::runtime_cached([] {
+        const char* raw = detail::runtime_value("XHDFE_PROFILE_SAVEFE");
         return raw != nullptr && *raw != '\0' && *raw != '0';
-    }();
-    return enabled;
+    });
 }
 
 void savefe_profile_log(const std::string& msg) {
@@ -322,11 +323,10 @@ void savefe_profile_log(const std::string& msg) {
 }
 
 bool cpu_profile_enabled() {
-    static const bool enabled = [] {
-        const char* raw = std::getenv("XHDFE_PROFILE_CPU");
+    return detail::runtime_cached([] {
+        const char* raw = detail::runtime_value("XHDFE_PROFILE_CPU");
         return raw != nullptr && *raw != '\0' && *raw != '0';
-    }();
-    return enabled;
+    });
 }
 
 // P8 (CPU-W; design note section 3): the bounded MLSMR retry after a certified
@@ -336,11 +336,9 @@ bool cpu_profile_enabled() {
 // trigger 1e-11, CPU). Early routing stays unweighted (its D1 calibration is).
 // XHDFE_P8_CPU_WEIGHTED_RETRY=0 restores the unweighted-only retry.
 bool cpu_weighted_retry_enabled() {
-    static const bool enabled = [] {
-        const char* e = std::getenv("XHDFE_P8_CPU_WEIGHTED_RETRY");
-        return !(e != nullptr && e[0] == '0');
-    }();
-    return enabled;
+    namespace opt = detail::optimisation;
+    const auto request = detail::runtime_cached([] { return opt::leading_zero_switch("XHDFE_P8_CPU_WEIGHTED_RETRY"); });
+    return opt::env_tuning("XHDFE_P8_CPU_WEIGHTED_RETRY", request.value, request.source);
 }
 
 // P8 (CPU-W, its accounting): a weighted retry runs within what the primary
@@ -350,11 +348,9 @@ bool cpu_weighted_retry_enabled() {
 // An unweighted retry keeps the base accounting. XHDFE_P8_CPU_RETRY_ACCOUNTING=0
 // restores the base accounting of the weighted retry (read once per process).
 bool cpu_retry_accounting_enabled() {
-    static const bool enabled = [] {
-        const char* e = std::getenv("XHDFE_P8_CPU_RETRY_ACCOUNTING");
-        return !(e != nullptr && e[0] == '0');
-    }();
-    return enabled;
+    namespace opt = detail::optimisation;
+    const auto request = detail::runtime_cached([] { return opt::leading_zero_switch("XHDFE_P8_CPU_RETRY_ACCOUNTING"); });
+    return opt::env_tuning("XHDFE_P8_CPU_RETRY_ACCOUNTING", request.value, request.source);
 }
 
 // E1 (16nov2026; Verifications/low_memory_20261116/briefs/
@@ -366,10 +362,12 @@ bool cpu_retry_accounting_enabled() {
 // XHDFE_SAVEFE_ACCURATE_PROJECTION=0 restores the capturing sweep's
 // publication (read once per process).
 bool savefe_accurate_projection_enabled() {
-    static const bool enabled = [] {
-        const char* e = std::getenv("XHDFE_SAVEFE_ACCURATE_PROJECTION");
-        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
-    }();
+    namespace opt = detail::optimisation;
+    const auto enabled = detail::runtime_cached([] {
+        return opt::exact_switch("XHDFE_SAVEFE_ACCURATE_PROJECTION", true);
+    });
+    opt::inherited(opt::Feature::SavefeProjection, enabled);
+    if (!enabled) opt::off(opt::Feature::SavefeProjection);
     return enabled;
 }
 
@@ -392,11 +390,11 @@ bool savefe_projection_abandon_test() {
 // group mean of its delivered residual, D(e) <= tol. XHDFE_STRICT_CUDA_LEGACY_ACCEPTANCE=1
 // restores today's branch and stored vector for those fits (read once per process).
 bool strict_cuda_legacy_acceptance() {
-    static const bool legacy = [] {
-        const char* e = std::getenv("XHDFE_STRICT_CUDA_LEGACY_ACCEPTANCE");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
-    }();
-    return legacy;
+    namespace opt = detail::optimisation;
+    const auto legacy = detail::runtime_cached([] {
+        return opt::exact_switch("XHDFE_STRICT_CUDA_LEGACY_ACCEPTANCE", false);
+    });
+    return opt::env_tuning("XHDFE_STRICT_CUDA_LEGACY_ACCEPTANCE", legacy.value, legacy.source);
 }
 
 // Package B: XHDFE_STRICT_ACCEPT_TRACE=1 prints the acceptance of each fit in
@@ -423,12 +421,11 @@ bool strict_accept_trace_on() {
 // (b/RESPOSTA_2B_B_ADENDA.md) removed the value `all`, which now means the default: the
 // continuation has no frozen exit (StrictContinuationReport::exit). Returns 1 or 0.
 int strict_frozen_stop() {
-    static const int mode = [] {
-        const char* e = std::getenv("XHDFE_STRICT_FROZEN_STOP");
-        if (e != nullptr && std::strcmp(e, "0") == 0) return 0;
-        return 1;
-    }();
-    return mode;
+    namespace opt = detail::optimisation;
+    const auto mode = detail::runtime_cached([] {
+        return opt::exact_switch("XHDFE_STRICT_FROZEN_STOP", true);
+    });
+    return opt::env_tuning("XHDFE_STRICT_FROZEN_STOP", mode.value, mode.source);
 }
 
 const char* strict_frozen_stop_name(int mode) {
@@ -837,23 +834,31 @@ double fixed_chunk_weighted_mean(
 
 enum class FeNormalizeStyle { Reghdfe, Component };
 
-FeNormalizeStyle resolve_fe_normalize_style(StatsStyle stats_style) {
+FeNormalizeStyle resolve_fe_normalize_style(StatsStyle stats_style, bool observe = false) {
     (void)stats_style;
-    const char* raw = std::getenv("XHDFE_FE_NORMALIZE");
+    const char* raw = detail::runtime_value("XHDFE_FE_NORMALIZE");
+    namespace opt = detail::optimisation;
+    const auto resolved = [&](FeNormalizeStyle style, opt::Source source) {
+        if (observe) {
+            opt::env_tuning("XHDFE_FE_NORMALIZE", static_cast<int>(style), source);
+            opt::setting_used("XHDFE_FE_NORMALIZE");
+        }
+        return style;
+    };
     if (!raw || !*raw) {
-        return FeNormalizeStyle::Component;
+        return resolved(FeNormalizeStyle::Component, opt::Builtin);
     }
     std::string value(raw);
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
     if (value == "reghdfe" || value == "mean" || value == "mean_only") {
-        return FeNormalizeStyle::Reghdfe;
+        return resolved(FeNormalizeStyle::Reghdfe, opt::Environment);
     }
     if (value == "component" || value == "components") {
-        return FeNormalizeStyle::Component;
+        return resolved(FeNormalizeStyle::Component, opt::Environment);
     }
-    return FeNormalizeStyle::Component;
+    return resolved(FeNormalizeStyle::Component, opt::Builtin);
 }
 
 struct FeDiagStats {
@@ -914,7 +919,7 @@ void maybe_write_fe_diagnostics(const Eigen::Ref<const Eigen::VectorXd>& y,
                                 bool fe_recovery_converged,
                                 double fe_recovery_max_delta,
                                 const char* fe_recovery_method) {
-    const char* path = std::getenv("XHDFE_FE_DIAG_FILE");
+    const char* path = detail::active_runtime_controls() ? nullptr : std::getenv("XHDFE_FE_DIAG_FILE");
     if (!path || *path == '\0') {
         return;
     }
@@ -1031,10 +1036,10 @@ double compute_total_sum_of_squares(const Eigen::Ref<const Eigen::VectorXd>& y,
 // up to 0.5 against 2.37.1 (both far from the exact R2 there; an inherited defect of the TSS, recorded for its own
 // fix). XHDFE_FIT_STATS_CHUNKED=1, read once per process, turns it on in reghdfe-comparable fits (diagnostic).
 bool fit_stats_chunked_enabled() {
-    static const bool on = [] {
-        const char* raw = std::getenv("XHDFE_FIT_STATS_CHUNKED");
-        return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
-    }();
+    namespace opt = detail::optimisation;
+    const auto on = detail::runtime_cached([] { return opt::exact_switch("XHDFE_FIT_STATS_CHUNKED", false); });
+    opt::configure(opt::Feature::Stats, on);
+    if (!on) opt::off(opt::Feature::Stats);
     return on;
 }
 
@@ -1042,10 +1047,10 @@ bool fit_stats_chunked_enabled() {
 // eight columns per row block in fixed local arrays with the expressions of the dynamic version (reghdfe-comparable
 // fits only). XHDFE_COLLINEARITY_FIXED=0, read once per process, keeps the dynamic accumulation (diagnostic).
 bool collinearity_fixed_enabled() {
-    static const bool on = [] {
-        const char* raw = std::getenv("XHDFE_COLLINEARITY_FIXED");
-        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
-    }();
+    namespace opt = detail::optimisation;
+    const auto on = detail::runtime_cached([] { return opt::exact_switch("XHDFE_COLLINEARITY_FIXED", true); });
+    opt::configure(opt::Feature::Collinearity, on);
+    if (!on) opt::off(opt::Feature::Collinearity);
     return on;
 }
 
@@ -1621,6 +1626,10 @@ ClusterInterceptMeat compute_multiway_intercept_meat(
     total.cross *= scale;
     total.alpha *= scale;
     total.u_t *= scale;
+    if (consuming) {
+        detail::optimisation::start(detail::optimisation::Feature::Multiway);
+        detail::optimisation::accept(detail::optimisation::Feature::Multiway, lend_pair ? 2 : 1);
+    }
     return total;
 }
 
@@ -2251,7 +2260,8 @@ bool build_indexer_lite_sparse_rank(const Eigen::VectorXi& raw_ids,
 // build_indexer_lite().
 FeIndexerLite build_indexer_lite_team(const Eigen::VectorXi& raw_ids,
                                       int threads,
-                                      detail::ParallelWorkObserver* observer) {
+                                      detail::ParallelWorkObserver* observer,
+                                      int* observed_team = nullptr) {
     const int n = static_cast<int>(raw_ids.size());
     if (n == 0 || threads <= 1) {
         return build_indexer_lite(raw_ids);
@@ -2268,6 +2278,7 @@ FeIndexerLite build_indexer_lite_team(const Eigen::VectorXi& raw_ids,
         bool observed_work = false;
 #pragma omp for schedule(static)
         for (int block = 0; block < blocks; ++block) {
+            if (block == 0 && observed_team) *observed_team = std::min(blocks, omp_get_num_threads());
             if (observer && !observed_work) {
                 observer->observe_work();
                 observed_work = true;
@@ -2303,6 +2314,7 @@ FeIndexerLite build_indexer_lite_team(const Eigen::VectorXi& raw_ids,
             return sparse;
         }
         sparse = build_indexer_lite(raw_ids);
+        if (observed_team) *observed_team = 1;
         detail::sparse_rank::profile_line("indexer_lite", "serial",
                                           detail::sparse_rank::serial_reason(), n, min_id,
                                           max_id, sparse.num_groups, 1, sparse_t0);
@@ -2847,7 +2859,7 @@ bool gpu_backend_env_requested() {
         return detail::thread_gpu_backend_override() !=
                detail::GpuBackend::Cpu;
     }
-    const char* raw = std::getenv("XHDFE_GPU_BACKEND");
+    const char* raw = detail::runtime_value("XHDFE_GPU_BACKEND");
     if (!raw || *raw == '\0') {
         return false;
     }
@@ -2860,7 +2872,7 @@ bool cuda_backend_env_requested() {
         return detail::thread_gpu_backend_override() ==
                detail::GpuBackend::Cuda;
     }
-    const char* raw = std::getenv("XHDFE_GPU_BACKEND");
+    const char* raw = detail::runtime_value("XHDFE_GPU_BACKEND");
     if (!raw || *raw == '\0') {
         return false;
     }
@@ -2931,11 +2943,39 @@ AbsorptionMethod krylov_method_used(const detail::AbsorptionResult& result) {
 }
 
 void require_cuda_execution(bool required, const detail::AbsorptionResult& result) {
+    // This guard reads the solver's route, including an independently certified
+    // CPU restart of an attempted CUDA projection. Fit diagnostics are recorded
+    // separately after the route has passed all checks.
     if (required && !result.gpu_used) {
         throw std::runtime_error(
             "Requested CUDA backend was not used; refusing a CPU absorption result");
     }
 }
+
+// For retries that may return an earlier certified transform, the work counter
+// includes every CUDA attempt while the chosen transform keeps its own origin.
+class CudaIterationLedger {
+public:
+    explicit CudaIterationLedger(const detail::AbsorptionResult& primary) noexcept
+        : iterations_(primary.reported_gpu_iterations()), separate_(primary.cuda_device_iterations >= 0) {}
+
+    void add(detail::AbsorptionResult& stage) noexcept {
+        iterations_ += stage.reported_gpu_iterations();
+        separate_ = separate_ || stage.cuda_device_iterations >= 0;
+        record(stage);
+    }
+
+    void record(detail::AbsorptionResult& chosen) const noexcept {
+        if (separate_) {
+            chosen.cuda_device_iterations = static_cast<int>(
+                std::min<std::int64_t>(iterations_, std::numeric_limits<int>::max()));
+        }
+    }
+
+private:
+    std::int64_t iterations_;
+    bool separate_;
+};
 
 void require_accepted_absorption(const HdfeOptions& options,
                                  const detail::AbsorptionResult& result,
@@ -3133,7 +3173,7 @@ std::uint64_t mobility_backend_tag() {
                 return 0ULL;
         }
     }
-    const char* raw = std::getenv("XHDFE_GPU_BACKEND");
+    const char* raw = detail::runtime_value("XHDFE_GPU_BACKEND");
     if (!raw || *raw == '\0') {
 #ifndef HDFE_GPU_BACKEND_DEFAULT
 #define HDFE_GPU_BACKEND_DEFAULT "cpu"
@@ -3155,15 +3195,17 @@ bool mobility_gpu_backend_selected() {
 }
 
 std::optional<bool> read_env_bool(const char* name) {
-    const char* raw = std::getenv(name);
+    const char* raw = detail::runtime_value(name);
     if (!raw || *raw == '\0') {
         return std::nullopt;
     }
     const std::string value = to_lower_ascii(trim_ascii(raw));
     if (value == "1" || value == "true" || value == "yes" || value == "on") {
+        detail::optimisation::env_tuning(name, true, detail::optimisation::Environment);
         return true;
     }
     if (value == "0" || value == "false" || value == "no" || value == "off") {
+        detail::optimisation::env_tuning(name, false, detail::optimisation::Environment);
         return false;
     }
     return std::nullopt;
@@ -3182,36 +3224,38 @@ bool early_routing_trace_on() {
 }
 
 int read_env_int(const char* name, int default_value, int min_value) {
-    const char* raw = std::getenv(name);
+    namespace opt = detail::optimisation;
+    const char* raw = detail::runtime_value(name);
     if (!raw || *raw == '\0') {
-        return default_value;
+        return opt::env_tuning(name, default_value, opt::Builtin);
     }
     char* end = nullptr;
     const long parsed = std::strtol(raw, &end, 10);
     if (end == raw || parsed < static_cast<long>(min_value)) {
-        return default_value;
+        return opt::env_tuning(name, default_value, opt::Builtin);
     }
     if (parsed > static_cast<long>(std::numeric_limits<int>::max())) {
-        return std::numeric_limits<int>::max();
+        return opt::env_tuning(name, std::numeric_limits<int>::max(), opt::Environment);
     }
-    return static_cast<int>(parsed);
+    return opt::env_tuning(name, static_cast<int>(parsed), opt::Environment);
 }
 
 double read_env_double(const char* name,
                        double default_value,
                        double min_value,
                        double max_value) {
-    const char* raw = std::getenv(name);
+    namespace opt = detail::optimisation;
+    const char* raw = detail::runtime_value(name);
     if (!raw || *raw == '\0') {
-        return default_value;
+        return opt::env_tuning(name, default_value, opt::Builtin);
     }
     char* end = nullptr;
     const double parsed = std::strtod(raw, &end);
     if (end == raw || !hdfe::detail::ieee_finite(parsed) || parsed < min_value ||
         parsed > max_value) {
-        return default_value;
+        return opt::env_tuning(name, default_value, opt::Builtin);
     }
-    return parsed;
+    return opt::env_tuning(name, parsed, opt::Environment);
 }
 
 bool file_exists(const std::string& path) {
@@ -3572,6 +3616,28 @@ bool reduced_pcg_partition_keyed(const HdfeOptions& options, const Eigen::Vector
            !instrumented;
 }
 
+template <typename Update>
+void hash_runtime_controls(const Update& update) {
+    const auto* controls = detail::active_runtime_controls();
+    if (!controls) return;
+    // Keep entries without per-fit policy provenance out of the Stata cache.
+    // Keys are sorted by the immutable map. Neither source nor text order
+    // affects the signature, and cache read/write policy does not affect a solve.
+    update(UINT64_C(0x5848444645525431));  // XHDFERT1
+    for (const auto& [name, setting] : controls->choices()) {
+        if (name == "XHDFE_ABSORPTION_CACHE" || name == "XHDFE_ABSORPTION_CACHE_MODE" ||
+            name == "XHDFE_FE_STRUCTURE_CACHE" || name == "XHDFE_FE_STRUCTURE_MODE" ||
+            name == "XHDFE_REDUCED_PCG_TRACE" || name == "XHDFE_GI_LSMR_TRACE" ||
+            name == "XHDFE_EXPERIMENT_SLOPE_TRACE" || name == "XHDFE_PROFILE_CUDA") {
+            continue;
+        }
+        update(static_cast<std::uint64_t>(name.size()));
+        for (const unsigned char ch : name) update(ch);
+        update(static_cast<std::uint64_t>(setting.value.size()));
+        for (const unsigned char ch : setting.value) update(ch);
+    }
+}
+
 AbsorptionCacheKey hash_absorption_signature(const Eigen::Ref<const Eigen::VectorXd>& y,
                                              const Eigen::Ref<const Eigen::MatrixXd>& X,
                                              const std::vector<Eigen::VectorXi>& fes,
@@ -3589,6 +3655,7 @@ AbsorptionCacheKey hash_absorption_signature(const Eigen::Ref<const Eigen::Vecto
     auto update = [&](std::uint64_t value) {
         hash.word(value);
     };
+    hash_runtime_controls(update);
 
     update(static_cast<std::uint64_t>(y.size()));
     update(static_cast<std::uint64_t>(X.rows()));
@@ -4351,12 +4418,15 @@ bool read_absorption_cache(const std::string& path,
                            int expected_cols,
                            int expected_design_cols,
                            int expected_fe_count,
-                           AbsorptionCacheRecord& record) try {
+                           AbsorptionCacheRecord& record,
+                           const char** miss_reason = nullptr) try {
+    if (miss_reason) *miss_reason = "invalid_record";
     if (path.empty()) {
         return false;
     }
     std::ifstream in(path, std::ios::binary);
     if (!in) {
+        if (miss_reason) *miss_reason = "absent_or_unreadable";
         return false;
     }
 
@@ -4378,6 +4448,7 @@ bool read_absorption_cache(const std::string& path,
         return false;
     }
     if (sig1 != key.sig1 || sig2 != key.sig2 || tail != key.tail) {
+        if (miss_reason) *miss_reason = "signature_mismatch";
         return false;
     }
 
@@ -5622,10 +5693,15 @@ AbsorptionMethod select_auto_mlsmr_method(
     // Representation of the block sample (see kAutoMlsmrFullProbeMinRows):
     // checked when the sample chose MLSMR on a large design; with the trace
     // on, also computed for every evaluated fit, as a diagnostic only.
-    const bool full_probe_enabled =
-        read_env_bool("XHDFE_AUTO_MLSMR_FULL_PROBE").value_or(true);
+    namespace opt = detail::optimisation;
+    const auto full_probe_request = read_env_bool("XHDFE_AUTO_MLSMR_FULL_PROBE");
+    const bool full_probe_enabled = full_probe_request.value_or(true);
     const bool check_applies =
         full_probe_enabled && decision.mlsmr && n >= kAutoMlsmrFullProbeMinRows;
+    opt::configure(opt::Feature::AutoFullProbe, full_probe_enabled,
+                   full_probe_request ? opt::Environment : opt::Builtin);
+    if (!full_probe_enabled) opt::off(opt::Feature::AutoFullProbe);
+    else opt::gate(opt::Feature::AutoFullProbe, check_applies, "rows_or_sample_method");
     std::vector<int> full_levels;
     int largest_fe = -1;
     double representation = std::numeric_limits<double>::quiet_NaN();
@@ -5664,6 +5740,7 @@ AbsorptionMethod select_auto_mlsmr_method(
             std::chrono::steady_clock::now() - check_t0).count();
     }
     if (check_applies && representation < kAutoMlsmrRepresentationMin) {
+        opt::start(opt::Feature::AutoFullProbe);
         const auto probe_t0 = std::chrono::steady_clock::now();
         full_rho = full_data_probe_rho(fes, weights, sweep_fallback, probe_sweeps, team,
                                        observer);
@@ -5673,7 +5750,8 @@ AbsorptionMethod select_auto_mlsmr_method(
         if (hdfe::detail::ieee_finite(full_rho)) {
             per_sweep_rho = full_rho;
             decision = decide(full_rho);
-        }
+            opt::accept(opt::Feature::AutoFullProbe, full_rho);
+        } else opt::reject(opt::Feature::AutoFullProbe, "probe_unavailable", opt::Baseline);
     }
     if (diagnostics != nullptr) {
         diagnostics->evaluated = true;
@@ -5851,13 +5929,19 @@ std::optional<AbsorptionMethod> select_two_fe_auto_fastpath(
     bool gpu_requested,
     bool has_instruments) {
     (void)gpu_requested;
-    if (read_env_bool("XHDFE_AUTO_2FE_SHAPE").value_or(true) == false) {
+    namespace opt = detail::optimisation;
+    const auto requested = read_env_bool("XHDFE_AUTO_2FE_SHAPE");
+    opt::configure(opt::Feature::AutoShape, requested.value_or(true),
+                   requested ? opt::Environment : opt::Builtin);
+    if (!requested.value_or(true)) {
+        opt::off(opt::Feature::AutoShape);
         return std::nullopt;
     }
     if (fes.size() != 2 || weights != nullptr || has_instruments ||
         options.retain_fixed_effects || options.save_groupvar ||
         options.absorption_method != AbsorptionMethod::Auto ||
         options.symmetric_sweep || options.use_sparse_solver || options.use_krylov) {
+        opt::gate(opt::Feature::AutoShape, false, "design_or_method");
         return std::nullopt;
     }
 
@@ -5865,6 +5949,7 @@ std::optional<AbsorptionMethod> select_two_fe_auto_fastpath(
     // Small two-FE panels benchmark faster with the single forward sweep path and
     // retain coefficient/SE parity on the Sergio suite.
     if (n < 50000) {
+        opt::start(opt::Feature::AutoShape);
         return AbsorptionMethod::GaussSeidel;
     }
     // Larger 2-FE panels were benchmark-sensitive; keep them on the established
@@ -5874,8 +5959,8 @@ std::optional<AbsorptionMethod> select_two_fe_auto_fastpath(
 
 MobilityProfileConfig load_mobility_profile_config() {
     MobilityProfileConfig cfg;
-    const char* env_path = std::getenv("XHDFE_MOBILITY_PROFILE");
-    const char* env_mode = std::getenv("XHDFE_MOBILITY_MODE");
+    const char* env_path = detail::runtime_value("XHDFE_MOBILITY_PROFILE");
+    const char* env_mode = detail::runtime_value("XHDFE_MOBILITY_MODE");
     const bool have_env_path = (env_path && *env_path != '\0');
     const bool have_env_mode = (env_mode && *env_mode != '\0');
     if (have_env_path) {
@@ -5902,13 +5987,23 @@ MobilityProfileConfig load_mobility_profile_config() {
     if (cfg.path.empty()) {
         cfg.path = kMobilityProfileDefaultPath;
     }
+    if (detail::optimisation::current) {
+        using namespace detail::optimisation;
+        const auto source = have_env_mode ? setting_source("XHDFE_MOBILITY_MODE", Environment) :
+                            have_env_path ? setting_source("XHDFE_MOBILITY_PROFILE", Environment) :
+                            cfg.mode == "auto" ? Automatic : Builtin;
+        configure(Feature::Mobility, cfg.mode == "auto" ? 1 :
+                  cfg.mode == "read" ? 2 : cfg.mode == "write" ? 3 : 0, source);
+        tuning("mobility_auto_write", cfg.allow_auto_write, source);
+        if (cfg.mode == "off") off(Feature::Mobility);
+    }
     return cfg;
 }
 
 AbsorptionCacheConfig load_absorption_cache_config() {
     AbsorptionCacheConfig cfg;
-    const char* env_path = std::getenv("XHDFE_ABSORPTION_CACHE");
-    const char* env_mode = std::getenv("XHDFE_ABSORPTION_CACHE_MODE");
+    const char* env_path = detail::runtime_value("XHDFE_ABSORPTION_CACHE");
+    const char* env_mode = detail::runtime_value("XHDFE_ABSORPTION_CACHE_MODE");
     const bool have_env_path = (env_path && *env_path != '\0');
     const bool have_env_mode = (env_mode && *env_mode != '\0');
     if (have_env_path) {
@@ -5929,13 +6024,21 @@ AbsorptionCacheConfig load_absorption_cache_config() {
         cfg.mode != "read" && cfg.mode != "write") {
         cfg.mode = "off";
     }
+    if (detail::optimisation::current) {
+        using namespace detail::optimisation;
+        const auto path_source = have_env_path ? setting_source("XHDFE_ABSORPTION_CACHE", Environment) : Builtin;
+        const auto mode_source = have_env_mode ? setting_source("XHDFE_ABSORPTION_CACHE_MODE", Environment) : path_source;
+        configure(Feature::Cache, cfg.mode == "auto" ? 1 : cfg.mode == "read" ? 2 :
+                  cfg.mode == "write" ? 3 : 0, mode_source);
+        tuning("abs_cache_path_configured", have_env_path, path_source);
+    }
     return cfg;
 }
 
 FeStructureCacheConfig load_fe_structure_cache_config() {
     FeStructureCacheConfig cfg;
-    const char* env_path = std::getenv("XHDFE_FE_STRUCTURE_CACHE");
-    const char* env_mode = std::getenv("XHDFE_FE_STRUCTURE_MODE");
+    const char* env_path = detail::runtime_value("XHDFE_FE_STRUCTURE_CACHE");
+    const char* env_mode = detail::runtime_value("XHDFE_FE_STRUCTURE_MODE");
     const bool have_env_path = (env_path && *env_path != '\0');
     const bool have_env_mode = (env_mode && *env_mode != '\0');
     if (have_env_path) {
@@ -5957,6 +6060,15 @@ FeStructureCacheConfig load_fe_structure_cache_config() {
     }
     if (cfg.path.empty()) {
         cfg.mode = "off";
+    }
+    if (detail::optimisation::current) {
+        using namespace detail::optimisation;
+        const auto path_source = have_env_path ? setting_source("XHDFE_FE_STRUCTURE_CACHE", Environment) : Builtin;
+        const auto mode_source = have_env_mode ? setting_source("XHDFE_FE_STRUCTURE_MODE", Environment) : path_source;
+        configure(Feature::FeCache, cfg.mode == "auto" ? 1 : cfg.mode == "read" ? 2 :
+                  cfg.mode == "write" ? 3 : 0, mode_source);
+        tuning("fe_cache_path_configured", have_env_path, path_source);
+        if (cfg.mode == "off") off(Feature::FeCache);
     }
     return cfg;
 }
@@ -8824,13 +8936,23 @@ FeIndexerLite build_slope_rank_indexer(const Eigen::VectorXi& fe,
     const auto rank_t0 = std::chrono::steady_clock::now();
     int rank_threads = 1;
 #ifdef HDFE_USE_OPENMP
+    namespace opt = detail::optimisation;
     if (detail::slope_team_indexers_enabled() && threads > 1 && !omp_in_parallel() &&
         (explicit_threads || fe.size() >= 4194304)) {
         rank_threads = threads;
     }
+    int observed_team = 1;
     const FeIndexerLite idx = rank_threads > 1
-                                  ? build_indexer_lite_team(fe, rank_threads, observer)
+                                  ? build_indexer_lite_team(fe, rank_threads, observer,
+                                                            opt::current ? &observed_team : nullptr)
                                   : build_indexer_lite(fe);
+    if (rank_threads > 1) {
+        opt::start(opt::Feature::SlopeIndex);
+        if (observed_team > 1) opt::accept(opt::Feature::SlopeIndex, observed_team);
+        else opt::reject(opt::Feature::SlopeIndex, "serial_indexer", opt::Serial);
+    } else if (opt::current && (*opt::current)[opt::Feature::SlopeIndex].request != 0.0) {
+        opt::gate(opt::Feature::SlopeIndex, false, "team_or_size");
+    }
 #else
     (void)threads;
     (void)explicit_threads;
@@ -9537,6 +9659,10 @@ std::vector<uint8_t> compute_rank_collinearity_mask(
     use_threads = std::max(1, threads);
 #endif
     const bool fixed_gram = p <= 8 && detail::ols_comparable_scope_active() && collinearity_fixed_enabled();
+    if (fixed_gram) {
+        detail::optimisation::start(detail::optimisation::Feature::Collinearity);
+        detail::optimisation::accept(detail::optimisation::Feature::Collinearity, p);
+    }
     // Above eight columns (at most kLocalGramMax) the same per-element expressions as I1a, in local tables, in
     // place of the dynamic matrices written inside the loop (the same gate as I1a). The run's X'y, for the OLS
     // that reuses this pass's normal equations, is formed only there, and only when asked for.
@@ -10225,6 +10351,7 @@ AbsorptionCacheKey hash_grouped_fit_signature(
     };
 
     update(0x5848444645474931ULL);  // "XHDFEGI1"
+    hash_runtime_controls(update);
     update(static_cast<std::uint64_t>(y.size()));
     update(static_cast<std::uint64_t>(X.rows()));
     update(static_cast<std::uint64_t>(X.cols()));
@@ -11935,20 +12062,34 @@ void require_original_ols_moments(
     bool allow_tiling) {
     const auto started = std::chrono::steady_clock::now();
     const int n = static_cast<int>(y.size()), p = static_cast<int>(kept.size());
-    if (p == 0) return;
+    namespace opt = detail::optimisation;
+    using F = opt::Feature;
+    if (p == 0) {
+        opt::gate(F::Tiled, false, "no_regressors");
+        return;
+    }
     constexpr int block = 4096;
     const int chunks = n / block + (n % block != 0);
     const int width = 4 * p + 1;
     std::vector<long double> values(static_cast<std::size_t>(chunks) * width, 0.0L);
 #if XHDFE_ORIGINAL_OLS_TILING_X87
     // 2.37.1: the fit's request (tilednormal(), tiled_normal) decides; Default reads the environment variable.
+    const auto env_tiling = allow_tiling && options.tiled_normal == ReducedPcgRequest::Default
+        ? read_env_bool("XHDFE_ORIGINAL_NORMAL_TILED") : std::nullopt;
     const bool use_tiling = allow_tiling &&
         (options.tiled_normal == ReducedPcgRequest::On ? true
-         : options.tiled_normal == ReducedPcgRequest::Off ? false
-         : read_env_bool("XHDFE_ORIGINAL_NORMAL_TILED").value_or(false));
+         : options.tiled_normal == ReducedPcgRequest::Off ? false : env_tiling.value_or(false));
+    if (allow_tiling && options.tiled_normal == ReducedPcgRequest::Default) {
+        opt::configure(F::Tiled, env_tiling.value_or(false), env_tiling ? opt::Environment : opt::Builtin);
+    }
+    if (use_tiling) opt::start(F::Tiled);
+    else if (!allow_tiling) opt::gate(F::Tiled, false, "tolerance_mode");
+    else opt::off(F::Tiled);
 #else
     static_cast<void>(allow_tiling);
     constexpr bool use_tiling = false;
+    opt::gate(F::Tiled, false, "not_built");
+    opt::state(F::Tiled, opt::Unavailable, "not_built", opt::Baseline);
 #endif
 #if XHDFE_ORIGINAL_OLS_TILING_X87 && defined(XHDFE_TEST_ORIGINAL_NORMAL_SHADOW)
     const bool shadow = allow_tiling &&
@@ -12084,6 +12225,7 @@ void require_original_ols_moments(
         std::cerr << "xhdfe original_normal_collector tiled=" << (use_tiling && !shadow) << '\n';
     }
     if (failed >= 0) {
+        if (use_tiling) opt::reject(F::Tiled, "normal_moments");
         std::ostringstream message;
         message << "N1: original-design normal equation failed at regressor "
                 << kept[static_cast<std::size_t>(failed)] + 1
@@ -12093,6 +12235,7 @@ void require_original_ols_moments(
                 << "); no estimates returned";
         throw detail::N1Failure(message.str());
     }
+    if (use_tiling) opt::accept(F::Tiled, chunks);
 }
 
 void require_n1_fit(const detail::AbsorptionResult& absorption,
@@ -12144,7 +12287,8 @@ detail::AbsorptionResult refine_n1_absorption(
     const detail::GroupIndividualStructure* gi,
     const detail::AbsorptionResult& previous, int remaining,
     const Eigen::VectorXd* previous_coefficients = nullptr,
-    const std::vector<int>* previous_columns = nullptr) {
+    const std::vector<int>* previous_columns = nullptr,
+    bool* restarted_from_input = nullptr) {
     HdfeOptions continuation = options;
     continuation.max_iter = remaining;
     continuation.absorption_method = method;
@@ -12303,10 +12447,12 @@ detail::AbsorptionResult refine_n1_absorption(
         };
     }
     detail::ScopedN1Continuation continuation_scope(necessary_moments ? &necessary_moments : nullptr);
+    const bool restart_three_fe = three_fe_cg && necessary_moments;
+    if (restarted_from_input) *restarted_from_input = restart_three_fe;
     detail::AbsorptionResult next = gi
         ? detail::absorb_fixed_effects_group_individual(
               previous.y_tilde, previous.X_tilde, fes, *gi, weights, continuation, method)
-        : (three_fe_cg && necessary_moments)
+        : restart_three_fe
             ? detail::absorb_fixed_effects_v6(y, X, fes, weights, continuation, method, slopes)
             : detail::absorb_fixed_effects_v6(
                   previous.y_tilde, previous.X_tilde, fes, weights, continuation, method, slopes);
@@ -12314,6 +12460,11 @@ detail::AbsorptionResult refine_n1_absorption(
         next.schwarz_used != previous.schwarz_used ||
         next.mlsmr_used != previous.mlsmr_used)
         throw detail::N1Failure("N1: refinement changed method or backend; no estimates returned");
+    if (!restart_three_fe) {
+        // The continuation absorbs the previous transform. A restart absorbs the original data.
+        if (previous.gpu_used && !previous.cpu_restart_after_cuda())
+            next.cuda_host_restarted_from_input = false;
+    }
     auto compose = [](auto& newer, const auto& older) {
         if (older.empty()) { newer.clear(); return; }
         if (newer.size() != older.size()) { newer.clear(); return; }
@@ -12328,6 +12479,7 @@ detail::AbsorptionResult refine_n1_absorption(
     compose(next.fe_alpha_X, previous.fe_alpha_X);
     compose(next.fe_slope_alpha_y, previous.fe_slope_alpha_y);
     compose(next.fe_slope_alpha_X, previous.fe_slope_alpha_X);
+    next.add_prior_cuda_iterations(previous);
     next.iterations += previous.iterations;
     next.gpu_absorption_iterations += previous.gpu_absorption_iterations;
     if (gi)
@@ -12463,6 +12615,16 @@ private:
     bool owns_attempt_ = false;
     bool committed_ = false;
 };
+
+void HdfeRegressorV11::record_absorption_backend(const detail::AbsorptionResult& absorption) noexcept {
+    const bool cpu_restart = absorption.cpu_restart_after_cuda();
+    gpu_used_ = absorption.gpu_used && !cpu_restart;
+    gpu_status_code_ = cpu_restart ? detail::kGpuStatusCpuRestartAfterCuda : absorption.gpu_status_code;
+    gpu_attempted_ = absorption.gpu_attempted;
+    gpu_absorption_converged_ = absorption.gpu_absorption_converged && !cpu_restart;
+    gpu_absorption_iterations_ = absorption.reported_gpu_iterations();
+    cuda_tail_code_ = absorption.reported_cuda_tail();
+}
 
 void HdfeRegressorV11::clear_consumable_state() noexcept {
     results_ = HdfeResults{};
@@ -12916,6 +13078,9 @@ HdfeRegressorV11::ThreadResolution HdfeRegressorV11::coordinate_auto_team(
     // targetrowsperthread() sizes the legacy team like the requested one, so
     // it is never reduced either.
     const bool explicit_request = options_.num_threads > 0;
+    namespace opt = detail::optimisation;
+    const auto team_feature = opt::Feature::AutoTeam;
+    if (lease) opt::gate(team_feature, !explicit_request, "explicit_team");
     const int legacy =
         explicit_request
             ? resolution.effective
@@ -12928,6 +13093,11 @@ HdfeRegressorV11::ThreadResolution HdfeRegressorV11::coordinate_auto_team(
               : registration.acquire_intent(resolution.effective, legacy,
                                             resolution.capacity,
                                             explicit_request);
+    if (lease && !explicit_request) {
+        opt::start(team_feature);
+        if (grant.reduced) opt::accept(team_feature, grant.team);
+        else opt::state(team_feature, opt::NotTriggered, "grant_unchanged");
+    }
     if (!explicit_request && grant.reduced &&
         grant.team < resolution.effective) {
         resolution.effective = std::max(1, grant.team);
@@ -13060,7 +13230,21 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                            const std::vector<int>& endogenous_idx,
                            const std::vector<detail::HeterogeneousSlopeTerm>* slopes) {
     AttemptTransaction attempt(*this);
+    namespace opt = detail::optimisation;
+    using F = opt::Feature;
     detail::ReducedPcgFitScope reduced_pcg_fit_scope(detail::reduced_pcg_effective(options_));
+    constexpr const char* joint_cuda_key = "XHDFE_REDUCED_PCG_JOINT_CUDA";
+    const auto* controls = detail::active_runtime_controls();
+    const auto* joint_cuda_setting = controls ? controls->find(joint_cuda_key) : nullptr;
+    const bool joint_cuda_from_stata = joint_cuda_setting &&
+        (joint_cuda_setting->origin == detail::RuntimeOrigin::Option ||
+         joint_cuda_setting->origin == detail::RuntimeOrigin::StataGlobal);
+    const bool joint_cuda_requested = joint_cuda_from_stata && joint_cuda_setting->value == "1";
+    opt::configure(F::JointCuda, joint_cuda_requested,
+        !joint_cuda_from_stata ? opt::Builtin :
+        joint_cuda_setting->origin == detail::RuntimeOrigin::Option ? opt::Option : opt::Global);
+    if (joint_cuda_from_stata) opt::observe_setting(joint_cuda_setting);
+    if (!joint_cuda_requested) opt::off(F::JointCuda);
     // C1 (perf/cpu-overheads-20261130): the fused cluster meat of the OLS, reghdfe-comparable fits only.
     detail::OlsComparableScope ols_comparable_scope(options_.tolerance_mode == ToleranceMode::ReghdfeComparable);
     if (options_.dof_method == DofAdjustmentMethod::Exact) {
@@ -13071,6 +13255,17 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
     const bool cuda_requested = require_cuda_compatible_method(options_, fes.size());
     const bool weighted_cpu_routed = options_.weighted_cpu_route &&
         weighted_cpu_route_applies(options_, weights, fes.size(), cuda_requested);
+    opt::configure(F::WeightedCpu, options_.weighted_cpu_route, opt::Builtin);
+    if (!options_.weighted_cpu_route) opt::off(F::WeightedCpu);
+    else if (!weighted_cpu_routed) {
+        if (opt::current && !(*opt::current)[F::WeightedCpu].used) {
+            opt::gate(F::WeightedCpu, false, !cuda_requested ? "backend" :
+                      !weights ? "unweighted" : fes.size() < 2 ? "fe_count" : "tolerance_mode");
+        }
+    } else {
+        opt::start(F::WeightedCpu);
+        opt::accept(F::WeightedCpu);
+    }
     const bool cuda_execution_required = cuda_requested && !weighted_cpu_routed;
     std::optional<detail::ScopedGpuBackendOverride> weighted_cpu_route_scope;
     if (weighted_cpu_routed) {
@@ -13389,13 +13584,26 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         tuned.fe_collinear_centred = options_.fit_intercept || absorbed_constant;
         tuned.ordinary_krylov_parity_floor =
             options_.ordinary_krylov_parity_floor && !has_slopes_use;
-        tuned.ordinary_auto_routing_retry =
-            options_.ordinary_auto_routing_retry &&
-            !suppress_auto_routing_retry_ && !has_slopes_use &&
-            read_env_bool("XHDFE_AUTO_ROUTING_RETRY").value_or(true);
-        tuned.ordinary_auto_early_routing =
-            options_.ordinary_auto_early_routing && tuned.ordinary_auto_routing_retry &&
-            read_env_bool("XHDFE_AUTO_EARLY_ROUTING").value_or(true);
+        const bool retry_policy_scope = options_.ordinary_auto_routing_retry &&
+            !suppress_auto_routing_retry_ && !has_slopes_use;
+        const auto retry_request = retry_policy_scope ? read_env_bool("XHDFE_AUTO_ROUTING_RETRY")
+                                                       : std::nullopt;
+        tuned.ordinary_auto_routing_retry = retry_policy_scope && retry_request.value_or(true);
+        const bool early_policy_scope = options_.ordinary_auto_early_routing &&
+                                        tuned.ordinary_auto_routing_retry;
+        const auto early_request = early_policy_scope ? read_env_bool("XHDFE_AUTO_EARLY_ROUTING")
+                                                       : std::nullopt;
+        tuned.ordinary_auto_early_routing = early_policy_scope && early_request.value_or(true);
+        if (retry_policy_scope) {
+            opt::configure(F::Retry, retry_request.value_or(true),
+                           retry_request ? opt::Environment : opt::Builtin);
+            if (!tuned.ordinary_auto_routing_retry) opt::off(F::Retry);
+        }
+        if (early_policy_scope) {
+            opt::configure(F::EarlyRouting, early_request.value_or(true),
+                           early_request ? opt::Environment : opt::Builtin);
+            if (!tuned.ordinary_auto_early_routing) opt::off(F::EarlyRouting);
+        }
 
         MobilityHint mobility_hint;
         bool have_mobility_hint = false;
@@ -13403,6 +13611,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         MobilityProfile profile;
         bool have_profile = false;
         if (!has_slopes_use && (mobility_cfg.mode == "read" || mobility_cfg.mode == "auto")) {
+            opt::start(F::Mobility);
             if (load_mobility_profile(mobility_cfg.path, profile)) {
                 have_profile = true;
             }
@@ -13435,6 +13644,11 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         }
         if (have_mobility_hint && !mobility_hint.sweep_order.empty()) {
             tuned.sweep_order_override = mobility_hint.sweep_order;
+        }
+        if ((!has_slopes_use && (mobility_cfg.mode == "read" || mobility_cfg.mode == "auto")) &&
+            !mobility_profile_match) {
+            opt::reject(F::Mobility, have_profile ? "signature_or_kind" : "absent_or_invalid",
+                        opt::Baseline);
         }
         if (have_mobility_hint && mobility_hint.force_symmetric &&
             options_.absorption_method == AbsorptionMethod::Auto &&
@@ -13489,6 +13703,16 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         if (skip_cache_read) {
             allow_cache_read = false;
         }
+        if (opt::current) {
+            auto& cache = (*opt::current)[F::Cache];
+            if (!abs_cache_cfg.mode_set && abs_cache_cfg.mode == "off" &&
+                (allow_cache_read || allow_cache_write)) {
+                cache.configure(allow_cache_read ? (allow_cache_write ? 1 : 2) : 3, opt::Automatic);
+            }
+            if (cache.request == 0.0) opt::off(F::Cache);
+            else opt::gate(F::Cache, allow_cache_read || allow_cache_write,
+                           has_slopes_use ? "slopes" : "no_path");
+        }
         AbsorptionCacheKey abs_cache_key;
         bool abs_cache_key_ready = false;
         bool cache_hit = false;
@@ -13498,8 +13722,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // Accuracy-only opt-in for the standard CUDA Auto/comparable path.
         // Keep the default and every adjacent estimator surface byte-for-byte
         // equivalent unless the explicit environment gate is enabled.
+        const auto accuracy_request = read_env_bool("XHDFE_CUDA_AUTO_COMPARABLE_ACCURACY_RETRY");
         const bool cuda_auto_comparable_accuracy_retry =
-            read_env_bool("XHDFE_CUDA_AUTO_COMPARABLE_ACCURACY_RETRY").value_or(false) &&
+            accuracy_request.value_or(false) &&
             options_.absorption_method == AbsorptionMethod::Auto &&
             options_.convergence_criterion == ConvergenceCriterion::Auto &&
             options_.tolerance_mode == ToleranceMode::ReghdfeComparable &&
@@ -13518,9 +13743,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         const bool cuda_auto_comparable_accuracy_retry_diag =
             read_env_bool(
                 "XHDFE_CUDA_AUTO_COMPARABLE_ACCURACY_RETRY_DIAG").value_or(false);
+        const auto forward_request = read_env_bool("XHDFE_CUDA_AUTO_FORWARD_ACCURACY_REPAIR");
         const bool cuda_auto_forward_accuracy_repair =
-            read_env_bool(
-                "XHDFE_CUDA_AUTO_FORWARD_ACCURACY_REPAIR").value_or(false) &&
+            forward_request.value_or(false) &&
             options_.absorption_method == AbsorptionMethod::Auto &&
             options_.convergence_criterion == ConvergenceCriterion::Auto &&
             (options_.tolerance_mode == ToleranceMode::ReghdfeComparable ||
@@ -13544,6 +13769,20 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 ? cuda_accuracy_ladder_override.value_or(true)
                 : (cuda_auto_comparable_accuracy_retry &&
                    cuda_accuracy_ladder_override.value_or(false));
+        opt::env_tuning("XHDFE_CUDA_AUTO_COMPARABLE_ACCURACY_RETRY", accuracy_request.value_or(false),
+                        accuracy_request ? opt::Environment : opt::Builtin);
+        opt::env_tuning("XHDFE_CUDA_AUTO_FORWARD_ACCURACY_REPAIR", forward_request.value_or(false),
+                        forward_request ? opt::Environment : opt::Builtin);
+        opt::env_tuning("XHDFE_CUDA_AUTO_COMPARABLE_ACCURACY_LADDER", cuda_auto_comparable_accuracy_ladder,
+                        cuda_accuracy_ladder_override ? opt::Environment : opt::Builtin);
+        opt::configure(F::CudaAccuracy, forward_request.value_or(false) ? 2 : accuracy_request.value_or(false),
+                       forward_request || accuracy_request ? opt::Environment : opt::Builtin);
+        if (!accuracy_request.value_or(false) && !forward_request.value_or(false)) {
+            opt::off(F::CudaAccuracy);
+        } else {
+            opt::gate(F::CudaAccuracy, cuda_auto_forward_accuracy_repair || cuda_auto_comparable_accuracy_retry,
+                      "design_backend_or_tolerance");
+        }
         // PF3_CANDIDATE2_PROTOTYPE_END
 
         if (have_mobility_hint && options_.absorption_method == AbsorptionMethod::Auto &&
@@ -13576,7 +13815,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // the trace. The route reads its own comparable copy of the options
         // (strict_cuda_route); tuned keeps the strict configuration.
         const bool strict_cuda_scope_candidate =
-            !strict_cuda_legacy_acceptance() && !fes_use.empty() &&
+            !fes_use.empty() &&
             cuda_backend_env_requested() &&
             options_.absorption_method == AbsorptionMethod::Auto &&
             options_.convergence_criterion == ConvergenceCriterion::Auto &&
@@ -13844,6 +14083,10 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             ((!wants_iv && !has_instruments) ||
              (weighted_three_fe_iv_auto_band && reuse_weighted_cpu_selector)) &&
             savefe_accurate_projection_enabled();
+        if (opt::current && (*opt::current)[F::SavefeProjection].request != 0.0) {
+            opt::gate(F::SavefeProjection, savefe_accurate_projection,
+                      options_.retain_fixed_effects ? "design" : "savefe_not_requested");
+        }
         const bool reselect_weighted_savefe_projection = savefe_accurate_projection &&
             reuse_weighted_cpu_selector;
         // Amendment of 16nov2026 (auditor): only a capturing primary whose
@@ -13944,10 +14187,22 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // product dispatches twice for a fit that auto can arm: the second dispatch of a fit with saved effects is
         // vetoed before arming).
         bool slope_auto_attempted_in_fit = false;
+#ifdef HDFE_USE_CUDA
+        bool joint_cuda_entered = false;
+#endif
+        int joint_cuda_discarded = 0;
+        int joint_cuda_applications = 0;
         auto absorb_with_precision_repair_impl = [&](
             const Eigen::Ref<const Eigen::MatrixXd>& design,
             AbsorptionMethod requested_method,
             Eigen::MatrixXd* owned_no_fe_design = nullptr) {
+            struct RestoreIterationLimit {
+                explicit RestoreIterationLimit(int& limit) noexcept : target(limit), original(limit) {}
+                ~RestoreIterationLimit() { target = original; }
+                int& target;
+                int original;
+            };
+            std::optional<RestoreIterationLimit> restore_joint_cuda_budget;
             network_scores.reset();
             auto& slope = slope_solver_diagnostics_;
             const bool slope_requested = slope.request != SlopeSolverRequest::Off;
@@ -14268,7 +14523,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             // its own copy of the options (tuned keeps the strict configuration).
             if (strict_cuda_scope_candidate && standard_auto_precision_repair &&
                 cuda_backend_env_requested() &&
-                tuned.tolerance_mode == ToleranceMode::StrictResidual) {
+                tuned.tolerance_mode == ToleranceMode::StrictResidual &&
+                !strict_cuda_legacy_acceptance()) {
                 strict_cuda_scope = true;
                 strict_cuda_route = tuned;
                 strict_cuda_route.tolerance_mode = ToleranceMode::ReghdfeComparable;
@@ -14412,6 +14668,28 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     : (tuned.use_krylov || tuned.use_sparse_solver) ? "forced_solver"
                     : allow_profile_write ? "profile_write"
                     : nested_region ? "nested" : nullptr;
+                opt::gate(F::Reduced, ineligible == nullptr, ineligible ? ineligible : "none");
+                if (opt::current && (*opt::current)[F::CudaReduced].request != 0.0) {
+                    if (cuda_reduced && ineligible == nullptr) opt::gate(F::CudaReduced, true);
+                    else opt::gate(F::CudaReduced, false, cuda_reduced_kept_out ? cuda_reduced_kept_out :
+                                  ineligible ? ineligible : "backend");
+                }
+#ifdef HDFE_USE_CUDA
+                bool allow_joint_cuda = false;
+                if (joint_cuda_requested && !joint_cuda_entered) {
+                    const char* reason = options_.retain_fixed_effects || tuned.retain_fixed_effects ? "savefe"
+                        : weights != nullptr || w_ptr != nullptr ? "weights"
+                        : wants_iv || has_instruments ? "iv"
+                        : grouped_call_mark_ || suppress_auto_routing_retry_ ? "group"
+                        : !input_slope_terms.empty() ? "slopes"
+                        : ineligible ? ineligible
+                        : !cuda_reduced ? "backend"
+                        : fes_use.size() != 3 || design.cols() < 8 ? "shape"
+                        : nullptr;
+                    if (reason) opt::gate(F::JointCuda, false, reason);
+                    else allow_joint_cuda = true;
+                }
+#endif
                 if (slope_requested) {
                     // auto: the single-slope form only, and out of a cache that is merely configured.
                     const bool slope_auto_request = slope.request == SlopeSolverRequest::Auto;
@@ -14442,12 +14720,16 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         : (slope_auto_request && slope_auto_attempted_in_fit) ? "auto_attempted"
                         : nullptr;
                     auto network_capture = [&]() {
-                        return slope_scores_enabled_ &&
+                        const bool eligible = slope_scores_enabled_ &&
                             drop_intercept && options_.fit_intercept && c_ptr && c_ptr->size() == 2 &&
                             tuned.se_type == StandardErrorType::Cluster &&
                             detail::cluster_shared_passes_enabled() &&
-                            !detail::multiway_scores_copy_enabled()
-                            ? &network_scores : nullptr;
+                            !detail::multiway_scores_copy_enabled();
+                        if (slope_scores_enabled_) {
+                            opt::gate(F::Scores, eligible, "covariance_scope");
+                            if (eligible) opt::start(F::Scores);
+                        }
+                        return eligible ? &network_scores : nullptr;
                     };
                     if (reason != nullptr) {
                         slope.reason = reason;
@@ -14513,8 +14795,12 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     // declined one keeps the chain's method and iterations.
                     detail::ReducedPcgOutcome outcome;
                     std::optional<detail::AbsorptionResult> reduced;
+                    opt::start(F::Reduced);
 #ifdef HDFE_USE_CUDA
                     if (cuda_reduced) {
+                        opt::start(F::CudaReduced);
+                        outcome.joint_cuda_requested = allow_joint_cuda;
+                        joint_cuda_entered = joint_cuda_entered || allow_joint_cuda;
                         reduced = detail::absorb_reduced_pcg_cuda(
                             y_use, design, fes_use, tuned, kOrdinaryAutoRoutingRetryTrigger, &outcome);
                     } else
@@ -14540,8 +14826,23 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         (outcome.status == 2 && std::strcmp(outcome.reason, "memory") == 0))
                         reduced_pcg_transient_fallback_ = true;
                     if (reduced) {
+                        joint_cuda_applications = outcome.joint_cuda_applications;
+                        opt::accept(F::Reduced, cuda_reduced ? 2 : 1);
+                        if (cuda_reduced) opt::accept(F::CudaReduced);
                         reduced->auto_routing_retry_policy_enabled = tuned.ordinary_auto_routing_retry;
                         return std::move(*reduced);
+                    }
+                    opt::reject(F::Reduced, outcome.reason);
+                    if (cuda_reduced) opt::reject(F::CudaReduced, outcome.reason);
+                    if (outcome.joint_cuda_discarded > 0) {
+                        joint_cuda_discarded = outcome.joint_cuda_discarded;
+                        if (joint_cuda_discarded >= tuned.max_iter) {
+                            throw std::runtime_error("The CUDA joint attempt exhausted maxiter(); no estimates returned");
+                        }
+                        // The unchanged fallback sees only the remaining budget.
+                        // Restore the original limit before the whole-fit certificate.
+                        restore_joint_cuda_budget.emplace(tuned.max_iter);
+                        tuned.max_iter -= joint_cuda_discarded;
                     }
                 }
             }
@@ -14562,6 +14863,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 // that leaves early is replaced at once by the retry's MLSMR.
                 primary_options.early_routing =
                     tuned.ordinary_auto_early_routing && retry_statically_eligible();
+                if (tuned.ordinary_auto_early_routing) {
+                    opt::gate(F::EarlyRouting, primary_options.early_routing, "retry_scope");
+                }
                 // F2-A: only the primary absorption may hand its CUDA tail to
                 // the host; repairs, retries and continuations never receive the
                 // selector, so auto_intent alone never re-enables a route there.
@@ -14642,6 +14946,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
                 primary.iterations += mixed_network_spent;
                 if (primary.early_routing_left != 0) {
+                    opt::start(F::EarlyRouting);
                     // The retry's MLSMR, exactly as finalize_backend_status
                     // runs it (cold, full budget), reported as status 4 with
                     // the primary's iterations and prediction.
@@ -14674,6 +14979,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                                   << " retry_certified=" << (routed_ok ? 1 : 0) << '\n';
                     }
                     if (routed_ok) {
+                        opt::accept(F::EarlyRouting, primary.early_routing_left);
                         routed.auto_routing_retry_policy_enabled = true;
                         routed.auto_routing_retry_eligible = true;
                         routed.auto_routing_retry_fired = true;
@@ -14690,6 +14996,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         method_used_ = AbsorptionMethod::Mlsmr;
                         return finalize_backend_status(std::move(routed));
                     }
+                    else opt::reject(F::EarlyRouting, "mlsmr_certificate");
                     // MLSMR failed: the primary again with early routing off,
                     // then today's route unchanged.
                     primary_options.early_routing = false;
@@ -14732,6 +15039,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
 
             if (primary.cg_restart_required) {
+                opt::start(F::CgRestart);
                 if (early_routing_trace_on()) {
                     std::ostringstream line;
                     line << "xhdfe early_routing_trace event=cg_restart"
@@ -14759,6 +15067,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     AbsorptionMethod::Mlsmr, slope_terms);
                 repaired.iterations += primary.iterations;
                 certify_public_contract(repaired);
+                if (repaired.converged && repaired.precision_certified) opt::accept(F::CgRestart, 1);
+                else opt::reject(F::CgRestart, "certificate");
                 repaired.mlsmr_used = true;
                 method_used_ = AbsorptionMethod::Mlsmr;
                 return finalize_backend_status(std::move(repaired));
@@ -14787,8 +15097,10 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     << " iterations=" << primary.iterations << '\n';
             }
             if (cuda_accuracy_retry_triggered) {
+                opt::start(F::CudaAccuracy);
                 const int primary_iterations = primary.iterations;
                 int accumulated_iterations = primary_iterations;
+                CudaIterationLedger cuda_work(primary);
                 // The primary already passed the public certificate. Every
                 // later stage is judged only against the tighter accuracy
                 // target; when none reaches it, the best certified candidate
@@ -14797,7 +15109,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 // fail-closed loss of a fit the default route accepts
                 // (patents: primary 4.0e-9, cold retry 1.1e-10 > 1e-10).
                 detail::AbsorptionResult best_certified = primary;
-                auto consider_best = [&](const detail::AbsorptionResult& candidate) {
+                int best_stage = 0;
+                auto consider_best = [&](const detail::AbsorptionResult& candidate, int stage) {
                     if (candidate.gpu_used && candidate.gpu_attempted &&
                         candidate.gpu_status_code == 1 &&
                         candidate.gpu_absorption_converged && candidate.converged &&
@@ -14805,6 +15118,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         hdfe::detail::ieee_finite(candidate.abs_residual_rel) &&
                         candidate.abs_residual_rel < best_certified.abs_residual_rel) {
                         best_certified = candidate;
+                        best_stage = stage;
                     }
                 };
                 if (cuda_auto_comparable_accuracy_ladder) {
@@ -14824,6 +15138,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                                 stage_seed.y_tilde, stage_seed.X_tilde,
                                 fes_use, w_ptr, stage_options,
                                 requested_method, slope_terms);
+                        if (stage_seed.gpu_used && !stage_seed.cpu_restart_after_cuda())
+                            staged.cuda_host_restarted_from_input = false;
+                        cuda_work.add(staged);
                         certify_public_contract(staged);
                         const int stage_iterations = staged.iterations;
                         accumulated_iterations += stage_iterations;
@@ -14856,12 +15173,13 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                                 << accumulated_iterations << '\n';
                         }
                         if (stage_accepted) {
+                            opt::accept(F::CudaAccuracy, stage + 1);
                             return finalize_backend_status(std::move(staged));
                         }
                         if (!stage_valid) {
                             break;
                         }
-                        consider_best(staged);
+                        consider_best(staged, static_cast<int>(stage + 1));
                         stage_seed = std::move(staged);
                     }
                     if (cuda_auto_comparable_accuracy_retry_diag) {
@@ -14880,6 +15198,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     detail::absorb_fixed_effects_v6(
                         y_use, design, fes_use, w_ptr, retry_options,
                         requested_method, slope_terms);
+                cuda_work.add(retried);
                 certify_public_contract(retried);
                 const int retry_iterations = retried.iterations;
                 retried.iterations += accumulated_iterations;
@@ -14903,7 +15222,10 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         << " total_iterations=" << retried.iterations << '\n';
                 }
                 if (!retry_accepted) {
-                    consider_best(retried);
+                    consider_best(retried, 4);
+                    opt::reject(F::CudaAccuracy, "accuracy_target",
+                                best_stage == 0 ? opt::Baseline : opt::Cuda);
+                    if (best_stage > 0) opt::accept(F::CudaAccuracy, best_stage);
                     if (cuda_auto_comparable_accuracy_retry_diag) {
                         std::cerr
                             << "xhdfe cuda_auto_comparable_accuracy_retry event=best_certified"
@@ -14912,8 +15234,10 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     }
                     best_certified.gpu_absorption_iterations = retried.iterations;
                     best_certified.iterations = retried.iterations;
+                    cuda_work.record(best_certified);
                     return finalize_backend_status(std::move(best_certified));
                 }
+                opt::accept(F::CudaAccuracy, 4);
                 return finalize_backend_status(std::move(retried));
             }
             // PF3_CANDIDATE2_PROTOTYPE_END
@@ -14980,6 +15304,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 (detail::AbsorptionResult candidate) {
                 const int initial_iterations = candidate.iterations;
                 int accumulated_iterations = initial_iterations;
+                CudaIterationLedger cuda_work(candidate);
                 if (cuda_auto_comparable_accuracy_ladder) {
                     constexpr std::array<double, 3> kWarmStageTolerances = {
                         1.0e-9, 3.0e-10, 1.0e-10};
@@ -14998,6 +15323,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                                 stage_seed.y_tilde, stage_seed.X_tilde,
                                 fes_use, w_ptr, stage_options,
                                 requested_method, slope_terms);
+                        if (stage_seed.gpu_used && !stage_seed.cpu_restart_after_cuda())
+                            staged.cuda_host_restarted_from_input = false;
+                        cuda_work.add(staged);
                         certify_public_contract(staged);
                         const int stage_iterations = staged.iterations;
                         accumulated_iterations += stage_iterations;
@@ -15058,6 +15386,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     detail::absorb_fixed_effects_v6(
                         y_use, design, fes_use, w_ptr, retry_options,
                         requested_method, slope_terms);
+                cuda_work.add(retried);
                 certify_public_contract(retried);
                 const int retry_iterations = retried.iterations;
                 retried.iterations += accumulated_iterations;
@@ -15125,8 +15454,12 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     return finalize_backend_status(std::move(candidate));
                 }
                 if (forward_accuracy_retry_triggered(candidate)) {
+                    opt::start(F::CudaAccuracy);
                     candidate = run_forward_accuracy_retry(
                         std::move(candidate));
+                    if (candidate.converged && candidate.precision_certified) {
+                        opt::accept(F::CudaAccuracy, candidate.cuda_accuracy_retry_stage);
+                    } else opt::reject(F::CudaAccuracy, "forward_accuracy_target");
                 }
                 return finalize_backend_status(std::move(candidate));
             };
@@ -15190,6 +15523,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     detail::absorb_fixed_effects_v6(
                         y_use, design, fes_use, w_ptr, repair_options,
                         requested_method, slope_terms);
+                repaired.add_prior_cuda_iterations(primary);
                 certify_public_contract(repaired);
                 repaired.iterations += primary_iterations;
                 repaired.gpu_absorption_iterations = repaired.iterations;
@@ -15414,6 +15748,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             const Eigen::Ref<const Eigen::MatrixXd>& design,
             AbsorptionMethod requested_method,
             detail::AbsorptionResult primary) -> detail::AbsorptionResult {
+            const opt::Contributions projection_contributions;
+            opt::start(F::SavefeProjection);
             const AbsorptionMethod method_before = method_used_;
             const int tier_status_before = reduced_pcg_status_;
             const std::string tier_reason_before = reduced_pcg_reason_;
@@ -15481,6 +15817,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                           << std::endl;
             }
             if (!published) {
+                projection_contributions.discard("projection_discarded");
+                opt::reject(F::SavefeProjection, thrown ? "exception" :
+                            !certified ? "certificate" : "levels_changed", opt::Map);
                 // A transient projection failure must not make the capturing
                 // primary bypass the next attempt through a cache hit.
                 allow_cache_write = false;
@@ -15504,6 +15843,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 tuned.absorption_method = requested_method;
             }
             savefe_projection_published = true;
+            opt::accept(F::SavefeProjection, static_cast<int>(absorption_method_used()));
             // Point 13: the projection's line becomes the fit's final line (the
             // capture's, printed before, if the fit ends without estimates).
             if (final_line_keep.publish("status=ineligible reason=savefe")) {
@@ -15549,6 +15889,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             } owed_final_line{savefe_final_line_owable, savefe_final_line_owed};
             savefe_final_line_owable = tuned.retain_fixed_effects && savefe_accurate_projection &&
                                        detail::reduced_pcg_trace_level() > 0;
+            const int prior_joint_cuda_discarded = joint_cuda_discarded;
             detail::AbsorptionResult primary_result =
                 absorb_with_precision_repair_impl(design, requested_method, owned_no_fe_design);
 #if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
@@ -15558,6 +15899,13 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
 #endif
             savefe_final_line_owable = false;
+            const int spent = joint_cuda_discarded - prior_joint_cuda_discarded;
+            if (spent > 0) {
+                primary_result.iterations += spent;
+                primary_result.gpu_absorption_iterations += spent;
+                if (primary_result.cuda_device_iterations >= 0)
+                    primary_result.cuda_device_iterations += spent;
+            }
             if (!primary_result.cuda_projection_moments_met) {
                 if (detail::repair_cuda_projection(y_use, design, fes_use, w_ptr, tuned, primary_result)) {
                     savefe_projection_published = tuned.retain_fixed_effects;
@@ -15690,16 +16038,21 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                                   int design_cols) -> bool {
             if (has_slopes_use || !allow_cache_read || cache_path.empty() ||
                 mobility_gpu_backend_selected()) {
+                if (allow_cache_read && mobility_gpu_backend_selected()) {
+                    opt::gate(F::Cache, false, "backend");
+                }
                 return false;
             }
+            opt::start(F::Cache);
             ensure_cache_key(design);
             AbsorptionCacheRecord cached;
+            const char* miss_reason = "invalid_record";
             std::optional<SavefeTimer> read_timer;
             if (abs_cache_key.capture) read_timer.emplace("savefe_cache_read");
             auto decode = [&](const AbsorptionCacheKey& key) {
                 return read_absorption_cache(cache_path, key, static_cast<int>(y_use.size()),
                     static_cast<int>(design.cols()), design_cols,
-                    static_cast<int>(fes_use.size()), cached);
+                    static_cast<int>(fes_use.size()), cached, &miss_reason);
             };
             bool decoded = decode(abs_cache_key);
             if (!decoded && may_read_refined_v5(cache_path, abs_cache_key)) {
@@ -15711,18 +16064,22 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
             read_timer.reset();
             if (!decoded) {
+                opt::reject(F::Cache, miss_reason, opt::Refit);
                 return false;
             }
             if (!cached.converged || (bound_cpu_strict_repair && cached.iterations > tuned.max_iter)) {
+                opt::reject(F::Cache, "convergence_or_budget", opt::Refit);
                 return false;
             }
             if (cached.nobs != y_use.size() ||
                 cached.cols != design.cols() ||
                 cached.design_cols != design_cols) {
+                opt::reject(F::Cache, "design", opt::Refit);
                 return false;
             }
             if (static_cast<int>(cached.fe_levels.size()) !=
                 static_cast<int>(fes_use.size())) {
+                opt::reject(F::Cache, "fe_count", opt::Refit);
                 return false;
             }
             absorption.y_tilde = std::move(cached.y_tilde);
@@ -15808,6 +16165,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 bounded_auto_gate_failed(absorption)) {
                 if (cached.savefe) throw SavefeCacheMiss{};
                 absorption = detail::AbsorptionResult{};
+                opt::reject(F::Cache, "certificate", opt::Refit);
                 return false;
             }
             savefe_projection_published = cached.savefe_projection_published;
@@ -16152,12 +16510,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         int strict_cuda_pass = 0;
         std::vector<long double> strict_cuda_first_effect_host;
         for (;;) {
-        gpu_used_ = absorption.gpu_used;
-        gpu_status_code_ = absorption.gpu_status_code;
-        gpu_attempted_ = absorption.gpu_attempted;
-        gpu_absorption_converged_ = absorption.gpu_absorption_converged;
-        gpu_absorption_iterations_ = absorption.gpu_absorption_iterations;
-        cuda_tail_code_ = absorption.cuda_tail;
+        const opt::Contributions inference_contributions;
         require_accepted_absorption(tuned, absorption, "HDFE absorption");
         require_cuda_execution(cuda_execution_required, absorption);
         const auto stats_t0 = std::chrono::steady_clock::now();
@@ -16187,6 +16540,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // column norms stay one task each, as before.
         const bool chunked_stats = detail::ols_comparable_scope_active() && fit_stats_chunked_enabled();
         if (chunked_stats) {
+            opt::start(F::Stats);
             if (model_has_intercept) {
                 total_tss = compute_total_sum_of_squares_chunked(
                     y_use, w_ptr, &sum_weights_for_stats, tuned.num_threads);
@@ -16198,6 +16552,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             if (with_fe) {
                 within_tss = weighted_sum_of_squares_chunked(absorption.y_tilde, w_ptr, tuned.num_threads);
             }
+            opt::accept(F::Stats, stats_tasks);
         }
         run_serial_tasks_on_team(
             (chunked_stats ? 0 : stats_tasks) + 2 * norm_cols,
@@ -16939,6 +17294,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         }
 
         const char* fe_recovery_method = "map";
+        int recovery_route = 0;
         bool used_mixed_savefe = false;
         const double n1_reference_intercept = options_.fit_intercept && results_.coefficients.size()
             ? results_.coefficients[results_.coefficients.size() - 1] : 0.0;
@@ -17014,6 +17370,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
             }
             if (!slope_terms.empty()) {
+                opt::start(F::Recovery);
+                recovery_route = 2;
                 if (options_.fit_intercept && !drop_intercept) {
                     // A separately estimated constant is not part of the
                     // pure-slope FE projection being recovered here.
@@ -17076,6 +17434,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
             }
             if (can_try_hybrid) {
+                opt::start(F::Recovery);
                 const std::size_t dims = fes_use.size();
                 const int nobs = static_cast<int>(partial.size());
                 bool sizes_ok = true;
@@ -17197,6 +17556,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         results_.fe_recovery_converged = true;
                         fe_recovery_method = "hybrid_cached";
                         used_cached = true;
+                        recovery_route = 1;
                         if (profile_savefe) {
                             std::ostringstream oss;
                             oss << "event=hybrid_cached max_delta=" << max_delta
@@ -17214,6 +17574,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
             }
             if (!used_cached) {
+                opt::start(F::Recovery);
                 HdfeOptions fe_opts = tuned;
                 if (!absorption.sweep_order_used.empty()) {
                     fe_opts.sweep_order_override = absorption.sweep_order_used;
@@ -17244,6 +17605,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
                 if (have_cached &&
                     recovered.contributions.size() == results_.fe_effects.size()) {
+                    recovery_route = 3;
                     for (std::size_t dim = 0; dim < results_.fe_effects.size(); ++dim) {
                         results_.fe_effects[dim].noalias() += recovered.contributions[dim];
                     }
@@ -17273,14 +17635,13 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         }
         if (!cached_savefe && !used_mixed_savefe && !results_.fe_effects.empty()) {
             const std::size_t dims = results_.fe_effects.size();
-            const FeNormalizeStyle normalize_style =
-                resolve_fe_normalize_style(options_.stats_style);
             if (dims == 1) {
                 if (options_.fit_intercept) {
                     const double mean = weighted_mean(results_.fe_effects[0], w_ptr);
                     results_.fe_effects[0].array() -= mean;
                 }
             } else if (dims >= 2) {
+                const FeNormalizeStyle normalize_style = resolve_fe_normalize_style(options_.stats_style, true);
                 if (normalize_style == FeNormalizeStyle::Reghdfe) {
                     for (std::size_t d = options_.fit_intercept ? 0 : 1; d < dims; ++d) {
                         const double mean = weighted_mean(results_.fe_effects[d], w_ptr);
@@ -17424,6 +17785,10 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             options_.refine_stored_residuals && !stored_residuals_fit_state &&
             has_fes && !options_.retain_fixed_effects &&
             results_.residuals.size() == y_use.size();
+        if (options_.refine_stored_residuals) {
+            opt::start(F::Residuals);
+            if (!needs_refined_residuals) opt::accept(F::Residuals, 1);
+        }
         // Trace only (diagnostic build cand_p3_trace_20261110, P7): with
         // XHDFE_P7_REFINE_TRACE=1 every fit prints whether the stored residuals
         // are refined and, when they are, the refinement's options, route and
@@ -17433,10 +17798,10 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // XHDFE_P7_REFINE_DUMP_DIR=<dir> as well, both vectors are written there
         // as raw float64 files, for public fixtures only (never on confidential
         // data). Off (the default), nothing is copied, timed or printed.
-        static const bool p7_refine_trace = [] {
+        const bool p7_refine_trace = !detail::active_runtime_controls() && detail::runtime_cached([] {
             const char* e = std::getenv("XHDFE_P7_REFINE_TRACE");
             return e != nullptr && std::strcmp(e, "1") == 0;
-        }();
+        });
         static std::atomic<int> p7_refine_sequence{0};
         const int p7_seq = p7_refine_trace ? ++p7_refine_sequence : 0;
         if (p7_refine_trace && !needs_refined_residuals) {
@@ -17493,7 +17858,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 if (resid_absorption.converged &&
                     resid_absorption.y_tilde.size() == partial.size()) {
                     results_.residuals = std::move(resid_absorption.y_tilde);
-                }
+                    opt::accept(F::Residuals, 2);
+                } else opt::reject(F::Residuals, "refinement", opt::Baseline);
                 if (p7_refine_trace) {
                     // The refined candidate: the stored vector when it was applied,
                     // otherwise the refinement's own output (not stored).
@@ -17547,9 +17913,10 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                                  resid_absorption.precision_certified ? 1 : 0,
                                  resid_absorption.abs_residual_rel,
                                  resid_absorption.gpu_attempted ? 1 : 0,
-                                 resid_absorption.gpu_used ? 1 : 0,
-                                 resid_absorption.gpu_status_code,
-                                 detail::cuda_tail_name(resid_absorption.cuda_tail), p7_seconds,
+                                 resid_absorption.gpu_used && !resid_absorption.cpu_restart_after_cuda() ? 1 : 0,
+                                 resid_absorption.cpu_restart_after_cuda() ? detail::kGpuStatusCpuRestartAfterCuda
+                                                                           : resid_absorption.gpu_status_code,
+                                 detail::cuda_tail_name(resid_absorption.reported_cuda_tail()), p7_seconds,
                                  static_cast<long long>(partial.size()), w_ptr ? 1 : 0,
                                  slope_terms.empty() ? 0 : 1, norm_internal, norm_refined,
                                  refined_vs_internal_rel, max_group_mean(p7_internal),
@@ -17688,17 +18055,28 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 // reduced solve both counted the levels of these same rows.
                 // Reuse that evidence only for a pair that needs its mobility
                 // count and has no labels or weighted component stats to store.
-                if (reduced_pcg_status_ == 1 && !cache_hit && !fe_cache_hit &&
+                const bool reuse_prefix_scope = reduced_pcg_status_ == 1 && !cache_hit && !fe_cache_hit &&
                     !options_.retain_fixed_effects && !has_slopes_use && w_ptr == nullptr &&
                     !grouped_call_mark_ && !wants_iv && !has_instruments &&
                     mobility_method != DofAdjustmentMethod::None &&
-                    singleton_scan_levels == absorption.fe_levels &&
-                    read_env_bool("XHDFE_DOF_OBSERVED_PREFIX").value_or(true)) {
-                    connected_second = connected_nonnested_pair(fes_use, dof.levels, nested_flags);
+                    singleton_scan_levels == absorption.fe_levels;
+                const auto prefix_request = reuse_prefix_scope ? read_env_bool("XHDFE_DOF_OBSERVED_PREFIX")
+                                                                : std::nullopt;
+                if (reuse_prefix_scope) {
+                    opt::configure(F::Dof, prefix_request.value_or(true),
+                                   prefix_request ? opt::Environment : opt::Builtin);
                 }
+                if (reuse_prefix_scope && prefix_request.value_or(true)) {
+                    opt::start(F::Dof);
+                    connected_second = connected_nonnested_pair(fes_use, dof.levels, nested_flags);
+                } else if (reuse_prefix_scope) opt::off(F::Dof);
+                else opt::gate(F::Dof, false, "design_or_counts");
                 if (connected_second) {
+                    opt::accept(F::Dof);
                     dof.redundant[*connected_second] = 1;
                 } else {
+                    if (reuse_prefix_scope && prefix_request.value_or(true))
+                        opt::reject(F::Dof, "unproved_connectivity", opt::Baseline);
                     std::vector<Eigen::VectorXi> fes_nonnested;
                     std::vector<int> levels_nonnested;
                     std::vector<int> map_nonnested;
@@ -17950,6 +18328,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             results_.sigma2 = 0.0;
         }
         const bool saturated_model = !(df_r_raw > 0.0);
+        results_.saturated_design = saturated_model;
 
         double df_r_model =
             nobs - static_cast<double>(df_m) - static_cast<double>(df_intercept_dof) -
@@ -18191,6 +18570,10 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     // reads the regressors where they are and takes the ones implicitly.
                     // XHDFE_MULTIWAY_SCORES_COPY=1 builds the n x (p+1) matrix as before.
                     const bool scores_copy = detail::multiway_scores_copy_enabled();
+                    if (scores_copy) {
+                        opt::off(F::MultiwayScoreCopy);
+                        if (opt::current) (*opt::current)[F::MultiwayScoreCopy].effective = 1.0;
+                    } else opt::start(F::MultiwayScoreCopy);
                     Eigen::MatrixXd scores;
                     if (scores_copy) {
                         scores.resize(n_rows, active_cov_cols);
@@ -18221,6 +18604,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     if (tuned.ssc_g_df == ClusterDofMethod::Min && tuned.ssc_g_adj && ols_result.num_clusters > 1)
                         rescale *= static_cast<double>(ols_result.num_clusters) / (ols_result.num_clusters - 1.0);
                     if (rescale > 0.0 && hdfe::detail::ieee_finite(rescale) && hdfe::detail::ieee_all_finite(cov_aug)) {
+                        if (!scores_copy) opt::accept(F::MultiwayScoreCopy, 0);
                         if (active_cov_cols == cov_cols) {
                             results_.covariance = cov_aug * rescale;
                         } else {
@@ -18488,6 +18872,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
             }
         } catch (const detail::N1Failure& failure) {
+            inference_contributions.discard("fit_postcondition");
             if (cached_savefe) throw SavefeCacheMiss{};
             int remaining = 0;
             try {
@@ -18617,10 +19002,20 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 !has_slopes_use && w_ptr == nullptr && !tuned.retain_fixed_effects &&
                 check_options.tolerance_mode == ToleranceMode::ReghdfeComparable;
             const auto n1_t0 = std::chrono::steady_clock::now();
+            const int prior_joint_iterations = joint_cuda_applications > 0 ? absorption.iterations : 0;
+            bool restarted_from_input = false;
+            opt::start(F::N1);
             absorption = refine_n1_absorption(y_use, original_design, fes_use, w_ptr,
                 check_options, method_used_, slope_terms, nullptr, absorption, remaining,
                 standard_gpu_moments ? &ols_result.coefficients : nullptr,
-                standard_gpu_moments ? &kept_slope_cols : nullptr);
+                standard_gpu_moments ? &kept_slope_cols : nullptr,
+                joint_cuda_applications > 0 ? &restarted_from_input : nullptr);
+            if (restarted_from_input) {
+                reduced_pcg_discarded_iterations_ += prior_joint_iterations;
+                joint_cuda_applications = 0;
+                opt::reject(F::JointCuda, "fit_postcondition_restart", opt::Refit);
+            }
+            opt::accept(F::N1, absorption.iterations);
             if (strict_cuda_scope && strict_accept_trace_on()) {
                 std::cerr << "strict_accept_trace pass=" << strict_cuda_pass
                           << " checks=fail refinement=n1 reason=\"" << failure.what()
@@ -18653,6 +19048,27 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         }
         provisional_cache_hit = false;
         // The published transform is final after the last N1 check.
+        record_absorption_backend(absorption);
+        if (opt::current) {
+            if (joint_cuda_applications > 0 && absorption.gpu_used && absorption.precision_certified &&
+                reduced_pcg_status_ == 1) {
+                opt::accept(F::JointCuda, joint_cuda_applications);
+                opt::setting_used(joint_cuda_key);
+            } else if (joint_cuda_requested && (*opt::current)[F::JointCuda].eligible < 0) {
+                opt::gate(F::JointCuda, false, cache_hit ? "absorption_cache" :
+                    options_.retain_fixed_effects ? "savefe" : "tier_scope");
+            }
+            const auto& probe = absorption.cuda_forward_probe;
+            if (probe.status == 1) {
+                opt::start(F::CudaForwardProbe);
+                opt::accept(F::CudaForwardProbe, probe.continuation_sweeps);
+            } else if (probe.status == 4) {
+                opt::gate(F::CudaForwardProbe, false, "probe_scope");
+            } else if (probe.status != 0) {
+                opt::start(F::CudaForwardProbe);
+                opt::reject(F::CudaForwardProbe, probe.status == 2 ? "fit_error" : "cuda_error", opt::Baseline);
+            }
+        }
         krylov_pcg_published_ = tuned.use_krylov && absorption.krylov_pcg_used;
         if (cached_savefe) {
             reduced_pcg_status_ = cached_savefe->tier_status;
@@ -18674,6 +19090,53 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         }
         slope_solver_diagnostics_.scores_used = covariance_uses_network_scores &&
             !saturated_model && !fewer_than_two_clusters;
+        if (opt::current) {
+            if (cache_hit) {
+                opt::accept(F::Cache, 1);
+                for (const F feature : {F::Reduced, F::Fine, F::Joint, F::Split, F::Device,
+                                        F::Auto, F::Retry, F::EarlyRouting, F::Preconditioner,
+                                        F::Acceleration, F::Symmetric, F::Jacobi, F::Packed,
+                                        F::ChatStop, F::Huge, F::SavefeProjection}) {
+                    opt::cache_provenance(feature);
+                }
+                if (cached_savefe) opt::cache_provenance(F::Recovery);
+            } else if (have_mobility_hint) {
+                opt::accept(F::Mobility, mobility_hint.has_method || !mobility_hint.sweep_order.empty() ? 1 : 2);
+            }
+            if (options_.retain_fixed_effects && has_fes && !cached_savefe) {
+                opt::accept(F::Recovery, recovery_route);
+            } else if (!cached_savefe) {
+                opt::gate(F::Recovery, false, has_fes ? "savefe_not_requested" : "no_fe");
+            }
+            if (!cache_hit && absorption.auto_routing_retry_policy_enabled) {
+                opt::gate(F::Retry, absorption.auto_routing_retry_eligible, "primary_or_design");
+                if (absorption.auto_routing_retry_fired) {
+                    opt::start(F::Retry);
+                    if (absorption.auto_routing_retry_status == 2 || absorption.auto_routing_retry_status == 4) {
+                        opt::accept(F::Retry, absorption.auto_routing_retry_status);
+                    } else opt::reject(F::Retry, "mlsmr_certificate", opt::Baseline);
+                }
+            }
+            if (!cache_hit && !fes_use.empty()) {
+                const auto method = absorption_method_used();
+                if ((*opt::current)[F::AutoShape].attempts) {
+                    if (method == AbsorptionMethod::GaussSeidel && selected_method == method) {
+                        opt::accept(F::AutoShape, static_cast<int>(method));
+                    } else opt::reject(F::AutoShape, "other_projection", opt::Baseline);
+                }
+                if (options_.absorption_method == AbsorptionMethod::Auto ||
+                    options_.absorption_method == AbsorptionMethod::AutoMlsmr) {
+                    opt::configure(F::Auto, static_cast<int>(options_.absorption_method), opt::Builtin);
+                    opt::start(F::Auto);
+                    opt::accept(F::Auto, static_cast<int>(method));
+                }
+                if (options_.symmetric_sweep && (*opt::current)[F::Symmetric].eligible < 0)
+                    opt::gate(F::Symmetric, false, "direct_or_krylov");
+                if (method != AbsorptionMethod::Jacobi && options_.jacobi_relaxation > 0) {
+                    opt::gate(F::Jacobi, false, "method");
+                }
+            }
+        }
         // Package B: the deferred suggestion of a fit in scope, written once it
         // is accepted (the same profile as the write above, which it skipped).
         if (strict_cuda_scope && allow_profile_write && absorption.converged &&
@@ -18689,7 +19152,12 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
             profile.suggest_use_sparse = tuned.use_sparse_solver;
             profile.suggest_use_krylov = tuned.use_krylov;
-            write_mobility_profile(mobility_cfg.path, profile);
+            opt::start(F::Mobility);
+            if (write_mobility_profile(mobility_cfg.path, profile)) {
+                if (opt::current && !(*opt::current)[F::Mobility].used) {
+                    opt::state(F::Mobility, opt::NotTriggered, "profile_written");
+                }
+            } else opt::reject(F::Mobility, "write");
         }
         // Package D: no entry after a transient memory fallback of the tier (the
         // finer blocks not allocated, the repetition on the coarse blocks, a
@@ -18736,13 +19204,16 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         publication.reset();
                     }
                 }
-                write_absorption_cache(cache_path, abs_cache_key, absorption.y_tilde,
+                opt::start(F::Cache);
+                const bool written = write_absorption_cache(cache_path, abs_cache_key, absorption.y_tilde,
                     absorption.X_tilde, absorption.fe_levels, absorption.sweep_order_used,
                     design_cols, cached_method_used(), absorption.iterations, absorption.converged,
                     absorption.krylov_internal_tolerance, absorption.krylov_max_final_backward_error,
                     absorption.krylov_max_condition, absorption.krylov_max_condition_times_backward_error,
                     absorption, savefe_projection_published, cpu_projection_refined,
                     publication ? &*publication : nullptr, publication ? &results_.residuals : nullptr);
+                if (!written) opt::reject(F::Cache, "write");
+                else if (opt::current) (*opt::current)[F::Cache].effective = 2.0;
             } catch (const std::bad_alloc&) {
                 // Cache preparation is optional and the result is already final.
             }
@@ -18768,6 +19239,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         const bool slope_scores = slope_scores_enabled_;
         const bool slope_csr_owner = slope_csr_owner_enabled_;
         bool provisional_cache_hit = false;
+        const opt::Contributions cache_contributions;
         try {
             run_fit_once(y_use, X_use, fes_use, w_ptr, c_ptr, inst_use, slopes_use,
                          false, provisional_cache_hit);
@@ -18776,6 +19248,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         } catch (const std::bad_alloc&) {
             if (!provisional_cache_hit) throw;
         }
+        cache_contributions.discard("cache_discarded");
+        opt::reject(F::Cache, "publication", opt::Refit);
         clear_consumable_state();
         // Keep configuration, while discarding the provisional fit's outcomes.
         slope_solver_diagnostics_.request = slope_request;
@@ -18792,12 +19266,15 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         const bool allow_read =
             (fe_cache_cfg.mode == "read" || fe_cache_cfg.mode == "auto");
         if (allow_read) {
+            opt::start(F::FeCache);
             ensure_fe_cache_signature();
             fe_cache_hit =
                 read_fe_structure_cache(fe_cache_cfg.path, fe_cache_signature, nobs_full,
                                         options_.drop_singletons,
                                         static_cast<int>(fes.size()), fe_cache,
                                         preprocessing_thread_resolution.effective, parallel_observer_.get());
+            if (fe_cache_hit) opt::accept(F::FeCache, 1.0);
+            else opt::reject(F::FeCache, "absent_or_signature", opt::Refit);
         }
         cpu_profile_log_elapsed("fe_cache_read", fe_cache_read_t0);
     }
@@ -18981,10 +19458,13 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 fe_group_ids.push_back(std::move(ids));
                 num_groups.push_back(idx.num_groups);
             }
-            write_fe_structure_cache(fe_cache_cfg.path, fe_cache_signature, nobs_full,
+            opt::start(F::FeCache);
+            const bool written = write_fe_structure_cache(fe_cache_cfg.path, fe_cache_signature, nobs_full,
                                      options_.drop_singletons, kept_idx, num_groups,
                                      fe_group_ids, preprocessing_thread_resolution.effective,
                                      parallel_observer_.get());
+            if (!written) opt::reject(F::FeCache, "write");
+            else if (opt::current) (*opt::current)[F::FeCache].effective = 2.0;
         }
     }
 
@@ -19202,7 +19682,7 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
 
     const bool has_fes = !fes.empty();
     auto env_option_set = [](const char* name) {
-        const char* value = std::getenv(name);
+        const char* value = detail::runtime_value(name);
         return value && *value != '\0';
     };
     const bool mobility_config_requested =
@@ -19376,6 +19856,9 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                 detail::AbsorptionResult refined = detail::absorb_fixed_effects_v6(
                     solved.y_tilde, solved.X_tilde, fes_use, nullptr, continuation,
                     AbsorptionMethod::Auto, slope_terms);
+                if (solved.gpu_used && !solved.cpu_restart_after_cuda())
+                    refined.cuda_host_restarted_from_input = false;
+                refined.add_prior_cuda_iterations(solved);
                 refined.iterations += solved.iterations;
                 refined.gpu_absorption_iterations += solved.gpu_absorption_iterations;
                 detail::certify_absorption_result(
@@ -19680,12 +20163,6 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
         }
         // Point 14: as in fit(), once the published transform is final.
         krylov_pcg_published_ = tuned.use_krylov && absorption.krylov_pcg_used;
-        gpu_used_ = absorption.gpu_used;
-        gpu_status_code_ = absorption.gpu_status_code;
-        gpu_attempted_ = absorption.gpu_attempted;
-        gpu_absorption_converged_ = absorption.gpu_absorption_converged;
-        gpu_absorption_iterations_ = absorption.gpu_absorption_iterations;
-        cuda_tail_code_ = absorption.cuda_tail;
 
         // Populate a minimal results_ object for Stata/Python consumers that expect e(df_a),
         // singleton counts, and convergence diagnostics.
@@ -20200,6 +20677,14 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
         }
     }
 
+    // Keep the solver's route flags through acceptance and only normalise the
+    // diagnostics on the result returned by the public partial-out entry point.
+    record_absorption_backend(absorption);
+    absorption.gpu_used = gpu_used_;
+    absorption.gpu_status_code = gpu_status_code_;
+    absorption.gpu_absorption_converged = gpu_absorption_converged_;
+    absorption.gpu_absorption_iterations = gpu_absorption_iterations_;
+    absorption.cuda_tail = cuda_tail_code_;
     attempt.commit(LifecycleState::PartialReady);
     return absorption;
 }
@@ -20497,12 +20982,7 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
     }
     detail::N1RefinementBudget n1_budget{tuned.max_iter};
     for (;;) {
-    gpu_used_ = absorption.gpu_used;
-    gpu_status_code_ = absorption.gpu_status_code;
-    gpu_attempted_ = absorption.gpu_attempted;
-    gpu_absorption_converged_ = absorption.gpu_absorption_converged;
-    gpu_absorption_iterations_ = absorption.gpu_absorption_iterations;
-    cuda_tail_code_ = absorption.cuda_tail;
+    record_absorption_backend(absorption);
     require_accepted_absorption(tuned, absorption, "group/individual HDFE absorption",
         absorption.converged && absorption.precision_certified ? std::string{} :
         group_failure_criteria(y_work, design, standard_fes_work, gi_work, w_ptr, tuned, absorption));
@@ -21322,6 +21802,7 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
         results_.sigma2 = 0.0;
     }
     const bool saturated_model = !(df_r_raw > 0.0);
+    results_.saturated_design = saturated_model;
 
     double df_r_model =
         nobs - static_cast<double>(df_m) -

@@ -33,6 +33,50 @@ export XHDFE_STATA_ADOPATH="${XHDFE_STATA_ADOPATH:-${REPO_ROOT}/stata}"
 OUT_DIR="${XHDFE_STATA_TEST_OUTPUT:-${SCRIPT_DIR}/output}"
 mkdir -p "${OUT_DIR}"
 
+run_optimisation_diagnostics() {
+  local run_dir mode leg marker log script
+  local -a legs=(decoder cpu split mlsmr)
+  run_dir="$(mktemp -d "${OUT_DIR}/optimisation.XXXXXX")"
+  if [[ "${XHDFE_TEST_CUDA:-0}" == "1" ]]; then
+    legs+=(cuda)
+    if LC_ALL=C grep -aq XHDFE_TEST_READY_RESIDENT_LATE "${XHDFE_STATA_ADOPATH}/xhdfe.plugin"; then
+      legs+=(device)
+    fi
+    if [[ -r "${XHDFE_STATA_ADOPATH}/xhdfe_rgpu_absorb_sm90_v2.so" ]]; then
+      legs+=(resident)
+    fi
+  fi
+  for leg in "${legs[@]}"; do
+    mkdir "${run_dir}/${leg}"
+    mode="${leg}"
+    script=optimisation_diagnostics
+    local -a environment=()
+    case "${leg}" in
+      decoder) script=optimisation_snapshot_decoder ;;
+      cpu) environment+=(XHDFE_REDUCED_PCG=0) ;;
+      mlsmr) script=mlsmr_optimisation_diagnostics ;;
+    esac
+    local -a arguments=("${mode}")
+    (
+      cd "${run_dir}/${leg}"
+      env "${environment[@]}" "${STATA_BIN}" -q -b do "${SCRIPT_DIR}/${script}.do" "${arguments[@]}"
+    )
+    log="${run_dir}/${leg}/${script}.log"
+    marker="OPTIMISATION_DIAGNOSTICS_PASS ${mode}"
+    if ! grep -Fxq "${marker}" "${log}" || grep -Eq '^r\([0-9]+\);' "${log}"; then
+      echo "Stata optimisation diagnostics failed in ${leg}" >&2
+      tail -n 80 "${log}" >&2
+      return 1
+    fi
+    echo "Stata optimisation diagnostics passed in ${leg}"
+  done
+}
+
+run_optimisation_diagnostics
+if [[ "${1:-}" == "--optimisation-diagnostics" ]]; then
+  exit
+fi
+
 (
   cd "${OUT_DIR}"
   "${STATA_BIN}" -b do "${SCRIPT_DIR}/testall.do"

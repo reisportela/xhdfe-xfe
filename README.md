@@ -2,13 +2,20 @@
 
 **Linear regression with high-dimensional fixed effects in Stata, Python and R on one C++ core.**
 
-`Version 2.41.0` · `License: MIT` · `Stata + Python + R` · `Optional CUDA GPU`
+`Version 2.42.0` · `License: MIT` · `Stata + Python + R` · `Optional CUDA GPU`
 
 [Installation and examples](#choose-your-language) ·
+[Performance tuning](#performance-tuning) ·
 [Benchmarks](#benchmarks) ·
+[Stata runtime settings](#stata-runtime-settings) ·
 [Working paper](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7271338) ·
-[Release notes](docs/releases/RELEASE_NOTES_2.41.0.20261208.md) ·
-[2.41.0 validation](docs/releases/VALIDATION_2.41.0.20261208.md)
+[Release notes](docs/releases/RELEASE_NOTES_2.42.0.20261213.md) ·
+[2.42.0 validation](docs/releases/VALIDATION_2.42.0.20261213.md)
+
+The installation commands below point to the public distribution. Check the
+installed version with `xhdfe, version` in Stata, `python -m xhdfe --version`
+in Python, or `packageVersion("xhdfe")` in R.
+[Stata runtime settings](#stata-runtime-settings)
 
 ## When to use xhdfe
 
@@ -18,7 +25,7 @@
   `reghdfe` conventions. `numthreads(#)` requests OpenMP in the same Stata
   process and `parallel()` is accepted for compatibility. CPU is the reference
   backend and supported models can use NVIDIA CUDA.
-  [Syntax comparison](docs/comparison.md) · [GPU guide](docs/gpu.md)
+  [Syntax comparison](https://github.com/reisportela/xhdfe-xfe/blob/v2.41.0.20261208/docs/comparison.md) · [GPU guide](docs/gpu.md)
 - **Work with group-level outcomes and individual fixed effects.** For example,
   use `group(patent_id) individual(inventor_id)` to fit patent-level outcomes
   with inventor effects. `reghdfe` also supports this group-outcome/individual-FE
@@ -32,7 +39,7 @@
   supported components. KSS variance decomposition extends beyond the
   estimation and FE recovery documented for Schmieder's `fereg` and Liu's `fixreg`.
   Saggio's `LeaveOutTwoWay` also implements the KSS estimator.
-  [AKM and KSS walkthrough](docs/akm-kss.md) · [Inference scope](docs/akm-projection-inference.md) · [LeaveOutTwoWay](https://github.com/rsaggio87/LeaveOutTwoWay)
+  [AKM and KSS walkthrough](https://github.com/reisportela/xhdfe-xfe/blob/v2.41.0.20261208/docs/akm-kss.md) · [Inference scope](docs/akm-projection-inference.md) · [LeaveOutTwoWay](https://github.com/rsaggio87/LeaveOutTwoWay)
 - **Explain several coefficient movements in one Gelbach decomposition.** For
   example, decompose changes in the education and experience coefficients when
   adding covariate blocks and firm effects to a model with common year effects.
@@ -46,7 +53,7 @@
 `xhdfe` focuses on linear OLS and 2SLS. These packages provide options for
 other estimators, inference or execution workflows.
 
-| Package | Capabilities outside xhdfe 2.41.0 | Documentation |
+| Package | Capabilities outside xhdfe 2.42.0 | Documentation |
 | --- | --- | --- |
 | `reghdfe` 6.14.1 and the Stata ecosystem | `reghdfe, parallel(#)` runs separate Stata processes using `parallel`. `ivreghdfe` 1.1.4 provides LIML and two-step GMM with absorbed effects. `ppmlhdfe` provides Poisson PML with separation checks. | [reghdfe help](https://scorreia.com/help/reghdfe.html) · [ivreghdfe](https://github.com/sergiocorreia/ivreghdfe#comparison-with-other-commands) · [ppmlhdfe help](https://scorreia.com/help/ppmlhdfe.html) |
 | Johannes F. Schmieder's `fereg` 0.6.8 (Stata) | `feppml` for Poisson PML, `memory(low)` and `poolsize(#)` for low-memory work blocks, and explicit combinatorial multigrid (CMG) preconditioning. `solver(cg, reduce(eliminate) precondition(cmg))` is an experimental route for two categorical intercept effects. | [Tagged README](https://github.com/johannes-schmieder/fereg/blob/v0.6.8/README.md) |
@@ -71,9 +78,9 @@ models. [PyFixest backends](https://pyfixest.org/changelog.html) · [Julia GPU m
 - **Fixed-effect recovery** — `savefe` / `savefes` (Stata), `fixef()` (R), `retain_fes` (Python).
 - **Group-level outcomes with individual fixed effects** — the `group()` / `individual()` machinery.
 - **Mobility groups** and connected-component diagnostics.
-- **Optional GPU** — An unfulfilled explicit CUDA request raises an error by
-  default in Stata, Python and R. Check `e(gpu_used)`, `gpu_used_` or `gpu_used`
-  to confirm GPU execution. [Supported paths and diagnostics](docs/gpu.md)
+- **Optional GPU** — Request CUDA in Stata, Python or R. Check `e(gpu_used)`,
+  `gpu_used_` or `gpu_used` for actual device use. Stata reports its documented
+  CPU routes with separate status codes. [GPU guide](docs/gpu.md)
 - **Repeated CUDA regressions on one captured frame** — `xhdfeupload` in
   Stata, experimental, for Linux with an `sm_90` device. Its CUDA library is
   built from source. See
@@ -81,7 +88,7 @@ models. [PyFixest backends](https://pyfixest.org/changelog.html) · [Julia GPU m
 - **AKM / worker-firm post-estimation** — plug-in, AGSU, and KSS leave-out
   variance decompositions; exact or Johnson-Lindenstrauss leverages; component
   inference; and leave-one-out connected-set preparation. See
-  [`docs/akm-kss.md`](docs/akm-kss.md).
+  [the AKM and KSS walkthrough](https://github.com/reisportela/xhdfe-xfe/blob/v2.41.0.20261208/docs/akm-kss.md).
 - **Gelbach decomposition** — `xhdfegelbach` / `xhdfe.gelbach` /
   `xhdfe_gelbach()`, with multiple focal coefficients and covariate blocks,
   common and added HDFEs, explicitly declared absorbed targets,
@@ -98,8 +105,9 @@ selection, and verification, see the [GPU guide](docs/gpu.md).
 
 ### Stata
 
-One command installs the estimator, the portable CPU plugin for the current OS, and
-every companion command:
+The public Stata site installs the estimator, the portable CPU plugin for the
+current OS and the companion commands listed below. CUDA requires a matching
+build and runtime libraries.
 
 ```stata
 net install xhdfe, from("https://raw.githubusercontent.com/reisportela/xhdfe-xfe/gh-pages/stata") replace
@@ -121,7 +129,7 @@ The installed commands are:
 | `xhdfegelbachbootstrap` | Full-refit iid- or cluster-pairs bootstrap for Gelbach results (`help xhdfegelbachbootstrap`). |
 | `xhdfegelbachetable` | Publication-oriented Gelbach tables (`help xhdfegelbachetable`). |
 | `xhdfegelbachcoefplot` | Identity-preserving Gelbach waterfall plot (`help xhdfegelbachcoefplot`). |
-| `xhdfegpu` | Builds hybrid CPU/CUDA plugins on Linux and reports their build targets (`help xhdfegpu`). |
+| `xhdfegpu` | Builds conventional CPU/CUDA plugins on Linux and reports their build targets (`help xhdfegpu`). |
 | `xhdfeupload` | Captures columns of the current frame in CUDA memory for repeated regressions. Experimental; Linux with an `sm_90` device, and its CUDA library is built from source (`help xhdfeupload`). |
 
 To install only the standalone partial-out tool:
@@ -138,7 +146,8 @@ net install xfepout, from("https://raw.githubusercontent.com/reisportela/xhdfe-x
 
 #### Minimal example
 
-This example uses public data shipped with Stata:
+The first fit uses Stata's bundled automobile data. The second loads Stata's
+public worker panel over the network.
 
 ```stata
 sysuse auto, clear
@@ -148,21 +157,86 @@ webuse nlswork, clear
 xhdfe ln_wage grade age ttl_exp tenure not_smsa south, absorb(idcode year occ_code)
 ```
 
+#### Stata runtime settings
+
+From 2.42.0, a matching Stata ado and plugin provide `optsettings()`, the
+versioned `e(opt_diagnostics)` snapshot and the optional hybrid CUDA route
+described below. `xhdfe, listoptsettings` lists the supported settings.
+Use `which xhdfe` to locate the ado and `xhdfegpu, status` to check the native
+build. For a 2.41.0 installation, follow the
+[2.41.0 tuning example](#compare-two-requests-in-stata-2410).
+
+Dedicated options take precedence over per-fit `optsettings()`, followed by
+the Stata session list `XHDFE_OPTSETTINGS`, the documented individual Stata
+globals and built-in defaults. `optsettings(compatibility(environment))` can import
+recognised legacy environment settings at lower priority. Use
+`xhdfe, resetoptsettings` to clear the session list when needed. Settings take
+effect in the running session.
+
+This offline example requests the hybrid path on a CPU model so that the
+diagnostic records the request and its disposition. It leaves the session
+list intact and uses the built-in automobile data.
+
+```stata
+xhdfe, listoptsettings
+xhdfe, optsettings
+sysuse auto, clear
+xhdfe price weight length, absorb(rep78) gpubackend(cpu) ///
+    optsettings(session(ignore) reduced_pcg_joint_cuda(on))
+
+matrix decisions = e(opt_diagnostics)
+local row = rownumb(decisions, "reduced_pcg_joint_cuda")
+foreach field in request source eligible attempts rejected used reason fallback {
+    display "`field': " decisions[`row', colnumb(decisions, "`field'")]
+}
+```
+
+The catalogue defines 162 runtime settings. Schema 2 (`e(opt_diag_version)`
+equal to 2) publishes 93 named rows and distinguishes an ineligible path
+from a rejected attempt. Consult `e(opt_used)` for paths that contributed and
+`e(opt_outcomes)` for the compact decisions. The matrix and macros are
+available with traces off. [Stata help](stata/xhdfe.sthlp)
+
+The hybrid setting `reduced_pcg_joint_cuda(on)` is off by default. It allows
+a CPU joint factor inside the conventional CUDA reduced-system tier for
+eligible unweighted OLS in `reghdfe-comparable` mode. The fit needs three
+absorbed effects, more than eight projection columns including the outcome,
+and no saved effects or heterogeneous slopes. The joint factor and the
+confirmed residual stopping rule must be enabled. Admission, the remaining
+iteration budget and the precision certificate still apply. Read
+`e(reduced_pcg_joint_cpu_used)` to verify a contribution to the accepted
+projection. The optional `reducedpcgdevice(on)` controls the recurrence
+within the conventional CUDA tier on supporting plugins. Frame upload and
+`rgpu` use a separate resident estimator.
+
 #### Optional frame upload for repeated CUDA regressions
 
 After preparing the active frame, pass its model, fixed-effect and cluster
-columns to `xhdfeupload` and run `xhdfe` as usual. Eligible regressions reuse
-the FP64 copy in CUDA VRAM and post `e(sample)` by default. This resident
-route is experimental. It requires Linux x86-64 with a CUDA `sm_90` device and
-a working Stata Python environment with NumPy and CuPy. Its CUDA library,
-`xhdfe_rgpu_absorb_sm90_v2.so`, is not among the release binaries: build it
-from the source archive with `stata/tools/build-rgpu-absorb.sh` and place it
-beside the installed `xhdfeupload.ado`. Without that environment or that
-library, the upload reports CPU with the reason and the do-file continues
-with ordinary estimation.
+columns to `xhdfeupload` and run `xhdfe` as usual. Eligible unweighted OLS
+fits reuse the FP64 copy in CUDA VRAM. Automatic dispatch checks the active
+frame and posts `e(sample)` by default. An ineligible specification returns
+to conventional estimation with `e(upload_route)` and `e(upload_reason)`.
+Use `rgpu` to request the resident route explicitly.
 
-The package carries an example, which `net get` copies to the working
-directory. In a fresh Stata session, run:
+This experimental route requires Linux x86-64, a CUDA `sm_90` device and
+Stata's Python integration with NumPy, CuPy and matching CUDA libraries.
+Build `xhdfe_rgpu_absorb_sm90_v2.so` from the source archive with
+`stata/tools/build-rgpu-absorb.sh` and place it beside `xhdfeupload.ado`.
+The public release supplies the source for this library. If the resident
+environment is unavailable, the upload reports the reason and continues
+with CPU estimation.
+
+The optional ABI-1 sample binding provides native serial frame comparison
+and marker writing. With ABI-1 absent, Stata's Python interface performs
+the same exact check and writes the marker. ABI-2 supports optional parallel
+capture. Native parallel comparison needs both bindings and a qualified
+host. `stata/tools/build-rgpu-binding.sh` produces the ABI-2 binary.
+Read `e(rgpu_sample_compare_readers)` to see how many readers compared
+the active frame. Automatic `nosample` still validates that frame.
+Explicit `rgpu nosample` can fit the frozen snapshot without validating it.
+
+The public release's `net get` copies all three standalone do-files to
+the working directory. To try the upload example, run:
 
 ```stata
 net get xhdfe, from("https://raw.githubusercontent.com/reisportela/xhdfe-xfe/gh-pages/stata")
@@ -173,12 +247,12 @@ From a clone with the plugins built, add its `stata/` folder to the ado-path
 and run `do stata/xhdfe_example_upload.do` from the root of the clone.
 
 [Example](stata/xhdfe_example_upload.do) · [Help](stata/xhdfeupload.sthlp) ·
-[Resident route](stata/xhdfe_rgpu.sthlp) · [Build instructions](stata/README.md)
+[Resident route and its diagnostics](stata/xhdfe_rgpu.sthlp) · [Build instructions](stata/README.md)
 
 #### Optional CUDA build
 
-On Linux with an NVIDIA GPU and the CUDA toolkit, run this once after
-`net install`:
+On Linux with a supported NVIDIA GPU, a working driver and the CUDA toolkit
+including cuBLAS and cuSPARSE development files, run this after `net install`:
 
 ```stata
 xhdfegpu
@@ -191,7 +265,8 @@ this command in place of the default.
 xhdfegpu, cputarget(native) arch(90)
 ```
 
-The default hybrid build uses a portable CPU target with a clean environment.
+By default, `xhdfegpu` builds a combined CPU/CUDA plugin with a portable CPU
+target and a clean environment.
 `cputarget(native)` optimises for the build host. Keep portable builds in a
 `PLUS` shared across nodes with
 different CPUs. The optional `arch()` selects the CUDA device target
@@ -210,6 +285,15 @@ display "`e(gpu_status)'"     // used
 Status shows the resolved path on disk and reports separately when metadata
 comes from a module bound in the current session. Legacy plugins may report
 build fields as `unrecorded`.
+
+In conventional estimation, Stata status 7 (`weighted_cpu_route`) records
+an eligible weighted fit routed to CPU by `weightedcpuroute(on)`. From 2.42.0,
+a matching Stata ado and plugin report a certified restart from the original
+inputs as status 9 (`cpu_restart_after_cuda`), with `e(gpu_attempted)` equal to 1 and
+`e(gpu_used)` equal to 0. A host MLSMR continuation from
+CUDA-transformed columns retains the device contribution. Other failures
+to fulfil an explicit CUDA request return an estimation error.
+[Backend selection and status codes](stata/xhdfe.sthlp)
 
 For an offline machine, copy the release's self-contained `xhdfe-src.zip` and
 pass it directly to the builder:
@@ -248,11 +332,11 @@ bash stata/tools/build-xfepout-plugin.sh --linux --openmp --cuda auto
 
 Use `--cuda 90` for an explicit target or
 `--cuda-archs "75,80,86,89,90"` for a multi-GPU build. Then add the `stata/`
-folder to `adopath`. See [`stata/BUILD_CUDA.md`](stata/BUILD_CUDA.md).
+folder to `adopath`. See the [Stata build guide](stata/README.md).
 
 ### Python
 
-Python builds from source and requires CMake, a C++ compiler, and matching
+Python builds from source and requires CMake, a C++17 compiler and matching
 Python development headers (`python3-dev` on Debian/Ubuntu or `python3-devel`
 on Fedora/RHEL/Rocky):
 
@@ -263,7 +347,7 @@ git clone https://github.com/reisportela/xhdfe-xfe.git && cd xhdfe-xfe && python
 ```
 
 Contributor setup and the complete test suite are documented in
-[`CONTRIBUTING.md`](CONTRIBUTING.md).
+[the public contributor guide](https://github.com/reisportela/xhdfe-xfe/blob/v2.41.0.20261208/CONTRIBUTING.md).
 
 #### Minimal example
 
@@ -316,20 +400,36 @@ python -m pip install '.[formula]'
 ```
 
 ```python
-model = xhdfe.feols(
+import numpy as np
+import pandas as pd
+import xhdfe
+
+rng = np.random.default_rng(42)
+n = 1200
+d = pd.DataFrame(rng.normal(size=(n, 4)), columns=["x1", "x2", "z1", "z2"])
+d["industry"] = rng.choice(["A", "B", "C"], size=n)
+d["firm"] = rng.integers(0, 40, size=n)
+d["year"] = rng.integers(0, 10, size=n)
+u = rng.normal(size=n)
+d["endo"] = d["z1"] + 0.5 * d["z2"] + u
+d["y"] = d["x1"] - 0.25 * d["x2"] + 0.5 * d["endo"] + u
+
+model_a = xhdfe.feols("y ~ x1 + x2 | firm + year", data=d,
+                     se_type="cluster", clusters="firm")
+model_b = xhdfe.feols(
     "y ~ x1 + x2 + C(industry) | firm + year",
     data=d,
     se_type="cluster",
     clusters="firm",
 )
-print(model.tidy())
+print(model_b.tidy())
 ```
 
 `C(g)` corresponds to Stata's `i.g`; fixed effects after `|` remain identifier
 columns rather than dummy variables. A third formula part requests 2SLS:
 
 ```python
-model = xhdfe.feols("y ~ x1 | firm + year | d ~ z1 + z2", data=d)
+iv_model = xhdfe.feols("y ~ x1 + x2 | firm + year | endo ~ z1 + z2", data=d)
 ```
 
 The array API remains the lowest-overhead route for repeated small regressions.
@@ -352,8 +452,8 @@ coefficient and model statistics.
 
 ### R
 
-Install from GitHub (the package lives in the `r/xhdfe` subdirectory). This
-gives you the **CPU** build:
+Install from GitHub (the package lives in the `r/xhdfe` subdirectory).
+The default build targets the CPU.
 
 ```r
 # install.packages("remotes")
@@ -392,7 +492,8 @@ remotes::install_github("reisportela/xhdfe-xfe", subdir = "r/xhdfe")
 
 From a clone, use `XHDFE_ENABLE_CUDA=auto R CMD INSTALL r/xhdfe`; set
 `XHDFE_CUDA_ARCH=90` for an explicit target. Select CUDA per call with
-`backend = "cuda"` and verify the build with `xhdfe_info()`.
+`backend = "cuda"`. Check the build with `xhdfe_info()` and a fitted model
+with `m$gpu_used` and `m$gpu_status`.
 
 For a network-disabled installation from `xhdfe-src.zip` or the autonomous
 offline bundle, install the pinned Rcpp source into a local library first:
@@ -409,9 +510,8 @@ R_PROFILE_USER=/dev/null R_ENVIRON_USER=/dev/null \
 
 The R formula grammar is fixest-style: `y ~ x | fe1 + fe2` for absorbed FEs,
 `fe[slope]` / `fe[[slope]]` for heterogeneous slopes, `f1^f2` for a combined
-interaction FE, and `| endo ~ inst` for IV. See
-[`r/README.md`](r/README.md) for the CUDA build and the platform note, and
-`?xhdfe` for the full documentation.
+interaction FE, and `| endo ~ inst` for IV. See the [R CUDA build guide](docs/gpu.md#r)
+and [the R estimator help](r/xhdfe/man/xhdfe.Rd) (`?xhdfe`).
 
 ---
 
@@ -423,19 +523,22 @@ against Saggio's LeaveOutTwoWay and `pytwoway`) and a Gelbach (2016)
 decomposition — all on the same compiled backend, in Stata, Python and R.
 Installation is the same as the core (they are part of the one package).
 
+The examples assume `y`, `worker`, `firm`, `educ` and `ability` are
+available as columns in Stata or as vectors in Python and R.
+
 Stata:
 
 ```stata
 * leave-one-out connected set, then the AKM/KSS variance decomposition
-xhdfeconnected worker firm, generate(insample)
-xhdfeakm y, worker(worker) firm(firm) ci          // KSS SEs + Andrews-Mikusheva CIs
+xhdfeconnected worker firm if !missing(y), generate(insample)
+xhdfeakm y if insample == 1, worker(worker) firm(firm) noprune ci
 xhdfegelbach y, x1(educ) x2groups("skill = ability") fes(firm)
 ```
 
 Python:
 
 ```python
-import xhdfe.akm as akm, xhdfe.gelbach as gelbach
+from xhdfe import akm, gelbach
 r = akm.akm_kss(y, worker, firm, compute_se=True, eigen_diagnostics=True)
 print(r["kss"], r["component_se"], r["weak_id"])
 g = gelbach.decompose(y, educ, x2_groups={"skill": ability}, fes={"firm": firm})
@@ -444,6 +547,8 @@ g = gelbach.decompose(y, educ, x2_groups={"skill": ability}, fes={"firm": firm})
 R:
 
 ```r
+library(xhdfe)
+
 fit <- xhdfe_akm_kss(y, worker, firm, compute_se = TRUE, eigen_diagnostics = TRUE)
 g   <- xhdfe_gelbach(y, x1 = educ, x2_groups = list(skill = ability),
                      fes = list(firm = firm))
@@ -463,18 +568,18 @@ blocks, common and added HDFEs, joint-covariance inference, retained-sample and
 regularity diagnostics, full-refit pairs bootstrap, tables, and plots. The
 decomposition is specification accounting, not evidence of causal mediation.
 
-Run `help xhdfeakm`, `help xhdfegelbach`, `python -m xhdfe gelbach`, or
-`?xhdfe_gelbach` for the complete contracts. Runnable examples live in
-[`examples/`](examples/), with an AKM walkthrough in
-[`docs/akm-kss.md`](docs/akm-kss.md).
+See the [Stata examples](stata/xhdfe_examples.sthlp), the
+[Python AKM guide](xhdfe/help/akm.md) and [Gelbach help](xhdfe/help/gelbach.md),
+and the R help for [AKM](r/xhdfe/man/xhdfe_akm_kss.Rd) and
+[Gelbach](r/xhdfe/man/xhdfe_gelbach.Rd).
 
 ---
 
 ## Documentation
 
-- **Quickstart & overview:** [`docs/quickstart.md`](docs/quickstart.md), [`docs/overview.md`](docs/overview.md).
+- **Quickstart & overview:** [Quickstart](https://github.com/reisportela/xhdfe-xfe/blob/v2.41.0.20261208/docs/quickstart.md) · [Overview](https://github.com/reisportela/xhdfe-xfe/blob/v2.41.0.20261208/docs/overview.md).
 - **GPU (CUDA):** [`docs/gpu.md`](docs/gpu.md) — install-with-GPU, request, and verify in Stata/Python/R.
-- **AKM + leave-out (KSS) & Gelbach:** [`docs/akm-kss.md`](docs/akm-kss.md);
+- **AKM + leave-out (KSS) & Gelbach:** [AKM and KSS walkthrough](https://github.com/reisportela/xhdfe-xfe/blob/v2.41.0.20261208/docs/akm-kss.md) ·
   `help xhdfeakm`, `help xhdfeconnected`, `help xhdfegelbach`,
   `help xhdfegelbachbootstrap`, `help xhdfegelbachetable`,
   `help xhdfegelbachcoefplot`,
@@ -483,8 +588,225 @@ Run `help xhdfeakm`, `help xhdfegelbach`, `python -m xhdfe gelbach`, or
 - **Release history and certification:** [`docs/releases/`](docs/releases/),
   [`docs/certification/`](docs/certification/).
 - **Stata:** `help xhdfe`, `help xfepout`, `help xhdfegpu`, `help xhdfeupload`.
-- **R:** `?xhdfe`, `?fixef.xhdfe`, `?predict.xhdfe`; public examples in `?xhdfe_examples` and a feature tour in `r/examples/`.
+- **R:** `?xhdfe`, `?fixef.xhdfe`, `?predict.xhdfe`, and [public examples](r/xhdfe/man/xhdfe_examples.Rd).
 - **Python:** `python -m xhdfe` or `xhdfe-help` at the shell, or `xhdfe.help_text()` inside Python.
+
+## Performance tuning
+
+For ordinary OLS, start with `absorptionmethod(auto)` in `reghdfe-comparable`
+mode. Classify the **estimation sample** after exclusions and singleton removal.
+Record FE dimensions and cardinalities, group sizes, mobility and connected
+components, and whether the fit needs slopes, weights, IV or saved effects.
+These features determine which requests are candidates. A timing comparison
+needs the same model, sample, covariance estimator and precision target.
+
+### Compare two requests in Stata 2.41.0
+
+The public Grunfeld data illustrate how to change only the joint-factor request.
+Both fits use one native thread and disable absorption cache reuse.
+`e(reduced_pcg_status)` is `0` when the tier is off, ineligible or bypassed,
+`1` when it supplied the accepted projection, and `2` when it declined and
+the fit continued from the original inputs. `e(reduced_pcg_reason)` gives
+the reason and is `none` on acceptance. Code `1` confirms tier acceptance
+only. From 2.42.0, check the `reduced_pcg_joint` row of
+`e(opt_diagnostics)` for joint-factor use.
+
+```stata
+use "https://www.stata-press.com/data/r19/grunfeld.dta", clear
+
+xhdfe invest mvalue kstock, absorb(company year) vce(cluster company) ///
+    gpubackend(cpu) tolerancemode(reghdfe-comparable) absorptionmethod(auto) ///
+    absorptioncachemode(off) reducedpcg(on) reducedpcgjoint(on) numthreads(1)
+display e(reduced_pcg_status)
+display "`e(reduced_pcg_reason)'"
+
+xhdfe invest mvalue kstock, absorb(company year) vce(cluster company) ///
+    gpubackend(cpu) tolerancemode(reghdfe-comparable) absorptionmethod(auto) ///
+    absorptioncachemode(off) reducedpcg(on) reducedpcgjoint(off) numthreads(1)
+display e(reduced_pcg_status)
+display "`e(reduced_pcg_reason)'"
+```
+
+On a small panel, both requests can follow the same route. For timing, use a
+representative sample, interleave at least three repeats with a reference fit
+and report individual times and medians. Keep loading outside the timer if
+the target is estimation time. Record first-fit costs, host load, the loaded
+package and observed threads. Verify sample, convergence, degrees of freedom,
+coefficients, covariance and required post-estimation outputs.
+
+For a pilot on a large panel, draw complete units with a fixed seed and compare
+options on the same draw. Recheck mover shares, component sizes and which FE
+has the most levels in the draw. Confirm finalists on the intended input. An
+intact worker history can still sit in a different mobility graph after sampling.
+
+<details>
+<summary>Pilot a large panel with xsamplefe</summary>
+
+Run this in a separate Stata/MP working session with `xsamplefe` installed,
+ten processors available and the panel variables loaded. The draw applies
+to workers. The share of retained rows depends on their observed histories.
+`mobstrata` stratifies by the number of firms per worker, and `connectivity`
+reports components in the frame and draw without imposing connectivity.
+
+```stata
+* Draw 5% of workers. Unsampled rows are removed from memory.
+set processors 10
+xsamplefe 5, unit(worker) mobility(firm) mobstrata connectivity ///
+    seed(20261212) numthreads(10)
+
+* Begin estimation timing after sampling. Reuse this draw across requests.
+xhdfe y x1 x2, absorb(worker firm year) vce(cluster worker) ///
+    gpubackend(cpu) tolerancemode(reghdfe-comparable) tolerance(1e-8) ///
+    absorptionmethod(auto) absorptioncachemode(off) numthreads(10)
+```
+
+</details>
+
+### Match options to the model
+
+Each row gives conditions for an option to be a useful comparison. The starting
+requests keep the required model and output fixed. See the [Stata help](stata/xhdfe.sthlp).
+
+| Rule and conditions | Starting request or comparison |
+| --- | --- |
+| **R0.** Ordinary, unweighted CPU OLS with two to five categorical FEs and no slopes or grouping | Start with `absorptionmethod(auto) reducedpcg(on) reducedpcgjoint(on) reducedpcgfine(auto)` in Comparable mode with automatic convergence. The reduced tier eliminates the FE with the most levels. Check the rules for saved effects, cache use and mobility profiles if the fit requires them. |
+| **R1.** R0 with slow reduced iterations and an affordable joint factor | Keep `reducedpcgjoint(on)` as the reference and compare `off`. Long chains or sparse links can slow iteration. Factor dimension, fill, work and memory determine whether the joint factor pays. |
+| **R2.** R0 with three FEs, one transposed remaining effect and one of 2–64 levels after elimination | Compare `reducedpcgsplit(on)` with `off` at a fixed joint setting. Split can run with the joint factor disabled or after a definitive refusal without a factor. It requires the confirmed residual stopping rule and must pass cost and memory checks. |
+| **R3.** R0 with a large segment pass and enough memory for finer blocks | Start at `reducedpcgfine(auto)`. Compare factors such as `1`, `4` and `8` where the effective partitions differ. |
+| **R4.** Parallel Stata reading is a material part of command time | Compare `readpretouch(off)` and `on` for the same thread team. It changes which threads first touch the read buffers. |
+| **R5.** The original normal-equation check runs for unweighted CUDA OLS in Comparable mode, without slopes or retained effects | Compare `tilednormal(on)` with `off` on a build that supports x87 tiling. |
+| **R6.** Unweighted OLS with heterogeneous slopes and a supported FE shape | With two ordinary FEs and one slope with its intercept, compare CPU `slopesolver(auto)`, `schur` and `direct`. With two slope dimensions on the same identifiers and at least one intercept, compare `schur` and, on CPU, `network` and `direct`. Check slope rank and use the reduced tier with automatic absorption and convergence in Comparable mode. Exclude instruments, saved effects, a saved group variable, caches and mobility profiles. CUDA Schur requires the CUDA reduced tier. |
+| **R7.** Long-format `group()` and `individual()` designs | Use `absorptionmethod(auto)` on CPU and compare explicit `lsmr` where appropriate. This model has a dedicated membership operator. Measure CUDA on its own route. |
+| **R8.** Repeated fits on the same transformed inputs and sample with the same solver contract | Compare a named `absorptioncache()` with `absorptioncachemode(auto)`. Measure the initial write and later hits. A change to the outcome or regressors can invalidate a hit. |
+| **R9.** Repeated fits with the same FE structure and sample but different outcome or regressors | Compare a named `fescache()` with `fecachemode(auto)`. Reuse covers the FE structure and singleton filter. Check eligibility for slopes and grouped fits. |
+| **R10.** Enough independent work and memory bandwidth for multiple threads | Compare explicit `numthreads()` settings. Record Stata's processor setting and the native team's observed size separately. |
+| **R11.** FE recovery is required | Preserve `savefe` or `savefes()` when measuring. Recovery changes the workload and can change solver eligibility. |
+| **R12.** Eligible CUDA model with enough work and device memory | Compare `gpubackend(cuda)` with CPU and test `reducedpcgcuda(on)` on eligible conventional CUDA fits. `reducedpcgdevice(on)` requires a plugin built with the experimental device-controller API. Measure repeated resident `xhdfeupload` fits with their own transfer and timing boundary. |
+
+A short time effect is only one part of R2. Count its observed levels **after**
+estimation-sample exclusions and check which dimension the tier eliminates.
+In the screening below, a 26-year panel met the 2–64-level bound and a 180-month
+panel exceeded it. A different design with ten years met the size bound and
+used the joint factor, which kept split out.
+
+### Check what ran
+
+Read `e(reduced_pcg_fine_used)` and `e(reduced_pcg_fine_parts)` for the
+selected factor and partition. A positive `e(reduced_pcg_hinted_applies)`
+counts applications of the finer kernel. `e(threads_used)` and
+`e(parallel_workers_active)` describe observed native work. For a CUDA timing,
+check `e(gpu_used)==1`, `e(gpu_backend)=="cuda"` and `e(gpu_status)=="used"`.
+
+<details>
+<summary>Inspect requests and observed use from Stata xhdfe 2.42.0</summary>
+
+Use `which xhdfe` to locate the ado. From 2.42.0, a matching Stata ado and
+plugin provide the runtime settings catalogue and the optimisation snapshot. Run
+`xhdfe, listoptsettings` to inspect its supported settings. After a successful
+fit with optimisation diagnostics, inspect the row for the option you changed.
+[Stata runtime settings](#stata-runtime-settings)
+
+```stata
+matrix decisions = e(opt_diagnostics)
+matrix list decisions
+display `"`e(opt_used)'"'
+display `"`e(opt_outcomes)'"'
+display decisions[rownumb(decisions,"reduced_pcg_split"),colnumb(decisions,"used")]
+```
+
+`e(opt_settings)` records configured values. `request` and `source` describe
+the resolved setting for the fit. Read `eligible`,
+`attempts`, `rejected`, `reason` and `fallback` to see how far the path went.
+`used=1` means the path contributed to the accepted result or its acceptance
+check. `used=0` records no contribution and `used=-1` records unverified use.
+`effective` can describe a selected setting, so check the observed-use fields
+alongside it. `e(opt_used)` lists contributing paths and `e(opt_outcomes)`
+summarises eligibility, use, reason and fallback by path.
+
+</details>
+
+### December 2026 CPU screening
+
+The 12 December 2026 `core25s1_small` experiments used an earlier development
+build and requested **ten native threads**, with three interleaved rounds per
+configuration. The same-session clocks included first-fit initialisation and
+excluded input loading and profiling. The xhdfe 2.41.0 benchmarks below used
+a separate protocol with 24 native threads configured. [Benchmarks](#benchmarks)
+
+Switching the joint factor off lowered the median in none of the 42 matched
+pairs where the factor contributed to the accepted projection. After a declined
+factor attempt that returned to the full operator, it did so in 160 of 168 pairs.
+
+<details>
+<summary>Initial screen and full-input checks</summary>
+
+The first screen covered 25 designs, including a 40.3-million-row synthetic
+monthly panel. Three large panels used smaller whole-worker draws. Of 564
+attempts, 561 passed the study's checks and three were unsupported `fixreg`
+calls for the group/individual design. Within xhdfe the checks covered the
+sample mask, posted coefficients and covariance where applicable. The
+saturated synthetic zigzag design was checked on coefficients only. The
+external comparisons used the prespecified identified coefficients. The
+second-stage AKM intercept variance was tracked separately.
+
+| Pattern | Median CPU time (s) | What the comparison supports |
+| --- | --- | --- |
+| Four categorical FEs with an exercised joint factor | Joint on 0.398, off 1.633 | Keep the factor for this pattern. |
+| Difficult 10-million-row three-FE design with an exercised joint factor | Reference 2.660, joint off 8.327 | The 2.510 s request with split had an ineligible split path. Keep the factor as the starting request. |
+| Second-stage AKM with two slopes on employer identifiers | Schur 1.336, network 2.499, direct 5.514 | Start with Schur for this specification. |
+| Synthetic monthly panel with 180 time levels | Reference 13.114, tiled request 12.721 | The tiling path was ineligible. |
+
+Whole-worker sampling changed the largest component's share from 100% to
+86.8% on one wage panel and from 99.1% to 88.7% on another. On the simulated
+panel, the FE with the most levels changed from workers to firms. These changes
+affect the absorption problem whose performance the pilot measures.
+
+The initial finalists were then compared on the three full inputs. All 27
+fits passed the stated numerical checks. The references requested joint on
+and split off with automatic finer blocks.
+
+| Full estimation sample | Reference xhdfe (s) | xhdfe finalist (s) | `fixreg` (s) | Result |
+| --- | ---: | ---: | ---: | --- |
+| 46.2-million-row worker–firm wage panel | 16.311 | 11.439 | 15.906 | Joint off with split on won all three rounds. Split ran in all three. The comparison changed both options together. |
+| 173.2-million-row simulated worker–firm panel | 17.587 | 17.370 | 16.088 | Joint off won two rounds. The difference is too small to establish a gain. |
+| 55.9-million-row first-stage AKM panel | 18.447 | 18.719 | 22.101 | Joint off lost all three rounds. |
+
+</details>
+
+<details>
+<summary>Follow-up grid on the screening inputs</summary>
+
+The follow-up covered 992 configurations with three attempts each and 210
+interleaved reference controls, for 3,186 attempts. A total of 2,849 attempts
+passed, 108 were precision refusals, 102 required numerical review, 124 were
+censored by time and three comparator calls were unsupported. There were
+879 configurations with three qualifying fits, including comparator and
+tiling controls. The grid used the screening inputs and fixed sample, model,
+precision, backend and thread count. Full inputs, CUDA, recovery, cache hits
+and thread scaling were outside this follow-up.
+
+The recorded coefficients and covariances agreed by round in all 168 matched
+pairs where the factor attempt declined and execution returned to the full
+operator. Pairs share data and machine conditions. The factor outcome is
+observed after fitting.
+
+- **Split.** All 552 split-on attempts in six screened designs were ineligible
+  for split. Among 184 pairs differing only in the split request, seven still
+  showed an apparent gain of at least 10% and five an apparent loss of that
+  size. The median time ratio was 0.998 and the recorded estimates agreed in
+  every pair. The lowest sampled wage-panel median was 1.325 s with split
+  requested and inactive. Joint off alone was 1.429 s versus 2.226 s for the
+  reference.
+- **Finer blocks and tiling.** Two synthetic designs exercised factors 4 and
+  5 with joint off, with medians of 0.155 and 0.217 s. Another design's lowest
+  clock requested `reducedpcgfine(3)` without using the finer kernel. All 75 CPU tiling
+  controls were ineligible. These observations concern the measured build.
+- **Timing variation.** The monthly panel's lowest median was 10.928 s versus
+  a 13.073 s reference median. Its median ratio to within-round reference
+  controls was 0.969. The screening rule required a faster fit in all three
+  rounds and a median ratio of at most 0.90.
+
+</details>
 
 ## Benchmarks
 
@@ -625,6 +947,9 @@ median uses three completed clocks.
 
 ### Validation and accuracy
 
+The [2.42.0 validation note](docs/releases/VALIDATION_2.42.0.20261213.md)
+records the checks, results and scope of this release.
+
 The default `reghdfe-comparable` mode is evaluated against independent
 finite-sample oracles and `reghdfe` on the designs covered by the validation
 suite. The validation of 2.41.0 (December 2026) covers the single rank
@@ -638,7 +963,7 @@ The 25 November 2026 validation covers the new slope solver, savefe cache and CP
 The 22 November 2026 validation documents the earlier 2.34.2 and 2.34.1
 comparison. The [benchmarks](#benchmarks) above measure xhdfe 2.41.0.
 [2.34.2 validation](docs/releases/VALIDATION_2.34.2.20261122.md) ·
-[Certification scope](docs/certification/) · [Disclaimer](DISCLAIMER.md)
+[Certification scope](docs/certification/) · [Disclaimer](https://github.com/reisportela/xhdfe-xfe/blob/v2.41.0.20261208/DISCLAIMER.md)
 
 Earlier release records document the CPU reduced-system route and recovery
 changes in 2.34.1, the scope of worker projection inference in 2.31.1, and
@@ -756,7 +1081,7 @@ If you use `xhdfe` in academic work, please cite it (see
 [`CITATION.cff`](CITATION.cff)):
 
 > Portela, Miguel, and Tiago Tavares. 2026. *xhdfe: High-dimensional fixed
-> effects regression via a C++ backend.* Version 2.41.0.
+> effects regression via a C++ backend.* Version 2.42.0.
 > https://github.com/reisportela/xhdfe-xfe
 
 > Portela, Miguel, and Tiago Tavares. *xhdfe: Fast High-Dimensional
@@ -982,8 +1307,8 @@ Gelbach decomposition — further sources studied in its design (see
 
 ## Contributing
 
-Contributions, bug reports, and validation cases are welcome — see
-[`CONTRIBUTING.md`](CONTRIBUTING.md).
+See the [public contributor guide](https://github.com/reisportela/xhdfe-xfe/blob/v2.41.0.20261208/CONTRIBUTING.md)
+for contributions, bug reports and validation cases.
 
 ## Platform support
 

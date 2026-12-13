@@ -1,4 +1,5 @@
 #include "n1_graph_preconditioner.hpp"
+#include "fit_optimisation_log.hpp"
 #include "fe_absorption_cuda.hpp"
 #include "group_refinement.hpp"
 #include "n1_continuation.hpp"
@@ -24,10 +25,13 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace hdfe {
 namespace detail {
+namespace opt = optimisation;
+using OptFeature = opt::Feature;
 namespace {
 
 constexpr int kBlockSize = 256;
@@ -75,11 +79,12 @@ double group_individual_absorption_tolerance(const HdfeOptions& options) {
 
 // Prototype knob (measurement phase): see fe_absorption.cpp counterpart.
 bool honest_tol_trigger_enabled() {
-    static const bool enabled = []() {
-        const char* e = std::getenv("XHDFE_TOL_TRIGGER");
-        return e != nullptr && (e[0] == 'c' || e[0] == 'C' || e[0] == '1');
-    }();
-    return enabled;
+    const auto request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_TOL_TRIGGER");
+        const bool enabled = e != nullptr && (e[0] == 'c' || e[0] == 'C' || e[0] == '1');
+        return opt::Switch{enabled, enabled ? opt::Environment : opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_TOL_TRIGGER", request.value, request.source);
 }
 
 // See the fe_absorption.cpp counterpart for the full rationale: the Irons-Tuck
@@ -89,11 +94,8 @@ bool honest_tol_trigger_enabled() {
 // [0.962444, 0.955465, 23.854767].
 // Set XHDFE_ACCEL_GUARD_ALWAYS=0 to restore the honest_mode-only gating.
 bool accel_guard_always_enabled() {
-    static const bool enabled = []() {
-        const char* e = std::getenv("XHDFE_ACCEL_GUARD_ALWAYS");
-        return !(e != nullptr && e[0] == '0');
-    }();
-    return enabled;
+    const auto enabled = runtime_cached([] { return opt::leading_zero_switch("XHDFE_ACCEL_GUARD_ALWAYS"); });
+    return opt::env_tuning("XHDFE_ACCEL_GUARD_ALWAYS", enabled.value, enabled.source);
 }
 
 inline void cuda_check(cudaError_t status, const char* msg) {
@@ -213,15 +215,21 @@ constexpr std::size_t kStagedChunkBytes = 32ull << 20;
 // the absorption entry point. Counters are process-wide; the per-call report
 // diffs them so concurrent fits merely add noise to counts, never to timings.
 bool cuda_profile_enabled() {
-    static const bool enabled = [] {
-        const char* raw = std::getenv("XHDFE_PROFILE_CUDA");
+    return runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_PROFILE_CUDA");
         return raw != nullptr && *raw != '\0' && *raw != '0';
-    }();
-    return enabled;
+    });
 }
 
 std::atomic<long long> g_cuda_h2d_calls{0};
 std::atomic<long long> g_cuda_d2h_calls{0};
+
+bool group_lsmr_trace_enabled() {
+    const char* value = runtime_value("XHDFE_GI_LSMR_TRACE");
+    if (!value) return false;
+    const auto source = opt::setting_source("XHDFE_GI_LSMR_TRACE", opt::Environment);
+    return source == opt::Environment || *value == '1';
+}
 
 // WP3 shadow-mode device certificate (default OFF). When on, the verifier TU
 // computes the certificate quantities on the device and the result is logged
@@ -249,11 +257,18 @@ bool cuda_accel_trace_enabled() {
 }
 
 bool cuda_forward_probe_environment_enabled() {
-    static const bool environment_enabled = [] {
-        const char* raw = std::getenv("XHDFE_CUDA_FORWARD_PROBE");
-        return raw != nullptr && *raw != '\0' && *raw != '0';
-    }();
-    return environment_enabled;
+    const auto request = runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_CUDA_FORWARD_PROBE");
+        return opt::Switch{raw != nullptr && *raw != '\0' && *raw != '0',
+                           raw && *raw ? opt::setting_source("XHDFE_CUDA_FORWARD_PROBE", opt::Environment) : opt::Builtin};
+    });
+    if (thread_cuda_forward_probe_requested() && !request) {
+        opt::configure(OptFeature::CudaForwardProbe, 1, opt::Automatic);
+    } else {
+        opt::configure(OptFeature::CudaForwardProbe, request);
+        if (!request) opt::off(OptFeature::CudaForwardProbe);
+    }
+    return request;
 }
 
 bool cuda_forward_probe_enabled() {
@@ -273,12 +288,13 @@ bool cuda_forward_probe_diag_enabled() {
 }
 
 int cuda_forward_probe_sweeps() {
-    static const int sweeps = [] {
-        const char* raw = std::getenv("XHDFE_CUDA_FORWARD_PROBE_SWEEPS");
+    const auto request = runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_CUDA_FORWARD_PROBE_SWEEPS");
         const int parsed = raw != nullptr ? std::atoi(raw) : 4;
-        return parsed > 0 ? std::min(parsed, 64) : 4;
-    }();
-    return sweeps;
+        return std::pair{parsed > 0 ? std::min(parsed, 64) : 4,
+                         raw && parsed > 0 ? opt::Environment : opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_CUDA_FORWARD_PROBE_SWEEPS", request.first, request.second);
 }
 
 int cuda_forward_probe_forced_status() {
@@ -2713,15 +2729,15 @@ bool convergence_reached(const HdfeOptions& options,
 }
 
 double auto_reghdfe_cg_dominant_share_threshold_cuda() {
-    static const double threshold = []() {
-        const char* e = std::getenv("XHDFE_AUTO_CG_DOM_SHARE");
+    const auto request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_AUTO_CG_DOM_SHARE");
         if (e != nullptr) {
             const double v = std::atof(e);
-            return v > 0.0 ? v : 0.0;
+            return std::pair{v > 0.0 ? v : 0.0, opt::Environment};
         }
-        return 0.37;
-    }();
-    return threshold;
+        return std::pair{0.37, opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_AUTO_CG_DOM_SHARE", request.first, request.second);
 }
 
 // ---- GPU-CG adaptive gate ----------------------------------------------------------------
@@ -2747,11 +2763,11 @@ double auto_reghdfe_cg_dominant_share_threshold_cuda() {
 constexpr int kCudaSmallCgMaxRows = 20000;
 
 double cuda_accel_occupancy_threshold() {
-    static const double value = []() {
-        const char* e = std::getenv("XHDFE_ACCEL_OCC");
-        return e != nullptr ? std::atof(e) : 12.0;
-    }();
-    return value;
+    const auto request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_ACCEL_OCC");
+        return std::pair{e != nullptr ? std::atof(e) : 12.0, e != nullptr ? opt::Environment : opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_ACCEL_OCC", request.first, request.second);
 }
 
 bool should_use_cuda_sparse_four_fe_cg(const std::vector<GpuFeInput>& fe_inputs,
@@ -2775,29 +2791,36 @@ bool should_use_cuda_sparse_four_fe_cg(const std::vector<GpuFeInput>& fe_inputs,
 }
 
 bool gpu_cg_auto_enabled() {
-    const char* e = std::getenv("XHDFE_GPU_CG_AUTO");
-    return e != nullptr && e[0] != '0';
+    const char* e = runtime_value("XHDFE_GPU_CG_AUTO");
+    const bool enabled = e != nullptr && e[0] != '0';
+    opt::configure(OptFeature::CudaAdaptiveCg, enabled,
+                   e ? opt::setting_source("XHDFE_GPU_CG_AUTO", opt::Environment) : opt::Builtin);
+    if (!enabled) opt::off(OptFeature::CudaAdaptiveCg);
+    return enabled;
 }
 int64_t gpu_cg_nmax() {
-    static const int64_t v = []() {
-        const char* e = std::getenv("XHDFE_GPU_CG_NMAX");
-        return e ? std::max<int64_t>(1, std::atoll(e)) : static_cast<int64_t>(2000000);
-    }();
-    return v;
+    const auto request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_GPU_CG_NMAX");
+        return std::pair{e ? std::max<int64_t>(1, std::atoll(e)) : static_cast<int64_t>(2000000),
+                         e != nullptr ? opt::Environment : opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_GPU_CG_NMAX", request.first, request.second);
 }
 int64_t schwarz_auto_nmin_cuda() {
-    static const int64_t v = []() {
-        const char* e = std::getenv("XHDFE_SCHWARZ_NMIN");
-        return e ? std::max<int64_t>(1, std::atoll(e)) : static_cast<int64_t>(750000);
-    }();
-    return v;
+    const auto request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_SCHWARZ_NMIN");
+        return std::pair{e ? std::max<int64_t>(1, std::atoll(e)) : static_cast<int64_t>(750000),
+                         e != nullptr ? opt::Environment : opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_SCHWARZ_NMIN", request.first, request.second);
 }
 double schwarz_auto_mswitch_cuda() {
-    static const double v = []() {
-        const char* e = std::getenv("XHDFE_SCHWARZ_MSWITCH");
-        return e ? std::atof(e) : 50000.0;
-    }();
-    return v;
+    const auto request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_SCHWARZ_MSWITCH");
+        return std::pair{e ? std::atof(e) : 50000.0,
+                         e != nullptr ? opt::Environment : opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_SCHWARZ_MSWITCH", request.first, request.second);
 }
 bool gpu_cg_diag_enabled() { return std::getenv("XHDFE_GPU_CG_DIAG") != nullptr; }
 // Bound the (serial, host-side) difficulty probe to a stride-sampled subset so it never adds
@@ -2807,11 +2830,12 @@ bool gpu_cg_diag_enabled() { return std::getenv("XHDFE_GPU_CG_DIAG") != nullptr;
 // few thousand iters, pathological graphs hundreds of thousands), so a uniform edge sub-sample
 // does not flip the decision; re-validated on ready (->MAP) and difficult 1M/10M (->CG).
 int64_t gpu_cg_probe_cap() {
-    static const int64_t v = []() {
-        const char* e = std::getenv("XHDFE_GPU_CG_PROBE_CAP");
-        return e ? std::max<int64_t>(1, std::atoll(e)) : static_cast<int64_t>(2000000);
-    }();
-    return v;
+    const auto request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_GPU_CG_PROBE_CAP");
+        return std::pair{e ? std::max<int64_t>(1, std::atoll(e)) : static_cast<int64_t>(2000000),
+                         e != nullptr ? opt::Environment : opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_GPU_CG_PROBE_CAP", request.first, request.second);
 }
 
 // 2.38.1: the sweeps of the Schwarz probe below (K0 + W), which the slope continuation's work ledger charges.
@@ -2878,19 +2902,24 @@ bool should_use_cuda_adaptive_cg(const std::vector<GpuFeInput>& fe_inputs,
     if (options.convergence_criterion != ConvergenceCriterion::Auto ||
         options.tolerance_mode != ToleranceMode::ReghdfeComparable ||
         !options.from_auto) {
+        opt::gate(OptFeature::CudaAdaptiveCg, false, "method_or_tolerance");
         return false;
     }
     if (store_alphas || options.retain_fixed_effects || weights != nullptr || n <= 0) {
+        opt::gate(OptFeature::CudaAdaptiveCg, false, "weights_or_savefe");
         return false;
     }
     const std::size_t dims = fe_inputs.size();
     if (dims < 2 || dims > 3) {
+        opt::gate(OptFeature::CudaAdaptiveCg, false, "fe_count");
         return false;
     }
     if (static_cast<int64_t>(n) < schwarz_auto_nmin_cuda()) {
+        opt::gate(OptFeature::CudaAdaptiveCg, false, "min_rows");
         return false;
     }
     if (static_cast<int64_t>(n) > gpu_cg_nmax()) {
+        opt::gate(OptFeature::CudaAdaptiveCg, false, "max_rows");
         return false;  // above the validated-win regime; IT-MAP avoids the CG-at-scale regression
     }
     std::vector<const int*> g;
@@ -2899,6 +2928,7 @@ bool should_use_cuda_adaptive_cg(const std::vector<GpuFeInput>& fe_inputs,
     ng.reserve(dims);
     for (const auto& fi : fe_inputs) {
         if (!fi.group_ids || fi.num_groups <= 0) {
+            opt::gate(OptFeature::CudaAdaptiveCg, false, "empty_effect");
             return false;
         }
         g.push_back(fi.group_ids);
@@ -2931,13 +2961,17 @@ bool should_use_cuda_adaptive_cg(const std::vector<GpuFeInput>& fe_inputs,
         gp = gs_ptrs;
         yptr = ys.data();
     }
+    opt::start(OptFeature::CudaAdaptiveCg);
     const double proj = schwarz_probe_projected_iters_cuda(gp, ng, yptr, m, eff_tol);
+    opt::tuning("cuda_cg_projected_iterations", proj, opt::Automatic);
     // 2.38.1: the probe's sweeps (on at most n rows) go to the slope continuation's work ledger, charged as full
     // sweeps (HdfeOptions::slope_stage_work; Astra round 03).
     if (options.slope_stage_work != nullptr) {
         *options.slope_stage_work += kSchwarzProbeSweeps;
     }
     const bool go = proj > schwarz_auto_mswitch_cuda();
+    if (go) opt::accept(OptFeature::CudaAdaptiveCg);
+    else opt::state(OptFeature::CudaAdaptiveCg, opt::NotTriggered, "probe_below_threshold", opt::Map);
     if (gpu_cg_diag_enabled()) {
         std::fprintf(stderr,
                      "[gpu-cg-gate] n=%d probe_rows=%d ndim=%zu proj_iters=%.0f mswitch=%.0f nmin=%lld -> %s\n",
@@ -3045,8 +3079,8 @@ bool should_use_cuda_reghdfe_cg(const std::vector<GpuFeInput>& fe_inputs,
     if (store_alphas || options.retain_fixed_effects || dims < 2) {
         return false;
     }
-    const char* disabled = std::getenv("XHDFE_CUDA_REGHDFE_CG");
-    if (disabled != nullptr && disabled[0] == '0') {
+    const auto request = opt::leading_zero_switch("XHDFE_CUDA_REGHDFE_CG");
+    if (!opt::env_tuning("XHDFE_CUDA_REGHDFE_CG", request.value, request.source)) {
         return false;
     }
     return weights == nullptr || pathlike;
@@ -3584,14 +3618,22 @@ std::vector<std::size_t> filter_order(const std::vector<std::size_t>& order,
 // beginning with '0' = the 2.30.1 device tail and restart, without probe and
 // with the 2.30.1 iteration accounting; "force" = hand over after the first
 // device iteration, whatever the prediction and the CPU selector. "force" is
-// for tests and diagnostics only; it is reported as host-mlsmr like any
-// hand-over.
+// for tests and diagnostics only; the outcome records the source used by the host.
 enum class CudaTailMode { Adaptive, Off, Force };
 
 CudaTailMode cuda_tail_handover_mode() {
-    const char* e = std::getenv("XHDFE_CUDA_TAIL_HANDOVER");
-    if (e != nullptr && e[0] == '0') return CudaTailMode::Off;
-    if (e != nullptr && std::strcmp(e, "force") == 0) return CudaTailMode::Force;
+    const char* e = runtime_value("XHDFE_CUDA_TAIL_HANDOVER");
+    const auto source = e ? opt::setting_source("XHDFE_CUDA_TAIL_HANDOVER", opt::Environment) : opt::Builtin;
+    if (e != nullptr && e[0] == '0') {
+        opt::configure(OptFeature::CudaTail, 0, source);
+        opt::off(OptFeature::CudaTail);
+        return CudaTailMode::Off;
+    }
+    if (e != nullptr && std::strcmp(e, "force") == 0) {
+        opt::configure(OptFeature::CudaTail, 2, source);
+        return CudaTailMode::Force;
+    }
+    opt::configure(OptFeature::CudaTail, 1, opt::setting_source("XHDFE_CUDA_TAIL_HANDOVER", opt::Builtin));
     return CudaTailMode::Adaptive;
 }
 
@@ -3606,12 +3648,17 @@ CudaTailMode cuda_tail_handover_mode() {
 // release's cost limit): XHDFE_P8_CUDA_WEIGHTED_COMPLETION=1 enables it; unset or
 // any other value keeps the unweighted-only completion (read once per process).
 bool cuda_weighted_completion_applies(const HdfeOptions& options) {
-    static const bool enabled = [] {
-        const char* e = std::getenv("XHDFE_P8_CUDA_WEIGHTED_COMPLETION");
-        return e != nullptr && e[0] == '1';
-    }();
-    return enabled && options.comparable_intent && options.auto_intent &&
-           options.convergence_criterion == ConvergenceCriterion::Auto;
+    const auto request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_P8_CUDA_WEIGHTED_COMPLETION");
+        return opt::Switch{e != nullptr && e[0] == '1',
+            e && *e ? opt::setting_source("XHDFE_P8_CUDA_WEIGHTED_COMPLETION", opt::Environment) : opt::Builtin};
+    });
+    opt::configure(OptFeature::CudaWeighted, request);
+    const bool eligible = options.comparable_intent && options.auto_intent &&
+                          options.convergence_criterion == ConvergenceCriterion::Auto;
+    if (!request) opt::off(OptFeature::CudaWeighted);
+    else opt::gate(OptFeature::CudaWeighted, eligible, "method_or_tolerance");
+    return request && eligible;
 }
 
 // The rule. On the first right-hand side that reaches k = 64 device iterations
@@ -4175,17 +4222,23 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
     // kernel restructure had regressed to tens of thousands of accelerated
     // iterations with degraded SEs. Shape-gated by
     // build_tree_duplicate_edge_groups; disable with XHDFE_CUDA_EXACT_TREE=0.
-    const char* exact_tree_env = std::getenv("XHDFE_CUDA_EXACT_TREE");
-    const bool use_exact_tree_shortcut =
-        exact_tree_env == nullptr || exact_tree_env[0] != '0';
+    const auto exact_tree_request = opt::leading_zero_switch("XHDFE_CUDA_EXACT_TREE");
+    const bool use_exact_tree_shortcut = exact_tree_request;
+    opt::configure(OptFeature::CudaTree, exact_tree_request);
     if (use_exact_tree_shortcut && !any_slope && weights == nullptr &&
         !options.retain_fixed_effects) {
         TreeDuplicateEdgeGroups edge_groups;
         if (build_tree_duplicate_edge_groups(fe_inputs, n, edge_groups)) {
-            return absorb_tree_duplicate_edges_cuda(y, X, edge_groups, fe_inputs,
-                                                    options, result);
+            opt::start(OptFeature::CudaTree);
+            const bool ok = absorb_tree_duplicate_edges_cuda(y, X, edge_groups, fe_inputs,
+                                                              options, result);
+            if (ok && result.converged) opt::accept(OptFeature::CudaTree);
+            else opt::reject(OptFeature::CudaTree, "projection");
+            return ok;
         }
-    }
+        opt::gate(OptFeature::CudaTree, false, "shape");
+    } else if (!use_exact_tree_shortcut) opt::off(OptFeature::CudaTree);
+    else opt::gate(OptFeature::CudaTree, false, any_slope ? "slopes" : weights ? "weights" : "savefe");
 
     const bool store_alphas =
         !any_slope &&
@@ -4270,15 +4323,15 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
     // made GPU comparable run ~2x the CPU iterations on slope designs. Mirror
     // the CPU criterion here so both backends stop on the same validated
     // rule. Kill switch: XHDFE_GPU_MIXED_REGHDFE_CRIT=0.
-    static const bool mixed_crit_enabled = []() {
-        const char* e = std::getenv("XHDFE_GPU_MIXED_REGHDFE_CRIT");
-        return !(e != nullptr && e[0] == '0');
-    }();
-    const bool mixed_update_criterion =
-        mixed_crit_enabled && any_slope &&
+    const bool mixed_criterion_design = any_slope &&
         options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
-        options.convergence_criterion == ConvergenceCriterion::Auto &&
-        !honest_tol_trigger_enabled();
+        options.convergence_criterion == ConvergenceCriterion::Auto;
+    bool mixed_update_criterion = false;
+    if (mixed_criterion_design) {
+        const auto mixed = runtime_cached([] { return opt::leading_zero_switch("XHDFE_GPU_MIXED_REGHDFE_CRIT"); });
+        mixed_update_criterion = opt::env_tuning("XHDFE_GPU_MIXED_REGHDFE_CRIT", mixed.value, mixed.source) &&
+                                 !honest_tol_trigger_enabled();
+    }
     // IT->CG divergence hand-off (mirror of fe_absorption.cpp). When the
     // Irons-Tuck safeguard detects divergence (norm rises past cg_bail_factor x
     // its running minimum) or the accelerator grinds past cg_iter_cap honest
@@ -4288,23 +4341,28 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
     // supported dataset converges well under the cap, so the 16 others stay
     // bit-identical. Tunable via XHDFE_PACKED_CG_FALLBACK / XHDFE_CG_BAIL_FACTOR
     // / XHDFE_CG_ITER_CAP (kept in sync with the CPU constants).
-    static const bool cuda_cg_fallback_enabled = []() {
-        const char* e = std::getenv("XHDFE_PACKED_CG_FALLBACK");
-        return !(e != nullptr && e[0] == '0');
-    }();
-    static const double cg_bail_factor = []() {
-        const char* e = std::getenv("XHDFE_CG_BAIL_FACTOR");
+    const auto cuda_cg_request = runtime_cached([] { return opt::leading_zero_switch("XHDFE_PACKED_CG_FALLBACK"); });
+    const bool cuda_cg_fallback_enabled = opt::env_tuning("XHDFE_PACKED_CG_FALLBACK",
+        cuda_cg_request.value, cuda_cg_request.source);
+    opt::configure(OptFeature::CgHandoff, cuda_cg_request);
+    if (!cuda_cg_fallback_enabled) opt::off(OptFeature::CgHandoff);
+    const auto cg_bail_request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_CG_BAIL_FACTOR");
         const double v = (e != nullptr) ? std::atof(e) : 1.5;
-        return v > 1.0 ? v : 1.5;
-    }();
-    static const int cg_iter_cap = []() {
-        const char* e = std::getenv("XHDFE_CG_ITER_CAP");
+        return std::pair{v > 1.0 ? v : 1.5, (e != nullptr && v > 1.0) ? opt::Environment : opt::Builtin};
+    });
+    const double cg_bail_factor = opt::env_tuning("XHDFE_CG_BAIL_FACTOR",
+        cg_bail_request.first, cg_bail_request.second);
+    const auto cg_cap_request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_CG_ITER_CAP");
         if (e != nullptr) {
             const int v = std::atoi(e);
-            return v > 0 ? v : 0;
+            return std::pair{v > 0 ? v : 0, opt::Environment};
         }
-        return 1000;
-    }();
+        return std::pair{1000, opt::Builtin};
+    });
+    const int cg_iter_cap = opt::env_tuning("XHDFE_CG_ITER_CAP",
+        cg_cap_request.first, cg_cap_request.second);
     // The block-CG handles only the no-alpha, unit-weight, multi-FE case (same
     // preconditions as should_use_cuda_reghdfe_cg minus the criterion gate).
     const bool cuda_cg_capable =
@@ -4323,10 +4381,9 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
     // needs 1020 accelerated iterations at tol=1e-12) and altering those is
     // not authorized. Kill switch: XHDFE_CUDA_GUARD_CG_BAIL=0 restores the
     // suspend-only fast-mode behaviour.
-    static const bool cuda_guard_cg_bail_enabled = []() {
-        const char* e = std::getenv("XHDFE_CUDA_GUARD_CG_BAIL");
-        return !(e != nullptr && e[0] == '0');
-    }();
+    const auto cuda_guard_request = runtime_cached([] { return opt::leading_zero_switch("XHDFE_CUDA_GUARD_CG_BAIL"); });
+    const bool cuda_guard_cg_bail_enabled = opt::env_tuning("XHDFE_CUDA_GUARD_CG_BAIL",
+        cuda_guard_request.value, cuda_guard_request.source);
     const bool cuda_cg_fallback_ok =
         allow_cg && cuda_cg_capable &&
         (honest_mode ||
@@ -5463,6 +5520,7 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
             const int check_interval = std::max(1, options.convergence_check_interval);
 
             if (use_accel) {
+                opt::start(OptFeature::Acceleration);
                 DeviceBuffer<double>& d_y_gx = workspace.d_y_gx;
                 DeviceBuffer<double>& d_y_ggx = workspace.d_y_ggx;
                 DeviceBuffer<double>& d_x_gx = workspace.d_x_gx;
@@ -6289,10 +6347,9 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                     // CG-02 slow-mode continuation (F1). Kill switch
                     // XHDFE_CG_SLOW_MODE_CONTINUE=0 restores the 2.30.1 rule (every
                     // step > tol at an energy-predicted stop breaks down).
-                    const bool slow_mode_continue = []() {
-                        const char* e = std::getenv("XHDFE_CG_SLOW_MODE_CONTINUE");
-                        return !(e != nullptr && e[0] == '0');
-                    }();
+                    const auto slow_mode_request = opt::leading_zero_switch("XHDFE_CG_SLOW_MODE_CONTINUE");
+                    const bool slow_mode_continue = opt::env_tuning("XHDFE_CG_SLOW_MODE_CONTINUE",
+                        slow_mode_request.value, slow_mode_request.source);
                     const double slow_mode_floor =
                         100.0 * std::numeric_limits<double>::epsilon();
                     std::vector<double> deferred_step(
@@ -6647,6 +6704,8 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                             cudaGetLastError(),
                             "CG restore-scale kernel launch failed");
                     }
+                    opt::tuning("cuda_cg_iterations", result.iterations, opt::Automatic);
+                    opt::tuning("cg_slow_mode_deferrals", slow_mode_deferrals, opt::Automatic);
                     if (std::getenv("XHDFE_ACCEL_DEBUG") != nullptr) {
                         std::fprintf(stderr, "[ACCEL cuda CG iters=%d converged=%d deferred=%d]\n",
                                      result.iterations, converged ? 1 : 0, slow_mode_deferrals);
@@ -6663,7 +6722,7 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                 // XHDFE_GI_LSMR_TRACE the stage boundaries are synchronised,
                 // so the seconds are each stage's device work; no decision
                 // reads them, and without the trace nothing is synchronised.
-                const bool f2_stage_trace = std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr;
+                const bool f2_stage_trace = group_lsmr_trace_enabled();
                 if (f2_stage_trace) {
                     cuda_check(cudaDeviceSynchronize(), "IT stage trace synchronisation failed");
                 }
@@ -6828,7 +6887,10 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                         HdfeOptions tail_options = options;
                         tail_options.max_iter = remaining;
                         const CudaTailMode tail_mode = cuda_tail_handover_mode();
-                        const bool tail_trace = std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr;
+                        if (weights != nullptr) opt::start(OptFeature::CudaWeighted);
+                        if (tail_mode != CudaTailMode::Off && weights == nullptr)
+                            opt::gate(OptFeature::CudaTail, true);
+                        const bool tail_trace = group_lsmr_trace_enabled();
                         CudaTailProbe probe;
                         probe.mode = tail_mode;
                         probe.trace = tail_trace;
@@ -6845,6 +6907,7 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                                                                                    : &probe);
                         int spent = 0;
                         if (tail_ok && probe.handover) {
+                            opt::start(OptFeature::CudaTail);
                             spent = probe.device_iterations;
                             AbsorptionResult host;
                             int host_iterations = 0;
@@ -6871,14 +6934,18 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                                                      : "device-lsmr-after-host");
                             }
                             if (host_ok) {
+                                opt::accept(OptFeature::CudaTail, kCudaTailHostMlsmr);
                                 host.iterations = completed + spent + host_iterations;
                                 host.mlsmr_used = true;
                                 host.precision_certified = false;  // certified by the caller
                                 host.sweep_order_used.clear();
                                 host.cuda_tail = kCudaTailHostMlsmr;
+                                host.cuda_device_iterations = completed + spent;
+                                host.cuda_host_restarted_from_input = completion_cold_hook;
                                 result = std::move(host);
                                 return true;
                             }
+                            opt::reject(OptFeature::CudaTail, "host_completion");
                             // The host stopped short of its budget or failed: the
                             // device tail finishes with what is left, no probe.
                             spent += host_iterations;
@@ -6896,6 +6963,14 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                         }
                         repaired.iterations += completed + spent;
                         repaired.cuda_tail = kCudaTailDeviceLsmr;
+                        if (tail_ok && repaired.converged) {
+                            if (weights) opt::accept(OptFeature::CudaWeighted);
+                            if (opt::current) {
+                                auto& tail = (*opt::current)[OptFeature::CudaTail];
+                                if (tail.rejected) tail.fallback = opt::Cuda;
+                                tail.effective = kCudaTailDeviceLsmr;
+                            }
+                        } else if (weights) opt::reject(OptFeature::CudaWeighted, "device_completion");
                         result = std::move(repaired);
                         return tail_ok;
                     }
@@ -7041,9 +7116,10 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
             forward_probe_thread_requested;
         if (forward_probe_requested && !forward_probe_thread_requested) {
             auto env_int = [](const char* name, int fallback, int minimum) {
-                const char* raw = std::getenv(name);
+                const char* raw = runtime_value(name);
                 const int parsed = raw != nullptr ? std::atoi(raw) : fallback;
-                return std::max(minimum, parsed);
+                return opt::env_tuning(name, std::max(minimum, parsed),
+                                       raw ? opt::Environment : opt::Builtin);
             };
             const int min_rows = env_int(
                 "XHDFE_AUTO_MLSMR_MIN_ROWS", 200000, 1);
@@ -7762,7 +7838,7 @@ static bool restart_three_fe_after_cg(const Eigen::Ref<const Eigen::VectorXd>& y
                                       AbsorptionResult& result) {
     const int n = static_cast<int>(y.size());
     const int cols = static_cast<int>(X.cols());
-    const bool trace = std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr;
+    const bool trace = group_lsmr_trace_enabled();
     CudaRestartLedger ledger;
     ledger.mode = mode == CudaTailMode::Force ? "force" : "adaptive";
     ledger.it_iterations = std::max(0, result.cuda_cg_uncounted_it_iterations);
@@ -7808,6 +7884,7 @@ static bool restart_three_fe_after_cg(const Eigen::Ref<const Eigen::VectorXd>& y
     ledger.device_iterations = std::max(0, repaired.iterations);
     int spent = 0;
     if (repaired_ok && probe.handover) {
+        opt::start(OptFeature::CudaTail);
         spent = probe.device_iterations;
         ledger.device_iterations = spent;
         ledger.host_budget = ledger.budget - spent;
@@ -7828,17 +7905,21 @@ static bool restart_three_fe_after_cg(const Eigen::Ref<const Eigen::VectorXd>& y
         ledger.host_converged = host_ok;
         ledger.host_seconds = host_seconds;
         if (host_ok) {
+            opt::accept(OptFeature::CudaTail, kCudaTailCpuRestartMlsmr);
             host.iterations = ledger.counted_before + spent + host_iterations;
             host.mlsmr_used = true;
             host.precision_certified = false;  // certified by the caller
             host.sweep_order_used.clear();
             host.cuda_tail = kCudaTailHostMlsmr;
+            host.cuda_device_iterations = ledger.counted_before + spent;
+            host.cuda_host_restarted_from_input = true;
             result = std::move(host);
             ledger.iterations = result.iterations;
             ledger.outcome = "restart->host-mlsmr";
             if (trace) ledger.print(&probe);
             return true;
         }
+        opt::reject(OptFeature::CudaTail, "host_restart");
         // The host stopped short of its budget or failed: the device restarts
         // cold with what is left, without probe.
         spent += host_iterations;
@@ -7911,7 +7992,7 @@ static bool restart_fast_cg_after_breakdown(const Eigen::Ref<const Eigen::Vector
                                             AbsorptionMethod method,
                                             double solver_fe_tolerance,
                                             AbsorptionResult& result) {
-    const bool trace = std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr;
+    const bool trace = group_lsmr_trace_enabled();
     const auto start = std::chrono::steady_clock::now();
     const int broken_iterations = std::max(0, result.iterations);
     int spent = std::min(options.max_iter, broken_iterations);
@@ -8060,7 +8141,7 @@ static bool restart_strict_after_breakdown(
     AbsorptionMethod method,
     double solver_fe_tolerance,
     AbsorptionResult& result) {
-    const bool trace = std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr;
+    const bool trace = group_lsmr_trace_enabled();
     const auto start = std::chrono::steady_clock::now();
     const int cg_iterations = std::max(0, result.iterations);
     const int uncounted_it = std::max(0, result.cuda_cg_uncounted_it_iterations);
@@ -8183,10 +8264,28 @@ bool absorb_fixed_effects_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
                                AbsorptionMethod method,
                                AbsorptionResult& result,
                                double solver_fe_tolerance) {
+    const int accel_attempts = opt::current ? (*opt::current)[OptFeature::Acceleration].attempts : 0;
+    const opt::Contributions cuda_contributions;
     const bool ok = absorb_fixed_effects_cuda_impl(
         y, X, fe_inputs, weights, sweep_order, options, method, result,
         solver_fe_tolerance, true);
-    if (!ok || !result.cg_restart_required) return ok;
+    const bool accelerated = opt::current &&
+        (*opt::current)[OptFeature::Acceleration].attempts > accel_attempts;
+    if (!ok || !result.converged || result.cg_restart_required) {
+        cuda_contributions.discard("cuda_projection_discarded");
+    }
+    if (!ok || !result.cg_restart_required) {
+        if (accelerated) {
+            if (ok && result.converged && !result.cpu_restart_after_cuda()) {
+                opt::accept(OptFeature::Acceleration, 2);
+            } else opt::reject(OptFeature::Acceleration, "projection_discarded");
+        }
+        if (result.cuda_it_handoff_reason && result.converged && ok && !result.cpu_restart_after_cuda()) {
+            opt::start(OptFeature::CgHandoff);
+            opt::accept(OptFeature::CgHandoff, result.cuda_it_handoff_reason);
+        }
+        return ok;
+    }
 
     // 2.38.1: in an automatic refinement stage of the heterogeneous-slope continuation (HdfeOptions::slope_stage_accept,
     // set by absorb_fixed_effects_v6 in unweighted reghdfe-comparable fits), the iterate a CG stage left when the
@@ -8211,6 +8310,7 @@ bool absorb_fixed_effects_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
             accepted = false;
         }
         if (accepted) {
+            if (accelerated) opt::accept(OptFeature::Acceleration, 2);
             return ok;
         }
         result.converged = false;
@@ -8223,6 +8323,14 @@ bool absorb_fixed_effects_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
         !options.retain_fixed_effects &&
         std::none_of(fe_inputs.begin(), fe_inputs.end(),
                      [](const GpuFeInput& fe) { return fe.is_slope; });
+    if (accelerated) opt::reject(OptFeature::Acceleration, "cg_restart");
+    opt::start(OptFeature::CgRestart);
+    const auto finish_restart = [&](bool success, int route) {
+        if (success && result.converged) {
+            opt::accept(OptFeature::CgRestart, result.cpu_restart_after_cuda() ? 1 : route);
+        } else opt::reject(OptFeature::CgRestart, "non_convergence");
+        return success;
+    };
     // F2-B: the three-FE family of the F2-A tail (unweighted, regressors
     // present) restarts with the probe unless XHDFE_CUDA_TAIL_HANDOVER=0.
     const bool three_fe_restart =
@@ -8230,7 +8338,7 @@ bool absorb_fixed_effects_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
     if (three_fe_restart) {
         const CudaTailMode restart_mode = cuda_tail_handover_mode();
         if (restart_mode != CudaTailMode::Off) {
-            return restart_three_fe_after_cg(y, X, fe_inputs, options, restart_mode, result);
+            return finish_restart(restart_three_fe_after_cg(y, X, fe_inputs, options, restart_mode, result), 2);
         }
     }
     // P3-fix (B): a broken xhdfe-fast stage in the shape of
@@ -8238,8 +8346,9 @@ bool absorb_fixed_effects_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
     // never with the cold MAP below.
     if (cuda_fast_cg_restart_applies(options, fe_inputs, weights,
                                      static_cast<int>(y.size()), result)) {
-        return restart_fast_cg_after_breakdown(y, X, fe_inputs, weights, sweep_order, options,
-                                               method, solver_fe_tolerance, result);
+        const bool restarted = restart_fast_cg_after_breakdown(
+            y, X, fe_inputs, weights, sweep_order, options, method, solver_fe_tolerance, result);
+        return finish_restart(restarted, 2);
     }
     // P3-fix (3'), strict scope: a broken CG stage of a stage with the strict
     // provenance (the native CUDA attempt of a strict-residual fit or its strict
@@ -8249,8 +8358,9 @@ bool absorb_fixed_effects_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
     // the cold MAP below. A weighted native attempt runs under the Comparable rule
     // and keeps the device LSMR restart below.
     if (options.strict_provenance && !ordinary_comparable) {
-        return restart_strict_after_breakdown(y, X, fe_inputs, weights, sweep_order, options,
-                                              method, solver_fe_tolerance, result);
+        const bool restarted = restart_strict_after_breakdown(
+            y, X, fe_inputs, weights, sweep_order, options, method, solver_fe_tolerance, result);
+        return finish_restart(restarted, 2);
     }
 
     // Restart on the GPU from the original RHS: a broken CG recurrence can
@@ -8264,6 +8374,7 @@ bool absorb_fixed_effects_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
     if (cg_iterations >= options.max_iter) {
         result.converged = false;
         result.precision_certified = false;
+        opt::reject(OptFeature::CgRestart, "budget");
         return ok;
     }
     HdfeOptions retry_options = options;
@@ -8273,7 +8384,7 @@ bool absorb_fixed_effects_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
         // device counterpart of the CPU's Krylov restart, at the existing
         // ordinary 1e-11 floor and strictly within the remaining budget.
         CudaRestartLedger ledger;
-        const bool trace = three_fe_restart && std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr;
+        const bool trace = three_fe_restart && group_lsmr_trace_enabled();
         if (trace) {
             ledger.mode = "off";
             ledger.it_iterations = std::max(0, result.cuda_cg_uncounted_it_iterations);
@@ -8301,7 +8412,7 @@ bool absorb_fixed_effects_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
             ledger.iterations = result.iterations;
             ledger.print(nullptr);
         }
-        return repaired_ok;
+        return finish_restart(repaired_ok, 2);
     }
     // The accelerated cold MAP exit uses the nominal tolerance. Honour the
     // original Comparable floor here too. An xhdfe-fast stage reaches this cold
@@ -8345,7 +8456,7 @@ bool absorb_fixed_effects_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
     }
     repaired.iterations += cg_iterations;
     result = std::move(repaired);
-    return repaired_ok;
+    return finish_restart(repaired_ok, 3);
 }
 
 bool valid_group_individual_lsmr_structure(
@@ -8429,7 +8540,7 @@ static bool absorb_group_individual_lsmr_cuda_impl(
     const int dims = static_cast<int>(standard_fe_inputs.size());
     const int individuals = gi.num_individuals;
     const bool unit_weights = weights == nullptr;
-    const bool trace = std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr;
+    const bool trace = group_lsmr_trace_enabled();
     // The F2-A probe concerns the ordinary three-FE completion only.
     if (!ordinary_projection) probe = nullptr;
     // Ordinary FEs reuse only the device operator and primary LSMR solve.

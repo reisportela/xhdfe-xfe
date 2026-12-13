@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.9.0  08dec2026}{...}
+{* *! version 1.9.0  13dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xhdfeconnected" "help xhdfeconnected"}{...}
 {vieweralsosee "xhdfegelbach" "help xhdfegelbach"}{...}
@@ -42,7 +42,7 @@
 {synopt :{opt sigmalow:ess}}lowess sigma-tilde fit instead of the binned default{p_end}
 
 {syntab:Solver / technical}
-{synopt :{opt gpu}}solve the two-way systems on the CUDA backend{p_end}
+{synopt :{opt gpu}}request CUDA for the two-way solver{p_end}
 {synopt :{opt threads(#)}}explicit OpenMP request (0 = automatic policy){p_end}
 {synopt :{opt directmax:firms(#)}}firm cap for the direct sparse solve (default 50000){p_end}
 {synopt :{opt cgtol(#)}}two-way solver tolerance (default 1e-10){p_end}
@@ -54,8 +54,9 @@
 {synopt :{opt replace}}overwrite existing {opt generate()} variables{p_end}
 {synoptline}
 {p2colreset}{...}
-{p 4 6 2}{cmd:fweight}s are allowed (match-level point decomposition only; a
-weighted run equals the row-expanded run exactly). {cmd:r(n_obs_input)},
+{p 4 6 2}{cmd:fweight}s are allowed for the match-level point decomposition.
+Each frequency represents literal replication. For {opt se}, {opt ci} or
+{opt leaveoutlevel(obs)}, expand the data first. {cmd:r(n_obs_input)},
 {cmd:r(n_obs_connected)} and {cmd:r(n_obs)} are the sums of the weights
 over their respective samples.{p_end}
 
@@ -82,10 +83,9 @@ with deterministic per-draw seeding on large ones.
 {pstd}
 The command shares the compiled xhdfe backend with the Python
 {cmd:xhdfe.akm.akm_kss} and R {cmd:xhdfe_akm_kss} front-ends and requires the
-{cmd:xhdfe.plugin} shipped with this version. It is a self-contained
-post-estimation-style command: it does not change any {helpb xhdfe}
-estimation path. To only build the leave-out sample without estimating, use
-{helpb xhdfeconnected}.
+{cmd:xhdfe.plugin} shipped with this version. It estimates the decomposition
+directly from the supplied data. Use {helpb xhdfeconnected} to prepare the
+leave-out sample alone.{p_end}
 
 {pstd}
 {cmd:xhdfe} is, by design, primarily a high-performance replica of
@@ -94,8 +94,8 @@ Python toolkit for two-way worker-firm models) and the related AKM literature
 it adopts {it:only} what adds value inside that reghdfe universe -- this
 leave-out decomposition, the connected set and the Gelbach companion -- rather
 than reproducing pytwoway's broader structural models (CRE, BLM). The layer is
-validated at machine precision against both {cmd:pytwoway} and Saggio's
-{cmd:LeaveOutTwoWay}, and interoperates with pytwoway (the Python front-end can
+validated on benchmark designs against both {cmd:pytwoway} and Saggio's
+{cmd:LeaveOutTwoWay} using matched conventions, and interoperates with pytwoway (the Python front-end can
 export the leave-out sample to the pytwoway / bipartitepandas format). When
 comparing against pytwoway directly, note two deliberate convention choices
 (both follow the canonical {cmd:LeaveOutTwoWay}): the stayer variance rule
@@ -154,8 +154,9 @@ prints this reason immediately as a warning and retains the same text in
 {cmd:r(notes)} for programmatic use.
 
 {phang}{opt noprune} skips the leave-out connected-set computation; use only
-when the estimation sample is already leave-out connected (for example after
-{helpb xhdfeconnected}).
+when the estimation sample is already leave-out connected. When preparing
+it with {helpb xhdfeconnected}, apply the same qualifiers, weights and
+missing-value restrictions on the outcome and controls.
 
 {dlgtab:Leverages}
 
@@ -257,14 +258,14 @@ binned default. Intended for small/medium-sample sensitivity analysis
 
 {dlgtab:Solver / technical}
 
-{phang}{opt gpu} solves the two-way linear systems on the CUDA backend when the
-plugin was built with CUDA support; require {cmd:r(gpu_used)}==1 and
-{cmd:r(gpu_status)}=={cmd:"used"}. The CPU path is the numerical reference.
+{phang}{opt gpu} requests the CUDA backend for the two-way linear systems.
+Check for {cmd:r(gpu_used)=1} and {cmd:r(gpu_status)} equal to {cmd:used}
+to confirm actual CUDA use. The CPU path is the numerical reference.
 With {opt controls()}, the FWL absorber reports separate {cmd:r(fwl_gpu_*)}
 diagnostics and deliberately uses the certified CPU reference path
 ({cmd:r(fwl_gpu_status)}=={cmd:"cpu_reference"}). This prevents a CUDA
 or CPU update-norm trigger on an ill-conditioned worker-firm graph from being
-mistaken for forward-accurate residualization. The reference FWL uses MLSMR
+mistaken for forward-accurate residualisation. The reference FWL uses MLSMR
 and a strict residual certificate without relaxing {opt fwltol()}; the two-way
 solver remains independently eligible for real CUDA execution.
 
@@ -358,7 +359,8 @@ precision certificate{p_end}
 {synopt:{cmd:r(jla_draws)} {cmd:r(seed)}}JLA draws and seed actually used{p_end}
 {synopt:{cmd:r(solver_iterations)} {cmd:r(converged)}}solver diagnostics{p_end}
 {synopt:{cmd:r(gpu_requested)} {cmd:r(gpu_used)}}two-way-solver CUDA request and actual use{p_end}
-{synopt:{cmd:r(gpu_status_code)} {cmd:r(gpu_backend)} {cmd:r(gpu_status)}}two-way-solver backend diagnostics{p_end}
+{synopt:{cmd:r(gpu_status_code)} {cmd:r(gpu_backend)} {cmd:r(gpu_status)}}two-way solver status:
+0 {cmd:not_requested}, 1 {cmd:used}, 2 {cmd:unavailable}, or 6 {cmd:not_applicable}{p_end}
 
 {p2col 5 26 30 2: With {opt se} (component {it:C} in {cmd:var_psi}, {cmd:cov}, {cmd:var_alpha})}{p_end}
 {synopt:{cmd:r(se_}{it:C}{cmd:)}}standard error accompanying {cmd:r(theta_}{it:C}{cmd:)}{p_end}
@@ -403,7 +405,7 @@ An infinite index is missing in Stata, with the flag set to one.{p_end}
 
 {pstd}Compute AKM/KSS components and save effects on the public project simulation.{p_end}
 {phang2}{cmd:. use "https://raw.githubusercontent.com/reisportela/xhdfe-xfe/main/data/felsdvsimul.dta", clear}{p_end}
-{phang2}{cmd:. xhdfeconnected i j, generate(in_connected)}{p_end}
+{phang2}{cmd:. xhdfeconnected i j if !missing(y), generate(in_connected)}{p_end}
 {phang2}{cmd:. xhdfeakm y if in_connected == 1, worker(i) firm(j) noprune}
 {cmd:leverages(exact) sigmacentering(personyear) generate(akm)}{p_end}
 {phang2}{cmd:. display r(kss_var_psi), r(kss_corr)}{p_end}

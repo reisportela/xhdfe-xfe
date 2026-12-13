@@ -52,7 +52,7 @@ _witness = None
 _CHUNK = 131_072
 _HERE = Path(__file__).resolve().parent
 _STATA_DIR = globals().get("_RGPU_STATA_DIR", _HERE)
-_VERSION = "2.41.0.20261208"
+_VERSION = "2.42.0.20261213"
 
 
 def _module(name, origin, stata_dir=None):
@@ -624,6 +624,10 @@ def _estimate():
                     guard_bytes = min(16, bytes_stored)
 
             extra = dict(rgpu_fit_seconds=fit_seconds,
+                         rgpu_geometry_configured=snapshot.geometry_cache is not None,
+                         rgpu_tolerance=float(Macro.getLocal("tolerance")),
+                         rgpu_max_iter=int(Macro.getLocal("maxiter")),
+                         rgpu_sample_compare_limit=int(Macro.getLocal("rgpu_compare_threads")),
                          rgpu_sample_seconds=compare_seconds + qualifier_seconds + mask_seconds + write_seconds,
                          rgpu_sample_compare_seconds=compare_seconds, rgpu_sample_compare_readers=compare_readers,
                          rgpu_sample_mask_seconds=mask_seconds,

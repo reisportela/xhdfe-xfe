@@ -1,4 +1,4 @@
-*! version 1.14.9 08dec2026
+*! version 1.14.10 13dec2026
 program define xfepout, eclass sortpreserve
     version 16.0
 
@@ -937,11 +937,12 @@ program define xfepout, eclass sortpreserve
     else if (`gpu_status_code' == 3) local gpu_status "gpu_absorption_not_converged"
     else if (`gpu_status_code' == 4) local gpu_status "gpu_backend_failed"
     else if (`gpu_status_code' == 5) local gpu_status "cpu_cache_or_profile_result"
+    else if (`gpu_status_code' == 9) local gpu_status "cpu_restart_after_cuda"
 
     // When the user explicitly requests a GPU backend, do not silently accept
     // CPU results. This catches stale plugin loads, unavailable GPU runtimes,
     // non-converged GPU absorption, and CPU cache/profile reuse.
-    if ("`gpu_backend'" != "" & "`gpu_backend'" != "cpu" & scalar(`sGpuUsed') < 0.5) {
+    if ("`gpu_backend'" != "" & "`gpu_backend'" != "cpu" & scalar(`sGpuUsed') < 0.5 & `gpu_status_code' != 9) {
         local gpu_backend_disp = upper("`gpu_backend'")
         if ("`gpu_status'" == "backend_unavailable") {
             di as err "xfepout: requested gpubackend(`gpu_backend'), but `gpu_backend_disp' was not available at runtime"
@@ -1080,12 +1081,25 @@ program define xfepout, eclass sortpreserve
     local cuda_tail "none"
     if (scalar(`sCudaTail') == 1) local cuda_tail "device-lsmr"
     else if (scalar(`sCudaTail') == 2) local cuda_tail "host-mlsmr"
+    else if (scalar(`sCudaTail') == 3) local cuda_tail "host-mlsmr-restart"
     ereturn local cuda_tail "`cuda_tail'"
+    if ("`cuda_tail'" == "host-mlsmr") ereturn local cuda_tail_source cuda_sweeps
+    else if ("`cuda_tail'" == "host-mlsmr-restart") ereturn local cuda_tail_source original_data
     ereturn local gpu_status "`gpu_status'"
     if ("`gpu_backend'" != "") {
         ereturn local gpu_backend_requested "`gpu_backend'"
         if (e(gpu_used) > 0.5) ereturn local gpu_backend "`gpu_backend'"
         else ereturn local gpu_backend "cpu"
+    }
+    else if (`gpu_status_code' == 9) {
+        ereturn local gpu_backend_requested "cuda"
+        ereturn local gpu_backend "cpu"
+    }
+    if (`gpu_status_code' == 9) {
+        di as txt "Note: CPU MLSMR restarted absorption from the original data after the CUDA attempt."
+    }
+    else if ("`cuda_tail'" == "host-mlsmr") {
+        di as txt "Note: CUDA sweeps contributed to absorption. CPU MLSMR completed the projection."
     }
     quietly _xfepout_package_version
     ereturn local version "`r(package_version)'"
@@ -1108,5 +1122,5 @@ end
 
 program define _xfepout_package_version, rclass
     version 16.0
-    return local package_version "1.14.9 08dec2026"
+    return local package_version "1.14.10 13dec2026"
 end

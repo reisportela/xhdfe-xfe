@@ -48,9 +48,10 @@ Selection happens on original component names before labels.
 }
 \examples{
 \dontrun{
+# Use fit from the Gelbach decomposition block in ?xhdfe_examples.
 specification <- xhdfe_gelbach_waterfall_data(
-  fit, focal = "target", keep = "human",
-  labels = c(human = "Human capital"), include_other = TRUE
+  fit, focal = "value", keep = "capital",
+  labels = c(capital = "Capital stock"), include_other = TRUE
 )
 }
 }

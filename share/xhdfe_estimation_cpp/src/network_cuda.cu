@@ -87,7 +87,7 @@ std::string load_libraries(MathLibraries &api) {
     std::string why;
     void *blas = open_library(kCublasLibrary, why);
     if (blas == nullptr)
-        return std::string("mixed network: cannot open ") + kCublasLibrary + ": " + why;
+        return std::string("cannot open ") + kCublasLibrary + ": " + why;
     void *sparse = open_library(kCusparseLibrary, why);
     if (sparse == nullptr) {
         // cuSPARSE needs nvJitLink of the same CUDA major, which a toolkit may
@@ -99,7 +99,7 @@ std::string load_libraries(MathLibraries &api) {
         if (open_library(jit.c_str(), ignored) != nullptr)
             sparse = open_library(kCusparseLibrary, ignored);
         if (sparse == nullptr)
-            return std::string("mixed network: cannot open ") + kCusparseLibrary + ": " + why;
+            return std::string("cannot open ") + kCusparseLibrary + ": " + why;
     }
     std::string missing_blas, missing_sparse;
     take(blas, "cublasCreate_v2", api.cublasCreate_v2, missing_blas);
@@ -117,22 +117,21 @@ std::string load_libraries(MathLibraries &api) {
     take(sparse, "cusparseSpMM_bufferSize", api.cusparseSpMM_bufferSize, missing_sparse);
     take(sparse, "cusparseSpMM", api.cusparseSpMM, missing_sparse);
     if (!missing_blas.empty())
-        return std::string("mixed network: ") + kCublasLibrary + " lacks " + missing_blas;
+        return std::string(kCublasLibrary) + " lacks required symbols " + missing_blas;
     if (!missing_sparse.empty())
-        return std::string("mixed network: ") + kCusparseLibrary + " lacks " + missing_sparse;
+        return std::string(kCusparseLibrary) + " lacks required symbols " + missing_sparse;
     return std::string();
 }
 
-// Resolved once per process under std::call_once; every later call, from any
-// thread, reads the same table or throws the same error as the first, the way
-// a failed cuBLAS call throws (check above).
+// Every call in this process reads the same table or throws the same loader
+// error. Errors from operations using the loaded libraries are distinct.
 const MathLibraries &math_libraries() {
     static std::once_flag once;
     static MathLibraries api;
     static std::string error;
     std::call_once(once, [] { error = load_libraries(api); });
     if (!error.empty())
-        throw std::runtime_error(error);
+        throw hdfe::detail::CudaSchurLibraryError(error);
     return api;
 }
 #else

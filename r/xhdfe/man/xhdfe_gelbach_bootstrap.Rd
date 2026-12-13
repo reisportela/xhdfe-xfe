@@ -42,7 +42,9 @@ never inferred from the VCE cluster.}
 
 \item{store_draws}{Store complete valid-replication draws.}
 
-\item{require_gpu_used}{Fail a requested-GPU replication on fallback.}
+\item{require_gpu_used}{Require \code{gpu = TRUE} and actual GPU use in
+the point fit and every counted replication. CPU use stops the point
+fit or invalidates the corresponding replication.}
 
 \item{share_tol}{Absolute denominator threshold for bootstrap shares.}
 
@@ -71,11 +73,22 @@ specification accounting, not causal mediation.
 }
 \examples{
 \dontrun{
-boot <- xhdfe_gelbach_bootstrap(
-  y, x1, x2_groups = list(job = job_controls),
-  common_fes = list(year = year), method = "cluster_pairs",
-  bootstrap_cluster = worker, reps = 499, seed = 42
+library(xhdfe)
+data <- utils::read.csv(paste0(
+  "https://raw.githubusercontent.com/statsmodels/statsmodels/main/",
+  "statsmodels/datasets/grunfeld/grunfeld.csv"
+))
+# The 39 replications illustrate the API.
+fit <- xhdfe_gelbach_bootstrap(
+  data$invest, data["value"],
+  x2_groups = list(capital = data["capital"]),
+  common_fes = list(year = data$year), fes = list(firm = data$firm),
+  method = "cluster_pairs", bootstrap_cluster = data$firm, reps = 39, seed = 42
 )
-boot$bootstrap$ledger
+cat(xhdfe_gelbach_etable(fit, panels = "levels", format = "markdown",
+                         interval = "bootstrap"))
 }
+}
+\seealso{
+\code{\link{xhdfe_examples}} for a public cluster-pairs example.
 }

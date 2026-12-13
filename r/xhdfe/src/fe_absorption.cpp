@@ -39,6 +39,7 @@
 #include <Eigen/IterativeLinearSolvers>
 
 #include "fe_absorption_cuda.hpp"
+#include "fit_optimisation_log.hpp"
 #include "group_refinement.hpp"
 #include "fe_absorption_metal.hpp"
 #include "hdfe/deterministic_parallel.hpp"
@@ -62,7 +63,11 @@
 namespace hdfe {
 namespace detail {
 
+namespace opt = optimisation;
+using OptFeature = opt::Feature;
+
 bool mlsmr_env_enabled(const char* name, bool default_value);
+bool mlsmr_env_enabled(const char* name, bool default_value, opt::Source* source, bool record = true);
 
 // Asks the kernel to back a large array with huge pages before its first
 // touch. Advice only: it changes no value and its failure is ignored.
@@ -71,6 +76,7 @@ inline void advise_huge_pages(void* data, std::size_t bytes) {
     constexpr std::size_t kHuge = std::size_t{1} << 21;
     constexpr std::size_t kPage = 4096;
     if (data == nullptr || bytes < 2U * kHuge) {
+        opt::gate(OptFeature::Huge, false, "small_buffer");
         return;
     }
     const std::uintptr_t begin =
@@ -78,12 +84,32 @@ inline void advise_huge_pages(void* data, std::size_t bytes) {
     const std::uintptr_t end =
         (reinterpret_cast<std::uintptr_t>(data) + bytes) & ~(kPage - 1U);
     if (end > begin) {
-        (void)::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_HUGEPAGE);
+        opt::start(OptFeature::Huge);
+        const int status = ::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_HUGEPAGE);
+        if (opt::current) {
+            auto& report = (*opt::current)[OptFeature::Huge];
+            if (status == 0) {
+                report.used = -1;
+                report.state(opt::Unverified, "advice_accepted_pages_unverified");
+            } else {
+                report.reject("advice_refused", opt::Baseline);
+            }
+        }
     }
 #else
     (void)data;
     (void)bytes;
+    opt::gate(OptFeature::Huge, false, "platform");
+    opt::state(OptFeature::Huge, opt::Unavailable, "platform", opt::Baseline);
 #endif
+}
+
+bool huge_page_policy() {
+    opt::Source source = opt::Builtin;
+    const bool value = mlsmr_env_enabled("XHDFE_HUGE_PAGES", false, &source);
+    opt::configure(OptFeature::Huge, value, source);
+    if (!value) opt::off(OptFeature::Huge);
+    return value;
 }
 
 bool& group_refinement_capture() {
@@ -101,11 +127,10 @@ GroupForwardWorkspace*& group_forward_workspace() {
 // anything else, or nothing, builds them on the team, with the indexer of today
 // field by field. Read once per process, here only.
 bool slope_team_indexers_enabled() {
-    static const bool on = [] {
-        const char* raw = std::getenv("XHDFE_SLOPE_TEAM_INDEXERS");
-        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
-    }();
-    return on;
+    const auto request = runtime_cached([] { return opt::exact_switch("XHDFE_SLOPE_TEAM_INDEXERS", true); });
+    opt::configure(OptFeature::SlopeIndex, request);
+    if (!request) opt::off(OptFeature::SlopeIndex);
+    return request;
 }
 namespace {
 
@@ -115,7 +140,18 @@ namespace {
 // MatrixXd. By default the absorber reads the caller's memory and still makes
 // its own working copy (result.y_tilde, result.X_tilde). Read once per process.
 bool absorb_input_copy_enabled() {
-    static const bool on = mlsmr_env_enabled("XHDFE_ABSORB_INPUT_COPY", false);
+    const auto on = runtime_cached([] {
+        opt::Source source = opt::Builtin;
+        const bool active = mlsmr_env_enabled("XHDFE_ABSORB_INPUT_COPY", false, &source);
+        return opt::Switch{active, source};
+    });
+    opt::configure(OptFeature::InputCopy, on);
+    opt::start(OptFeature::InputCopy);
+    if (!on) opt::accept(OptFeature::InputCopy);
+    else {
+        opt::state(OptFeature::InputCopy, opt::Off, "legacy_copy", opt::Baseline);
+        if (opt::current) (*opt::current)[OptFeature::InputCopy].effective = 0.0;
+    }
     return on;
 }
 
@@ -407,11 +443,20 @@ GpuBackend resolve_gpu_backend() {
     if (tls_gpu_backend_override_active) {
         return tls_gpu_backend_override;
     }
-    const char* env = std::getenv("XHDFE_GPU_BACKEND");
+    const char* env = runtime_value("XHDFE_GPU_BACKEND");
     if (env && *env) {
-        return parse_gpu_backend(env);
+        const auto requested = parse_gpu_backend(env);
+        if (opt::current && !(*opt::current)[OptFeature::Backend].request) {
+            opt::configure(OptFeature::Backend, static_cast<int>(requested),
+                           opt::setting_source("XHDFE_GPU_BACKEND", opt::Environment));
+        }
+        return requested;
     }
-    return parse_gpu_backend(HDFE_GPU_BACKEND_DEFAULT);
+    const auto requested = parse_gpu_backend(HDFE_GPU_BACKEND_DEFAULT);
+    if (opt::current && !(*opt::current)[OptFeature::Backend].request) {
+        opt::configure(OptFeature::Backend, static_cast<int>(requested), opt::Builtin);
+    }
+    return requested;
 }
 
 bool gpu_backend_requested(GpuBackend backend) {
@@ -428,11 +473,12 @@ bool strict_residual_tolerance_mode(const HdfeOptions& options) {
 // by less than tol, relatively). Off by default; the historical
 // change-of-norm trigger is unaffected when unset.
 bool honest_tol_trigger_enabled() {
-    static const bool enabled = []() {
-        const char* e = std::getenv("XHDFE_TOL_TRIGGER");
-        return e != nullptr && (e[0] == 'c' || e[0] == 'C' || e[0] == '1');
-    }();
-    return enabled;
+    const auto request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_TOL_TRIGGER");
+        const bool enabled = e != nullptr && (e[0] == 'c' || e[0] == 'C' || e[0] == '1');
+        return opt::Switch{enabled, enabled ? opt::Environment : opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_TOL_TRIGGER", request.value, request.source);
 }
 
 // The Irons-Tuck divergence safeguard (adaptive restart + CG hand-off) used to
@@ -454,11 +500,8 @@ bool honest_tol_trigger_enabled() {
 // Set XHDFE_ACCEL_GUARD_ALWAYS=0 to restore the honest_mode-only gating for
 // A/B on the same binary.
 bool accel_guard_always_enabled() {
-    static const bool enabled = []() {
-        const char* e = std::getenv("XHDFE_ACCEL_GUARD_ALWAYS");
-        return !(e != nullptr && e[0] == '0');
-    }();
-    return enabled;
+    const auto enabled = runtime_cached([] { return opt::leading_zero_switch("XHDFE_ACCEL_GUARD_ALWAYS"); });
+    return opt::env_tuning("XHDFE_ACCEL_GUARD_ALWAYS", enabled.value, enabled.source);
 }
 
 double effective_absorption_tolerance(const HdfeOptions& options) {
@@ -520,11 +563,10 @@ void mark_gpu_failure_fallback(AbsorptionResult& result,
 }
 
 bool savefe_profile_enabled() {
-    static const bool enabled = [] {
-        const char* raw = std::getenv("XHDFE_PROFILE_SAVEFE");
+    return runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_PROFILE_SAVEFE");
         return raw != nullptr && *raw != '\0' && *raw != '0';
-    }();
-    return enabled;
+    });
 }
 
 void savefe_profile_log(const std::string& msg) {
@@ -534,12 +576,18 @@ void savefe_profile_log(const std::string& msg) {
     std::cerr << "savefe_profile " << msg << '\n';
 }
 
+bool group_lsmr_trace_enabled() {
+    const char* value = runtime_value("XHDFE_GI_LSMR_TRACE");
+    if (!value) return false;
+    const auto source = opt::setting_source("XHDFE_GI_LSMR_TRACE", opt::Environment);
+    return source == opt::Environment || *value == '1';
+}
+
 bool cpu_profile_enabled() {
-    static const bool enabled = [] {
-        const char* raw = std::getenv("XHDFE_PROFILE_CPU");
+    return runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_PROFILE_CPU");
         return raw != nullptr && *raw != '\0' && *raw != '0';
-    }();
-    return enabled;
+    });
 }
 
 void cpu_profile_log_elapsed(
@@ -797,6 +845,7 @@ struct FeWorkspace {
     std::vector<Eigen::MatrixXd> x_tls_blocks;
     int tls_blocks_threads = 0;
     int tls_blocks_width = 0;
+    std::optional<opt::Switch> tls_column_block_policy;
 #endif
 
     FeWorkspace(int groups, int cols)
@@ -1190,7 +1239,8 @@ bool build_indexer_sparse_rank(const Eigen::VectorXi& raw_ids,
 // exact, so the indexer is the one of the serial build.
 FeIndexer build_indexer_team(const Eigen::VectorXi& raw_ids,
                              int threads,
-                             bool explicit_request = false) {
+                             bool explicit_request = false,
+                             int* observed_team = nullptr) {
     const int n = static_cast<int>(raw_ids.size());
     // Small inputs stay serial unless the team was asked for.
     constexpr int kTeamMinRows = 1048576;
@@ -1204,6 +1254,7 @@ FeIndexer build_indexer_team(const Eigen::VectorXi& raw_ids,
     std::vector<int> block_max(static_cast<std::size_t>(blocks), raw[0]);
 #pragma omp parallel for schedule(static) num_threads(threads)
     for (int block = 0; block < blocks; ++block) {
+        if (block == 0 && observed_team) *observed_team = std::min(blocks, omp_get_num_threads());
         const int first = deterministic_parallel_chunk_begin(n, block, blocks);
         const int last = deterministic_parallel_chunk_end(n, block, blocks);
         int low = raw[first];
@@ -1232,6 +1283,7 @@ FeIndexer build_indexer_team(const Eigen::VectorXi& raw_ids,
             return sparse;
         }
         sparse = build_indexer(raw_ids);
+        if (observed_team) *observed_team = 1;
         sparse_rank::profile_line("indexer", "serial", sparse_rank::serial_reason(), n,
                                   min_id, max_id, sparse.num_groups, 1, sparse_t0);
         return sparse;
@@ -1325,7 +1377,7 @@ FeIndexer build_indexer_team(const Eigen::VectorXi& raw_ids,
     return idx;
 }
 #else
-FeIndexer build_indexer_team(const Eigen::VectorXi& raw_ids, int, bool = false) {
+FeIndexer build_indexer_team(const Eigen::VectorXi& raw_ids, int, bool = false, int* = nullptr) {
     return build_indexer(raw_ids);
 }
 #endif
@@ -3274,9 +3326,12 @@ constexpr int kTlsColumnBlock = 8;
 // fewer than 16 columns keeps the full-width path.
 constexpr int kTlsColumnBlockMinCols = 2 * kTlsColumnBlock;
 
-bool tls_column_blocks_enabled() {
-    static const bool on = mlsmr_env_enabled("XHDFE_TLS_COLUMN_BLOCKS", true);
-    return on;
+opt::Switch tls_column_blocks_request() {
+    return runtime_cached([] {
+        opt::Source source = opt::Builtin;
+        const bool on = mlsmr_env_enabled("XHDFE_TLS_COLUMN_BLOCKS", true, &source);
+        return opt::Switch{on, source};
+    });
 }
 
 #if defined(_MSC_VER)
@@ -3744,8 +3799,17 @@ void demean_inplace(Eigen::VectorXd& y,
     // L3.1-A (A2, revision R1): from kTlsColumnBlockMinCols columns the per-thread
     // sums go by blocks of columns (accumulate_level_sums_column_blocks); otherwise,
     // and with XHDFE_TLS_COLUMN_BLOCKS=0, the full-width buffers of before.
-    const bool column_blocks =
-        cols >= kTlsColumnBlockMinCols && local_threads > 1 && tls_column_blocks_enabled();
+    const bool block_scope = cols >= kTlsColumnBlockMinCols && local_threads > 1;
+    if (block_scope && !workspace.tls_column_block_policy) {
+        workspace.tls_column_block_policy = tls_column_blocks_request();
+    }
+    const bool column_blocks = block_scope && workspace.tls_column_block_policy->value;
+    if (opt::current && block_scope && workspace.tls_blocks_threads == 0 &&
+        workspace.tls_threads == 0) {
+        opt::configure(OptFeature::TlsBlocks, *workspace.tls_column_block_policy);
+        if (column_blocks) opt::start(OptFeature::TlsBlocks);
+        else opt::off(OptFeature::TlsBlocks);
+    }
     if (!column_blocks) {
         workspace.prepare_tls(local_threads, cols);
     }
@@ -5036,10 +5100,8 @@ int cap_threads_by_fe_shape_gated(int requested,
                                   const std::vector<FeIndexer>& indexers) {
     const int capped = cap_threads_by_fe_shape(requested, n, indexers);
 #ifdef HDFE_USE_OPENMP
-    static const bool uncap_disabled = []() {
-        const char* e = std::getenv("XHDFE_UNCAP_LARGE_N");
-        return e != nullptr && e[0] == '0';
-    }();
+    const auto uncap = runtime_cached([] { return opt::leading_zero_switch("XHDFE_UNCAP_LARGE_N"); });
+    const bool uncap_disabled = !opt::env_tuning("XHDFE_UNCAP_LARGE_N", uncap.value, uncap.source);
     if (!uncap_disabled && n >= 4194304) {
         return std::max(capped, std::min(std::max(1, requested), omp_get_max_threads()));
     }
@@ -5073,10 +5135,14 @@ struct FusedSlopeWorkspace {
 };
 
 bool mixed_fuse_slopes_enabled() {
-    const char* e = std::getenv("XHDFE_MIXED_FUSE_SLOPES");
+    const char* e = runtime_value("XHDFE_MIXED_FUSE_SLOPES");
+    const auto source = e && *e ? opt::setting_source("XHDFE_MIXED_FUSE_SLOPES", opt::Environment) : opt::Builtin;
     if (e && *e && (*e == '0' || *e == 'n' || *e == 'N' || *e == 'f' || *e == 'F')) {
+        opt::configure(OptFeature::SlopeFuse, false, source);
+        opt::off(OptFeature::SlopeFuse);
         return false;
     }
+    opt::configure(OptFeature::SlopeFuse, true, source);
     return true;
 }
 
@@ -5670,36 +5736,40 @@ FeProfileStats profile_fe_from_weights(int num_groups,
 }
 
 double auto_reghdfe_cg_dominant_share_threshold() {
-    static const double threshold = []() {
-        const char* e = std::getenv("XHDFE_AUTO_CG_DOM_SHARE");
+    const auto threshold = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_AUTO_CG_DOM_SHARE");
         if (e != nullptr) {
             const double v = std::atof(e);
-            return v > 0.0 ? v : 0.0;
+            return std::pair{v > 0.0 ? v : 0.0, opt::Environment};
         }
-        return 0.37;
-    }();
-    return threshold;
+        return std::pair{0.37, opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_AUTO_CG_DOM_SHARE", threshold.first, threshold.second);
 }
 
 bool reghdfe_cg_env_disabled() {
-    const char* disabled = std::getenv("XHDFE_REGHDFE_CG");
+    const char* disabled = runtime_value("XHDFE_REGHDFE_CG");
+    const bool alias = disabled == nullptr;
     if (disabled == nullptr) {
-        disabled = std::getenv("XHDFE_REHDFE_CG");
+        disabled = runtime_value("XHDFE_REHDFE_CG");
     }
-    return disabled != nullptr && disabled[0] == '0';
+    const bool enabled = disabled == nullptr || disabled[0] != '0';
+    return !opt::env_tuning(alias && disabled ? "XHDFE_REHDFE_CG" : "XHDFE_REGHDFE_CG",
+                             enabled, disabled ? opt::Environment : opt::Builtin);
 }
 
 // ---- Schwarz adaptive auto-gate: env knobs + cheap MAP-difficulty probe ----
 bool schwarz_env_disabled() {
-    const char* e = std::getenv("XHDFE_SCHWARZ");
-    return e != nullptr && e[0] == '0';
+    const auto request = opt::leading_zero_switch("XHDFE_SCHWARZ");
+    return !opt::env_tuning("XHDFE_SCHWARZ", request.value, request.source);
 }
 int64_t schwarz_auto_nmin() {
-    static const int64_t v = []() {
-        const char* e = std::getenv("XHDFE_SCHWARZ_NMIN");
-        return e ? std::max<int64_t>(1, std::atoll(e)) : static_cast<int64_t>(750000);
-    }();
-    return v;
+    const auto request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_SCHWARZ_NMIN");
+        return std::pair{e ? std::max<int64_t>(1, std::atoll(e)) : static_cast<int64_t>(750000),
+                         e ? opt::Environment : opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_SCHWARZ_NMIN", request.first, request.second);
 }
 double schwarz_auto_mswitch() {
     // Threshold on the plain-Gauss-Seidel probe's projected iters-to-tol. The probe runs
@@ -5708,11 +5778,11 @@ double schwarz_auto_mswitch() {
     // pathological graphs (difficult_1m: probe proj~330000, MAP-accel 470 it) project this
     // high. 50000 cleanly separates "switch" (difficult_1m-class) from "MAP handles it"
     // (akm ~2400, ready ~6600) on the 19-dataset suite, avoiding regressions on the latter.
-    static const double v = []() {
-        const char* e = std::getenv("XHDFE_SCHWARZ_MSWITCH");
-        return e ? std::atof(e) : 50000.0;
-    }();
-    return v;
+    const auto request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_SCHWARZ_MSWITCH");
+        return std::pair{e ? std::atof(e) : 50000.0, e ? opt::Environment : opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_SCHWARZ_MSWITCH", request.first, request.second);
 }
 bool schwarz_diag_enabled() { return std::getenv("XHDFE_SCHWARZ_DIAG") != nullptr; }
 
@@ -5728,18 +5798,17 @@ bool schwarz_diag_enabled() { return std::getenv("XHDFE_SCHWARZ_DIAG") != nullpt
 // -> Schwarz/Jacobi-PCG (untouched); 4-way / n<nmin / weights / savefe / gpu
 // never reach the gate. Disable with XHDFE_MLSMR_AUTO_GATE=0.
 bool mlsmr_auto_gate_enabled() {
-    static const bool v = []() {
-        const char* e = std::getenv("XHDFE_MLSMR_AUTO_GATE");
-        return !(e != nullptr && e[0] == '0');
-    }();
-    return v;
+    const auto request = runtime_cached([] { return opt::leading_zero_switch("XHDFE_MLSMR_AUTO_GATE"); });
+    opt::configure(OptFeature::MlsmrGate, request);
+    if (!request) opt::off(OptFeature::MlsmrGate);
+    return opt::env_tuning("XHDFE_MLSMR_AUTO_GATE", request.value, request.source);
 }
 double mlsmr_auto_gate_min_proj() {
-    static const double v = []() {
-        const char* e = std::getenv("XHDFE_MLSMR_AUTO_MIN_PROJ");
-        return e ? std::atof(e) : 2000.0;
-    }();
-    return v;
+    const auto request = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_MLSMR_AUTO_MIN_PROJ");
+        return std::pair{e ? std::atof(e) : 2000.0, e ? opt::Environment : opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_MLSMR_AUTO_MIN_PROJ", request.first, request.second);
 }
 
 // Predict MAP difficulty WITHOUT touching the real iterate: run a few plain Gauss-Seidel
@@ -6372,19 +6441,19 @@ constexpr int kPackedMaxLanes = kPackedMaxCols + 1;
 // many regressors for the whole process (8 is the 2.30.1 route); other values
 // are ignored. XHDFE_PACKED=0 still turns the packed layout off.
 int packed_max_cols() {
-    static const int value = [] {
-        const char* raw = std::getenv("XHDFE_PACKED_MAX_COLS");
+    const auto request = runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_PACKED_MAX_COLS");
         if (raw == nullptr || *raw == '\0') {
-            return kPackedMaxCols;
+            return std::pair{kPackedMaxCols, opt::Builtin};
         }
         char* end = nullptr;
         const long long parsed = std::strtoll(raw, &end, 10);
         if (end == raw || *end != '\0' || parsed < 1 || parsed > kPackedMaxCols) {
-            return kPackedMaxCols;
+            return std::pair{kPackedMaxCols, opt::Builtin};
         }
-        return static_cast<int>(parsed);
-    }();
-    return value;
+        return std::pair{static_cast<int>(parsed), opt::Environment};
+    });
+    return opt::env_tuning("XHDFE_PACKED_MAX_COLS", request.first, request.second);
 }
 
 // Grouped gather/scatter. Random == true uses csr.obs_index (non-contiguous
@@ -7813,6 +7882,8 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
     if (options.absorption_method != AbsorptionMethod::Schwarz) {
         AbsorptionResult direct;
         if (weighted_two_by_two::try_cpu(y, X, fes, weights, options, direct)) {
+            opt::start(OptFeature::WeightedCells);
+            opt::accept(OptFeature::WeightedCells, 1);
             cpu_profile_log_elapsed("abs_total", absorb_total_t0);
             early_routing_trace_route_only("weighted_two_by_two");
             return direct;
@@ -7879,6 +7950,8 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
         if (additive_cell_projection::try_cpu(y,X,
                 {a.group_ids.data(),a.num_groups,a.num_levels_present},
                 {b.group_ids.data(),b.num_groups,b.num_levels_present},weights,options,direct)) {
+            opt::start(OptFeature::ExactCpu);
+            opt::accept(OptFeature::ExactCpu, 1);
             cpu_profile_log_elapsed("abs_total",absorb_total_t0);
             early_routing_trace_route_only("additive_cell");
             return direct;
@@ -7892,6 +7965,8 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
             views.push_back({idx.group_ids.data(), idx.num_groups, idx.num_levels_present});
         AbsorptionResult direct;
         if (weighted_two_by_two::try_cpu_indexed(y, X, views, weights, options, direct)) {
+            opt::start(OptFeature::WeightedCells);
+            opt::accept(OptFeature::WeightedCells, 2);
             cpu_profile_log_elapsed("abs_total", absorb_total_t0);
             early_routing_trace_route_only("weighted_two_by_two_indexed");
             return direct;
@@ -8036,10 +8111,11 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
             min_fe_occupancy = p.mean;
         }
     }
-    static const double accel_occ_threshold = []() {
-        const char* e = std::getenv("XHDFE_ACCEL_OCC");
-        return (e != nullptr) ? std::atof(e) : kAccelOccupancyThreshold;
-    }();
+    const auto accel_occ = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_ACCEL_OCC");
+        return std::pair{e ? std::atof(e) : kAccelOccupancyThreshold, e ? opt::Environment : opt::Builtin};
+    });
+    const double accel_occ_threshold = opt::env_tuning("XHDFE_ACCEL_OCC", accel_occ.first, accel_occ.second);
     const bool ill_conditioned_graph =
         indexers.size() >= 2 && min_fe_occupancy >= 0.0 &&
         min_fe_occupancy <= accel_occ_threshold;
@@ -8209,10 +8285,9 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
     int packed_polish_sweeps = 0;
     double packed_polish_final_max = 0.0;
     {
-        static const bool packed_disabled = []() {
-            const char* e = std::getenv("XHDFE_PACKED");
-            return e != nullptr && e[0] == '0';
-        }();
+        const auto packed_request = runtime_cached([] { return opt::leading_zero_switch("XHDFE_PACKED"); });
+        const bool packed_disabled = !packed_request.value;
+        opt::configure(OptFeature::Packed, packed_request);
         bool any_noncontig = false;
         for (const auto& idx : indexers) {
             if (!idx.groups_contiguous) {
@@ -8223,7 +8298,13 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
         const bool use_packed = use_accel && unit_weights && !options.retain_fixed_effects &&
                                 num_cols >= 1 && num_cols <= packed_max_cols() &&
                                 any_noncontig && !packed_disabled;
+        if (packed_disabled) opt::off(OptFeature::Packed);
+        else opt::gate(OptFeature::Packed, use_packed, !use_accel ? "acceleration_scope" :
+                       !unit_weights ? "weights" : options.retain_fixed_effects ? "savefe" :
+                       !any_noncontig ? "contiguous" : "design_columns");
         if (use_packed) {
+            opt::start(OptFeature::Packed);
+            opt::start(OptFeature::Acceleration);
             const int Sp = num_cols + 1;
             const std::size_t flat_size = static_cast<std::size_t>(n) * static_cast<std::size_t>(Sp);
             const int check_interval = std::max(1, options.convergence_check_interval);
@@ -8260,7 +8341,7 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
 
             // XHDFE_HUGE_PAGES=1 asks for huge pages behind the packed buffers
             // before their first touch (advice only; no value changes).
-            const bool packed_huge_pages = mlsmr_env_enabled("XHDFE_HUGE_PAGES", false);
+            const bool packed_huge_pages = huge_page_policy();
             auto packed_buffer = [&](Eigen::VectorXd& buffer) {
                 buffer.resize(static_cast<Eigen::Index>(flat_size));
                 if (packed_huge_pages) {
@@ -8293,8 +8374,10 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
             const bool packed_profile = cpu_profile_enabled();
             // XHDFE_PACKED_FUSED=0 keeps the two passes per dimension; a
             // buffer that fits in the caches keeps them anyway.
-            const bool packed_fused_enabled =
-                mlsmr_env_enabled("XHDFE_PACKED_FUSED", true);
+            opt::Source fused_source = opt::Builtin;
+            const bool packed_fused_enabled = mlsmr_env_enabled("XHDFE_PACKED_FUSED", true, &fused_source);
+            opt::configure(OptFeature::PackedFused, packed_fused_enabled, fused_source);
+            bool fused_applied = false;
             const bool packed_fused =
                 packed_fused_enabled && flat_size * sizeof(double) >= kPackedFusedMinBytes;
             if (packed_profile) {
@@ -8354,6 +8437,7 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                         pmode[dim] == 1 ? pcsr[dim]->obs_index.data() : nullptr,
                         pblocks[dim], groups, n, wsinv, means, ptls[dim], dth,
                         options.parallel_observer)) {
+                    fused_applied = true;
                     return;
                 }
                 if (pmode[dim] == 0) {
@@ -8399,6 +8483,7 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                     pblocks[dim], indexers[dim].num_groups, n,
                     workspaces[dim].weight_sums_inv.data(), pmeans[dim].data(),
                     ptls[dim], dth, options.parallel_observer);
+                fused_applied |= done;
                 if (done && packed_profile) {
                     packed_dim_seconds[dim] += std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - dim_t0).count();
@@ -8585,11 +8670,15 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
             // finish with the stable symmetric-operator CG instead of grinding
             // 10k-20k plain Gauss-Seidel sweeps. Set XHDFE_PACKED_CG_FALLBACK=0
             // to restore the plain-GS fallback (for A/B on the same binary).
-            static const bool packed_cg_fallback_enabled = []() {
-                const char* e = std::getenv("XHDFE_PACKED_CG_FALLBACK");
-                return !(e != nullptr && e[0] == '0');
-            }();
+            const auto packed_cg_request = runtime_cached([] {
+                return opt::leading_zero_switch("XHDFE_PACKED_CG_FALLBACK");
+            });
+            const bool packed_cg_fallback_enabled = opt::env_tuning("XHDFE_PACKED_CG_FALLBACK",
+                packed_cg_request.value, packed_cg_request.source);
+            opt::configure(OptFeature::CgHandoff, packed_cg_request);
+            if (!packed_cg_fallback_enabled) opt::off(OptFeature::CgHandoff);
             bool packed_accel_diverged = false;
+            int packed_handoff_reason = 0;
             bool packed_early_left = false;
             // The packed path's own group orders serve the certificate.
             for (std::size_t dim = 0; dim < indexers.size(); ++dim) {
@@ -8631,25 +8720,29 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                 // crosses it. Kept well below kAccelDivergeFactor so the hand-off
                 // happens early (small pre-bail cost) yet with ample margin over
                 // healthy numerical noise. Tunable via XHDFE_CG_BAIL_FACTOR.
-                static const double cg_bail_factor = []() {
-                    const char* e = std::getenv("XHDFE_CG_BAIL_FACTOR");
+                const auto cg_bail_request = runtime_cached([] {
+                    const char* e = runtime_value("XHDFE_CG_BAIL_FACTOR");
                     const double v = (e != nullptr) ? std::atof(e) : 1.5;
-                    return v > 1.0 ? v : 1.5;
-                }();
+                    return std::pair{v > 1.0 ? v : 1.5, (e != nullptr && v > 1.0) ? opt::Environment : opt::Builtin};
+                });
+                const double cg_bail_factor = opt::env_tuning("XHDFE_CG_BAIL_FACTOR",
+                    cg_bail_request.first, cg_bail_request.second);
                 // Iteration-cap hand-off: every well-conditioned dataset in the
                 // supported battery converges in well under this many honest-mode
                 // accelerated iterations (the slowest, workers, needs ~575); only
                 // a github-class ill-conditioned graph keeps grinding past it.
                 // Handing such a case to the stable symmetric-operator CG caps the
                 // wasted Irons-Tuck sweeps. Tunable via XHDFE_CG_ITER_CAP (0=off).
-                static const int cg_iter_cap = []() {
-                    const char* e = std::getenv("XHDFE_CG_ITER_CAP");
+                const auto cg_cap_request = runtime_cached([] {
+                    const char* e = runtime_value("XHDFE_CG_ITER_CAP");
                     if (e != nullptr) {
                         const int v = std::atoi(e);
-                        return v > 0 ? v : 0;
+                        return std::pair{v > 0 ? v : 0, opt::Environment};
                     }
-                    return 1000;
-                }();
+                    return std::pair{1000, opt::Builtin};
+                });
+                const int cg_iter_cap = opt::env_tuning("XHDFE_CG_ITER_CAP",
+                    cg_cap_request.first, cg_cap_request.second);
                 double best_resid = prev_norm;
                 bool accel_suspended = false;
                 int accel_restart_count = 0;
@@ -8752,6 +8845,7 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                                     // symmetric-operator CG instead of grinding
                                     // 10k-20k plain Gauss-Seidel sweeps.
                                     packed_accel_diverged = true;
+                                    packed_handoff_reason = 1;
                                     parallel_copy_vec(cur, gx, threads);
                                     iter_used = iter + 1;
                                     trace.handoff(iter + 1, "bail", ratio);
@@ -8781,6 +8875,7 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                         // Still grinding far past where any well-conditioned graph
                         // converges: hand the current post-sweep iterate to CG.
                         packed_accel_diverged = true;
+                        packed_handoff_reason = 2;
                         parallel_copy_vec(cur, gx, threads);
                         iter_used = iter + 1;
                         trace.handoff(iter + 1, "cap", max_ratio_seen);
@@ -8874,10 +8969,9 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                 // CG-02 slow-mode continuation (F1). Kill switch
                 // XHDFE_CG_SLOW_MODE_CONTINUE=0 restores the 2.30.1 rule (every
                 // step > tol at an energy-predicted stop breaks down).
-                const bool slow_mode_continue = []() {
-                    const char* e = std::getenv("XHDFE_CG_SLOW_MODE_CONTINUE");
-                    return !(e != nullptr && e[0] == '0');
-                }();
+                const auto slow_mode_request = opt::leading_zero_switch("XHDFE_CG_SLOW_MODE_CONTINUE");
+                const bool slow_mode_continue = opt::env_tuning("XHDFE_CG_SLOW_MODE_CONTINUE",
+                    slow_mode_request.value, slow_mode_request.source);
                 const double slow_mode_floor =
                     100.0 * std::numeric_limits<double>::epsilon();
                 std::vector<double> deferred_step(static_cast<std::size_t>(Sp), 0.0);
@@ -9166,6 +9260,8 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                 }
                 result.iterations = cg_iters > 0 ? cg_iters : options.max_iter;
                 result.cg_restart_required = !converged;
+                opt::tuning("cpu_cg_iterations", result.iterations, opt::Automatic);
+                opt::tuning("cg_slow_mode_deferrals", slow_mode_deferrals, opt::Automatic);
                 trace.cg_end(result.iterations, converged, cg_stage, options.max_iter,
                              [&](int i, int k) {
                                  return cur[static_cast<Eigen::Index>(i) * Sp + k];
@@ -9237,7 +9333,10 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                     }
                     trace.phase("cg", total_iters);
                     early.phase(false);
+                    opt::start(OptFeature::CgHandoff);
                     run_packed_cg(sweep_order);
+                    if (converged) opt::accept(OptFeature::CgHandoff, packed_handoff_reason);
+                    else opt::reject(OptFeature::CgHandoff, "cg_breakdown");
                 } else if (converged) {
                     result.iterations = total_iters;
                 }
@@ -9251,10 +9350,11 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
             // stop rule are identical to the SoA polish; only the memory
             // layout differs. Disable with XHDFE_PACKED_POLISH=0 to restore
             // the SoA polish behavior.
-            static const bool packed_polish_disabled = []() {
-                const char* e = std::getenv("XHDFE_PACKED_POLISH");
-                return e != nullptr && e[0] == '0';
-            }();
+            const auto packed_polish_request = runtime_cached([] { return opt::leading_zero_switch("XHDFE_PACKED_POLISH"); });
+            const bool packed_polish_disabled = !opt::env_tuning("XHDFE_PACKED_POLISH",
+                packed_polish_request.value, packed_polish_request.source);
+            opt::configure(OptFeature::PackedPolish, packed_polish_request);
+            if (packed_polish_disabled) opt::off(OptFeature::PackedPolish);
             // Keep every packed solve in the packed layout through the final
             // polish. Returning to the SoA kernels here would reintroduce
             // thread-count-dependent TLS partitioning after a deterministic
@@ -9305,6 +9405,18 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                 trace.polish(polish_done, final_max);
                 cpu_profile_log_elapsed("abs_polish_packed", packed_polish_t0);
             }
+            if (packed_polish_sweeps > 0) {
+                opt::start(OptFeature::PackedPolish);
+                if (converged) opt::accept(OptFeature::PackedPolish, packed_polish_sweeps);
+                else opt::reject(OptFeature::PackedPolish, "non_convergence");
+            }
+            if (!packed_fused_enabled) opt::off(OptFeature::PackedFused);
+            else if (!packed_fused) opt::gate(OptFeature::PackedFused, false, "small_buffers");
+            else if (fused_applied) {
+                opt::start(OptFeature::PackedFused);
+                if (converged) opt::accept(OptFeature::PackedFused);
+                else opt::reject(OptFeature::PackedFused, "non_convergence");
+            } else opt::gate(OptFeature::PackedFused, true);
             if (packed_profile) {
                 std::cerr << "cpu_profile label=abs_packed_order sweep=";
                 for (const std::size_t dim : sweep_order) {
@@ -9853,10 +9965,9 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
             // CG-02 slow-mode continuation (F1). Kill switch
             // XHDFE_CG_SLOW_MODE_CONTINUE=0 restores the 2.30.1 rule (every
             // step > tol at an energy-predicted stop breaks down).
-            const bool slow_mode_continue = []() {
-                const char* e = std::getenv("XHDFE_CG_SLOW_MODE_CONTINUE");
-                return !(e != nullptr && e[0] == '0');
-            }();
+            const auto slow_mode_request = opt::leading_zero_switch("XHDFE_CG_SLOW_MODE_CONTINUE");
+            const bool slow_mode_continue = opt::env_tuning("XHDFE_CG_SLOW_MODE_CONTINUE",
+                slow_mode_request.value, slow_mode_request.source);
             const double slow_mode_floor =
                 100.0 * std::numeric_limits<double>::epsilon();
             std::vector<double> deferred_step(static_cast<std::size_t>(ssr.size()), 0.0);
@@ -10129,6 +10240,8 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
             result.iterations = cg_iters > 0 ? cg_iters : options.max_iter;
             result.converged = cg_converged;
             result.cg_restart_required = !cg_converged;
+            opt::tuning("cpu_cg_iterations", result.iterations, opt::Automatic);
+            opt::tuning("cg_slow_mode_deferrals", slow_mode_deferrals, opt::Automatic);
             trace.cg_end(result.iterations, cg_converged, cg_stage, options.max_iter,
                          [&](int i, int k) {
                              return k == 0 ? result.y_tilde[i] : result.X_tilde(i, k - 1);
@@ -10154,6 +10267,7 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
         FeAlphaState* alpha_state = store_alphas ? &alpha_result : nullptr;
 
         if (use_accel) {
+            opt::start(OptFeature::Acceleration);
             trace.route("column_two_stage_accel");
             bool two_stage_early_left = false;
             const int iter_grand_acc = 4;
@@ -10571,6 +10685,19 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
             result.iterations = 1;
         }
     }
+    if (opt::current) {
+        if (packed_done && result.converged) opt::accept(OptFeature::Packed);
+        else if ((*opt::current)[OptFeature::Packed].attempts && use_accel) {
+            opt::reject(OptFeature::Packed, result.cg_restart_required ? "cg_breakdown" : "non_convergence");
+        }
+        if (use_accel && (*opt::current)[OptFeature::Acceleration].attempts) {
+            if (result.converged) opt::accept(OptFeature::Acceleration, 1);
+            else opt::reject(OptFeature::Acceleration, result.cg_restart_required ? "cg_breakdown" : "non_convergence");
+        } else opt::gate(OptFeature::Acceleration, false, "design");
+    }
+    if (opt::current && result.converged && (*opt::current)[OptFeature::TlsBlocks].attempts) {
+        opt::accept(OptFeature::TlsBlocks, kTlsColumnBlock);
+    }
 
     const auto polish_t0 = std::chrono::steady_clock::now();
     if (result.converged && !sweep_order.empty()) {
@@ -10693,6 +10820,10 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                       << " ms=" << profile_dim_ms[dim] << '\n';
         }
     }
+    if (use_symmetric && result.converged && result.iterations > 0) {
+        opt::start(OptFeature::Symmetric);
+        opt::accept(OptFeature::Symmetric);
+    }
     return result;
 }
 
@@ -10704,10 +10835,9 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
 static bool cuda_slope_cg_accept_on(const HdfeOptions& options) {
     if (options.cuda_slope_cg_accept == ReducedPcgRequest::On) return true;
     if (options.cuda_slope_cg_accept == ReducedPcgRequest::Off) return false;
-    static const bool on = [] {
-        const char* e = std::getenv("XHDFE_CUDA_SLOPE_CG_ACCEPT");
-        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
-    }();
+    const auto on = runtime_cached([] { return opt::exact_switch("XHDFE_CUDA_SLOPE_CG_ACCEPT", true); });
+    opt::inherited(OptFeature::SlopeCg, on);
+    if (!on) opt::off(OptFeature::SlopeCg);
     return on;
 }
 
@@ -10769,10 +10899,19 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
             throw std::runtime_error("Each fixed-effect vector must match the length of y");
         }
 #ifdef HDFE_USE_OPENMP
+        int observed_team = 1;
         indexers.push_back(indexer_threads > 1
                                ? build_indexer_team(raw, indexer_threads,
-                                                    options.num_threads_explicit)
+                                                    options.num_threads_explicit,
+                                                    opt::current ? &observed_team : nullptr)
                                : build_indexer(raw));
+        if (indexer_threads > 1) {
+            opt::start(OptFeature::SlopeIndex);
+            if (observed_team > 1) opt::accept(OptFeature::SlopeIndex, observed_team);
+            else opt::reject(OptFeature::SlopeIndex, "serial_indexer", opt::Serial);
+        } else if (opt::current && (*opt::current)[OptFeature::SlopeIndex].request != 0.0) {
+            opt::gate(OptFeature::SlopeIndex, false, "team_or_size");
+        }
 #else
         indexers.push_back(build_indexer(raw));
 #endif
@@ -11030,6 +11169,8 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
     // remaining member positions are skipped.
     std::vector<uint8_t> sweep_skip(indexers.size(), 0);
     if (!fused_units.empty()) {
+        opt::start(OptFeature::SlopeFuse);
+        opt::accept(OptFeature::SlopeFuse, fused_units.size());
         std::vector<uint8_t> unit_seen(fused_units.size(), 0);
         for (const std::size_t dim : sweep_order) {
             const int fu = fused_unit_of[dim];
@@ -11383,6 +11524,10 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
     } else if (result.iterations == 0) {
         result.iterations = 1;
     }
+    if (use_symmetric && result.converged && result.iterations > 0) {
+        opt::start(OptFeature::Symmetric);
+        opt::accept(OptFeature::Symmetric);
+    }
 
     if (result.converged && !sweep_order.empty()) {
         constexpr int kPolishSweeps = 3;
@@ -11618,10 +11763,12 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
         const bool cg_accept = adaptive_eligible && !explicit_refinement && weights == nullptr &&
                                options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
                                cuda_slope_cg_accept_on(options);
+        if (cg_accept) opt::gate(OptFeature::SlopeCg, true);
         // The rule first requires budget left after all the work done so far: the counted iterations before this
         // stage, the ledger (what `iterations` leaves out, this attempt's sweeps included) and this attempt's counted
         // CG iterations. Otherwise it declines and 2.38.0's budget guard decides (Astra round 02, 2dec2026).
         const std::function<bool(AbsorptionResult&)> stage_accept = [&](AbsorptionResult& candidate) {
+            opt::start(OptFeature::SlopeCg);
             const long long work = static_cast<long long>(cumulative_iterations) + slope_work_ledger +
                                    std::max(0, candidate.iterations);
             const bool budget_left = work < static_cast<long long>(options.max_iter);
@@ -11648,6 +11795,8 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
                              budget_left ? (slope_target_met(candidate) ? 1 : 0) : -1,
                              !budget_left ? "restart-budget" : (accept ? "accept-cg-iterate" : "restart"));
             }
+            if (accept) opt::accept(OptFeature::SlopeCg);
+            else opt::reject(OptFeature::SlopeCg, budget_left ? "certificate_or_slope_target" : "budget");
             return accept;
         };
         for (const double stage_tolerance : stage_tolerances) {
@@ -11841,19 +11990,22 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
                     // if PCG stalls (genuine high-mobility AKM-type graphs, e.g. difficult
                     // 3-way) it returns not-converged and we fall back to Schwarz after only
                     // ~probe wasted iterations. Disable with XHDFE_GATE_KRYLOV=0.
-                    static const bool krylov_gate_disabled = []() {
-                        const char* e = std::getenv("XHDFE_GATE_KRYLOV");
-                        return e != nullptr && e[0] == '0';
-                    }();
-                    static const int krylov_probe = []() {
-                        const char* e = std::getenv("XHDFE_KRYLOV_PROBE");
+                    const auto krylov_gate_request = runtime_cached([] { return opt::leading_zero_switch("XHDFE_GATE_KRYLOV"); });
+                    const bool krylov_gate_disabled = !opt::env_tuning("XHDFE_GATE_KRYLOV",
+                        krylov_gate_request.value, krylov_gate_request.source);
+                    opt::configure(OptFeature::KrylovGate, krylov_gate_request);
+                    if (krylov_gate_disabled) opt::off(OptFeature::KrylovGate);
+                    const auto krylov_probe_policy = runtime_cached([] {
+                        const char* e = runtime_value("XHDFE_KRYLOV_PROBE");
                         const int v = e ? std::atoi(e) : 32;
-                        return v > 0 ? v : 32;
-                    }();
+                        return std::pair{v > 0 ? v : 32, e && v > 0 ? opt::Environment : opt::Builtin};
+                    });
                     if (!krylov_gate_disabled) {
+                        opt::start(OptFeature::KrylovGate);
                         HdfeOptions ok = options;
                         ok.use_krylov = true;
-                        ok.krylov_probe_iters = krylov_probe;
+                        ok.krylov_probe_iters = opt::env_tuning("XHDFE_KRYLOV_PROBE",
+                            krylov_probe_policy.first, krylov_probe_policy.second);
                         AbsorptionResult kr =
                             absorb_fixed_effects_krylov(y, X, fes, weights, ok);
                         if (kr.converged) {
@@ -11862,8 +12014,12 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
                                     "[schwarz-gate] -> JACOBI-PCG (probe ok, it=%d)\n",
                                     kr.iterations);
                             }
-                            return certified(std::move(kr));
-                        }
+                            auto result = certified(std::move(kr));
+                            if (result.converged && result.precision_certified)
+                                opt::accept(OptFeature::KrylovGate, result.iterations);
+                            else opt::reject(OptFeature::KrylovGate, "certificate");
+                            return result;
+                        } else opt::reject(OptFeature::KrylovGate, "probe_iteration_limit");
                     }
                     // Jacobi-PCG bailed: a genuine high-mobility AKM/difficult
                     // 3-way graph. On exactly this band the matrix-free MLSMR
@@ -11878,11 +12034,13 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
                     // Jacobi-PCG already failed, so PCG's simple-DGP wins (which
                     // return above) are untouched. Falls through to Schwarz if
                     // MLSMR does not converge. Kill with XHDFE_GATE_MLSMR_ON_PCG_BAIL=0.
-                    static const bool mlsmr_on_pcg_bail_disabled = []() {
-                        const char* e = std::getenv("XHDFE_GATE_MLSMR_ON_PCG_BAIL");
-                        return e != nullptr && e[0] == '0';
-                    }();
+                    const auto pcg_bail_request = runtime_cached([] {
+                        return opt::leading_zero_switch("XHDFE_GATE_MLSMR_ON_PCG_BAIL");
+                    });
+                    const bool mlsmr_on_pcg_bail_disabled = !opt::env_tuning("XHDFE_GATE_MLSMR_ON_PCG_BAIL",
+                        pcg_bail_request.value, pcg_bail_request.source);
                     if (mlsmr_auto_gate_enabled() && !mlsmr_on_pcg_bail_disabled) {
+                        opt::start(OptFeature::MlsmrGate);
                         HdfeOptions mo = options;
                         mo.absorption_method = AbsorptionMethod::Mlsmr;
                         AbsorptionResult mr =
@@ -11894,11 +12052,23 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
                                     "[schwarz-gate] -> MLSMR (PCG-bail, proj=%.0f, it=%d)\n",
                                     proj, mr.iterations);
                             }
-                            return certified(std::move(mr));
-                        }
+                            auto result = certified(std::move(mr));
+                            if (result.converged && result.precision_certified)
+                                opt::accept(OptFeature::MlsmrGate, result.iterations);
+                            else opt::reject(OptFeature::MlsmrGate, "certificate");
+                            if (opt::current && (*opt::current)[OptFeature::KrylovGate].rejected)
+                                (*opt::current)[OptFeature::KrylovGate].fallback = opt::Mlsmr;
+                            return result;
+                        } else opt::reject(OptFeature::MlsmrGate, "non_convergence");
                     }
                     HdfeOptions o2 = options;
                     o2.absorption_method = AbsorptionMethod::Schwarz;
+                    if (opt::current) {
+                        if ((*opt::current)[OptFeature::KrylovGate].rejected)
+                            (*opt::current)[OptFeature::KrylovGate].fallback = opt::Baseline;
+                        if ((*opt::current)[OptFeature::MlsmrGate].rejected)
+                            (*opt::current)[OptFeature::MlsmrGate].fallback = opt::Baseline;
+                    }
                     // No temporary copy of y and X at this call unless
                     // XHDFE_ABSORB_INPUT_COPY=1 (the copies it always made before).
                     return certified(absorb_input_copy_enabled()
@@ -12364,6 +12534,7 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
         relaxation = 2.0 / (static_cast<double>(indexers.size()) + 1.0);
     }
     relaxation = std::min(relaxation, 1.0);
+    opt::start(OptFeature::Jacobi);
 
 	const int check_interval = 1;
 	double prev_norm = combined_norm(result.y_tilde, result.X_tilde);
@@ -12410,6 +12581,8 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
     }
 
     result.converged = converged;
+    if (converged) opt::accept(OptFeature::Jacobi, relaxation);
+    else opt::reject(OptFeature::Jacobi, "non_convergence");
     if (!converged) {
         result.iterations = options.max_iter;
     } else if (result.iterations == 0) {
@@ -12900,8 +13073,11 @@ AbsorptionResult absorb_group_individual_lsmr_cpu(
 
     Eigen::VectorXd scaled_coefficients(total_fe);
     // Experimental: share the team across operator segments without changing sums.
+    opt::Source fuse_source = opt::Builtin;
     const bool fuse_operator_regions =
-        mlsmr_env_enabled("XHDFE_GI_FUSE_OPERATOR_REGIONS", false);
+        mlsmr_env_enabled("XHDFE_GI_FUSE_OPERATOR_REGIONS", false, &fuse_source);
+    opt::configure(OptFeature::GroupFuse, fuse_operator_regions, fuse_source);
+    if (!fuse_operator_regions) opt::off(OptFeature::GroupFuse);
     auto apply_A = [&](const Eigen::VectorXd& beta, Eigen::VectorXd& out) {
         if (fuse_operator_regions) {
             out.resize(n);
@@ -13421,7 +13597,7 @@ AbsorptionResult absorb_group_individual_lsmr_cpu(
             std::max(result.krylov_max_condition_times_backward_error,
                      hdfe::detail::ieee_finite(last_test2) ? condition * last_test2
                                                           : condition);
-        if (std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr) {
+        if (group_lsmr_trace_enabled()) {
             std::fprintf(stderr,
                          "gi_lsmr_cpu_rhs tol=%.3e iterations=%d converged=%d "
                          "test2=%.3e condition=%.3e forward_bound=%.3e "
@@ -13558,7 +13734,7 @@ AbsorptionResult absorb_group_individual_lsmr_cpu(
     // mode (100 x the dual tolerance, at least 1e-8) leaves the projection
     // within the contract; strict-residual refines to the limit of its
     // maximum-FE-mean gate.
-    const bool trace_refine = std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr;
+    const bool trace_refine = group_lsmr_trace_enabled();
     const bool refine_mode =
         options.tolerance_mode != ToleranceMode::XhdfeFast;
     if (all_converged && refine_mode && standard_fes != nullptr) {
@@ -13669,6 +13845,11 @@ AbsorptionResult absorb_group_individual_lsmr_cpu(
     result.iterations = max_iterations;
     result.converged = all_converged;
     result.precision_certified = false;
+    if (fuse_operator_regions && result.iterations > 0) {
+        opt::start(OptFeature::GroupFuse);
+        if (result.converged) opt::accept(OptFeature::GroupFuse);
+        else opt::reject(OptFeature::GroupFuse, "non_convergence");
+    }
     return result;
 }
 
@@ -13848,7 +14029,7 @@ bool absorb_group_individual_direct_cpu(
     bool screen_only) {
     (void)options;
     ambiguous_message.clear();
-    const bool trace = std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr;
+    const bool trace = group_lsmr_trace_enabled();
     const int n = static_cast<int>(y.size());
     const int dims = static_cast<int>(indexers.size());
     if (n <= 0 || gi.num_groups != n) return false;
@@ -14205,7 +14386,7 @@ void adjudicate_group_direct_ambiguity(
     const std::string& detail) {
     const GroupForwardCheck forward = certify_group_forward_space(
         y, X, standard_fes, gi, weights, options, projection);
-    if (std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr) {
+    if (group_lsmr_trace_enabled()) {
         std::fprintf(stderr,
                      "gi_direct_ambiguity eligible=%d passed=%d ratio=%.3e limit=%.3e "
                      "unavailable=%s\n",
@@ -14274,7 +14455,7 @@ double group_constant_projection_residual_rel(
     probe.tol = group_individual_absorption_tolerance(options);
     AbsorptionResult result;
     std::string ambiguous;
-    const char* direct_switch = std::getenv("XHDFE_GI_DIRECT");
+    const char* direct_switch = runtime_value("XHDFE_GI_DIRECT");
     if (!(direct_switch && direct_switch[0] == '0') &&
         absorb_group_individual_direct_cpu(ones, no_columns, indexers, gi, weights, probe,
                                            result, ambiguous, false) &&
@@ -14481,7 +14662,7 @@ AbsorptionResult absorb_fixed_effects_group_individual(const Eigen::VectorXd& y,
             candidate = std::move(correction);
             const bool accepted = certify_group_individual_candidate(
                 y, X, standard_fes, gi, weights, options, candidate);
-            if (std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr) {
+            if (group_lsmr_trace_enabled()) {
                 std::fprintf(stderr,
                              "gi_strict_refinement stage=%d internal_tol=%.3e "
                              "iterations=%d accepted=%d gpu=%d keep_X=%d\n",
@@ -14564,7 +14745,7 @@ AbsorptionResult absorb_fixed_effects_group_individual(const Eigen::VectorXd& y,
         AbsorptionResult direct_reference;
         bool direct_reference_ok = false;
         {
-            const char* direct_switch = std::getenv("XHDFE_GI_DIRECT");
+            const char* direct_switch = runtime_value("XHDFE_GI_DIRECT");
             if (!(direct_switch && direct_switch[0] == '0')) {
                 std::string ambiguous;
                 direct_reference_ok = absorb_group_individual_direct_cpu(
@@ -14623,7 +14804,7 @@ AbsorptionResult absorb_fixed_effects_group_individual(const Eigen::VectorXd& y,
             retry_options.tol = std::min(
                 group_individual_absorption_tolerance(gpu_opts), retry_options.tol);
             retry_options.max_iter = options.max_iter - result.iterations;
-            if (std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr) {
+            if (group_lsmr_trace_enabled()) {
                 std::fprintf(stderr,
                              "gi_lsmr_retry first_tol=%.3e retry_tol=%.3e\n",
                              group_individual_absorption_tolerance(gpu_opts),
@@ -14702,7 +14883,7 @@ AbsorptionResult absorb_fixed_effects_group_individual(const Eigen::VectorXd& y,
                     // diagnostics, but charge all continuation work to budget.
                     result.iterations = correction.iterations;
                 }
-                if (std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr) {
+                if (group_lsmr_trace_enabled()) {
                     std::fprintf(stderr,
                         "gi_strict_residual_continuation added_iterations=%d "
                         "tol=%.3e accepted=%d\n", added_iterations,
@@ -14725,12 +14906,19 @@ AbsorptionResult absorb_fixed_effects_group_individual(const Eigen::VectorXd& y,
         // carries into the coefficients. Well-conditioned designs deviate by
         // the CUDA reproducibility floor (~1e-8) and are unaffected.
         // XHDFE_GI_CUDA_REFERENCE=0 disables the certificate (diagnostics only).
-        const char* reference_switch = std::getenv("XHDFE_GI_CUDA_REFERENCE");
+        const char* reference_switch = runtime_value("XHDFE_GI_CUDA_REFERENCE");
+        const bool reference_requested = !(reference_switch && reference_switch[0] == '0');
+        opt::configure(OptFeature::GroupCudaRef, reference_requested,
+                       reference_switch && *reference_switch ?
+                           opt::setting_source("XHDFE_GI_CUDA_REFERENCE", opt::Environment) : opt::Builtin);
+        if (!reference_requested) opt::off(OptFeature::GroupCudaRef);
+        else opt::gate(OptFeature::GroupCudaRef, certified && direct_reference_ok, "reference_unavailable");
         if (certified && direct_reference_ok &&
-            !(reference_switch && reference_switch[0] == '0') &&
+            reference_requested &&
             direct_reference.y_tilde.size() == n &&
             direct_reference.X_tilde.rows() == n &&
             direct_reference.X_tilde.cols() == X.cols()) {
+            opt::start(OptFeature::GroupCudaRef);
             const double limit = 10.0 * group_forward_tolerance(options);
             constexpr double kAbsorbedTol = 1e-9;  // kFeCollinearTol of the estimator
             struct Deviation {
@@ -14777,7 +14965,7 @@ AbsorptionResult absorb_fixed_effects_group_individual(const Eigen::VectorXd& y,
                     worst_rhs = column;
                 }
             }
-            if (std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr) {
+            if (group_lsmr_trace_enabled()) {
                 std::fprintf(stderr,
                              "gi_cuda_direct_reference deviation=%.3e limit=%.3e rhs=%d "
                              "omission_mismatch=%d\n",
@@ -14805,6 +14993,7 @@ AbsorptionResult absorb_fixed_effects_group_individual(const Eigen::VectorXd& y,
                            "No estimates returned.";
                 throw std::runtime_error(message.str());
             }
+            opt::accept(OptFeature::GroupCudaRef);
         }
         if (certified) {
             result.gpu_used = true;
@@ -14837,13 +15026,15 @@ AbsorptionResult absorb_fixed_effects_group_individual(const Eigen::VectorXd& y,
         // absorb_group_individual_direct_cpu). The certificate still judges
         // the result; a failure falls through to the Krylov route.
         // XHDFE_GI_DIRECT=0 disables the direct route (A/B and diagnostics only).
-        const char* direct_switch = std::getenv("XHDFE_GI_DIRECT");
-        if (!(direct_switch && direct_switch[0] == '0')) {
+        const auto direct_request = opt::leading_zero_switch("XHDFE_GI_DIRECT");
+        opt::configure(OptFeature::GroupDirect, direct_request);
+        if (direct_request) {
             AbsorptionResult direct;
             std::string ambiguous;
             if (absorb_group_individual_direct_cpu(y, X, indexers, gi, weights,
                                                    primary_options, direct, ambiguous,
                                                    false)) {
+                opt::start(OptFeature::GroupDirect);
                 if (!ambiguous.empty()) {
                     // FP64-ambiguous design: refuse only when the data depend
                     // on the unresolved direction(s).
@@ -14852,7 +15043,7 @@ AbsorptionResult absorb_fixed_effects_group_individual(const Eigen::VectorXd& y,
                 }
                 const bool certified = certify_group_individual_candidate(
                     y, X, standard_fes, gi, weights, options, direct);
-                if (std::getenv("XHDFE_GI_LSMR_TRACE") != nullptr) {
+                if (group_lsmr_trace_enabled()) {
                     std::fprintf(stderr,
                                  "gi_direct_certificate certified=%d abs_residual_rel=%.3e "
                                  "worst_fe=%d worst_moment=%d\n",
@@ -14861,10 +15052,12 @@ AbsorptionResult absorb_fixed_effects_group_individual(const Eigen::VectorXd& y,
                                  direct.slope_certificate_worst_moment);
                 }
                 if (certified) {
+                    opt::accept(OptFeature::GroupDirect);
                     return direct;
                 }
-            }
-        }
+                opt::reject(OptFeature::GroupDirect, "certificate", opt::Baseline);
+            } else opt::gate(OptFeature::GroupDirect, false, "direct_compression_or_factor");
+        } else opt::off(OptFeature::GroupDirect);
         AbsorptionResult lsmr = absorb_group_individual_lsmr_cpu(
             y, X, indexers, gi, weights, primary_options, threads, &standard_fes);
         const bool solver_converged = lsmr.converged;
@@ -15720,28 +15913,29 @@ AbsorptionResult absorb_fixed_effects_krylov(const Eigen::VectorXd& y,
 // krylov entry; the default sweep/Schwarz/Jacobi-PCG path is untouched.
 // ===================================================================
 int schwarz_max_local_dofs() {
-    static const int cap = []() {
-        const char* raw = std::getenv("XHDFE_SCHWARZ_MAX_LOCAL");
+    const auto cap = runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_SCHWARZ_MAX_LOCAL");
         if (!raw || *raw == '\0') {
-            return 2048;
+            return std::pair{2048, opt::Builtin};
         }
         const int parsed = std::atoi(raw);
-        return parsed > 0 ? parsed : 2048;
-    }();
-    return cap;
+        return std::pair{parsed > 0 ? parsed : 2048, parsed > 0 ? opt::Environment : opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_SCHWARZ_MAX_LOCAL", cap.first, cap.second);
 }
 
 double schwarz_ridge_scale() {
-    static const double scale = []() {
-        const char* raw = std::getenv("XHDFE_SCHWARZ_RIDGE");
+    const auto scale = runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_SCHWARZ_RIDGE");
         if (!raw || *raw == '\0') {
-            return 1.0e-10;
+            return std::pair{1.0e-10, opt::Builtin};
         }
         char* end = nullptr;
         const double parsed = std::strtod(raw, &end);
-        return (end != raw && parsed >= 0.0 && hdfe::detail::ieee_finite(parsed)) ? parsed : 1.0e-10;
-    }();
-    return scale;
+        const bool valid = end != raw && parsed >= 0.0 && hdfe::detail::ieee_finite(parsed);
+        return std::pair{valid ? parsed : 1.0e-10, valid ? opt::Environment : opt::Builtin};
+    });
+    return opt::env_tuning("XHDFE_SCHWARZ_RIDGE", scale.first, scale.second);
 }
 
 struct DenseSchwarzBlock {
@@ -15792,43 +15986,48 @@ struct DenseSchwarzPreconditioner {
     }
 };
 
-int mlsmr_env_positive_int(const char* name, int default_value) {
-    const char* raw = std::getenv(name);
+int mlsmr_env_positive_int(const char* name, int default_value, opt::Source* source = nullptr) {
+    const auto resolved = [&](int value, opt::Source origin) {
+        if (source) *source = opt::setting_source(name, origin);
+        else opt::env_tuning(name, value, origin);
+        return value;
+    };
+    const char* raw = runtime_value(name);
     if (!raw || !*raw) {
-        return default_value;
+        return resolved(default_value, opt::Builtin);
     }
     char* end = nullptr;
     const long parsed = std::strtol(raw, &end, 10);
     if (end == raw || parsed <= 0 || parsed > std::numeric_limits<int>::max()) {
-        return default_value;
+        return resolved(default_value, opt::Builtin);
     }
-    return static_cast<int>(parsed);
+    return resolved(static_cast<int>(parsed), opt::Environment);
 }
 
 int mlsmr_env_nonnegative_int(const char* name, int default_value) {
-    const char* raw = std::getenv(name);
+    const char* raw = runtime_value(name);
     if (!raw || !*raw) {
-        return default_value;
+        return opt::env_tuning(name, default_value, opt::Builtin);
     }
     char* end = nullptr;
     const long parsed = std::strtol(raw, &end, 10);
     if (end == raw || parsed < 0 || parsed > std::numeric_limits<int>::max()) {
-        return default_value;
+        return opt::env_tuning(name, default_value, opt::Builtin);
     }
-    return static_cast<int>(parsed);
+    return opt::env_tuning(name, static_cast<int>(parsed), opt::Environment);
 }
 
 double mlsmr_env_nonnegative_double(const char* name, double default_value) {
-    const char* raw = std::getenv(name);
+    const char* raw = runtime_value(name);
     if (!raw || !*raw) {
-        return default_value;
+        return opt::env_tuning(name, default_value, opt::Builtin);
     }
     char* end = nullptr;
     const double parsed = std::strtod(raw, &end);
     if (end == raw || parsed < 0.0 || !hdfe::detail::ieee_finite(parsed)) {
-        return default_value;
+        return opt::env_tuning(name, default_value, opt::Builtin);
     }
-    return parsed;
+    return opt::env_tuning(name, parsed, opt::Environment);
 }
 
 bool mlsmr_trace_enabled() {
@@ -15843,25 +16042,36 @@ double mlsmr_elapsed_seconds(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
-bool mlsmr_env_enabled(const char* name, bool default_value) {
+bool mlsmr_env_enabled(const char* name, bool default_value, opt::Source* source, bool record) {
+    const auto resolved = [&](bool value, opt::Source passed) {
+        if (source) *source = opt::setting_source(name, passed);
+        else if (record) opt::env_tuning(name, value, passed);
+        return value;
+    };
     bool audit_found = false;
-    const bool audit_value = audit_flag(name, default_value, &audit_found);
-    if (audit_found) return audit_value;
-    const char* raw = std::getenv(name);
+    bool from_environment = false;
+    const bool audit_value = audit_flag(name, default_value, &audit_found,
+                                      opt::current || source ? &from_environment : nullptr);
+    if (audit_found) return resolved(audit_value, from_environment ? opt::Environment : opt::Builtin);
+    const char* raw = runtime_value(name);
     if (!raw || !*raw) {
-        return default_value;
+        return resolved(default_value, opt::Builtin);
     }
     std::string value(raw);
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
     if (value == "0" || value == "off" || value == "false" || value == "no") {
-        return false;
+        return resolved(false, opt::Environment);
     }
     if (value == "1" || value == "on" || value == "true" || value == "yes") {
-        return true;
+        return resolved(true, opt::Environment);
     }
-    return default_value;
+    return resolved(default_value, opt::Builtin);
+}
+
+bool mlsmr_env_enabled(const char* name, bool default_value) {
+    return mlsmr_env_enabled(name, default_value, nullptr);
 }
 
 struct MlsmrDsu {
@@ -16106,6 +16316,7 @@ struct MlsmrBucketOrdering {
     int n_items = 0;
     int bucket_base = 1;
     int bucket_upper = 0;
+    bool dedup_degree_updated = false;
 
     static int key_map(int degree, int base, int upper) {
         if (degree <= base) {
@@ -16286,6 +16497,10 @@ struct MlsmrApproxCholFactor {
     std::vector<int> neighbor_indices;
     std::vector<double> fractions;
     std::vector<double> inv_diagonal;
+    opt::Switch arena_request{true, opt::Builtin};
+    opt::Switch bucket_request{true, opt::Builtin};
+    bool used_arena = false;
+    bool used_dedup = false;
 
     bool valid() const {
         return n >= 0 && offsets.size() == vertices.size() + 1 &&
@@ -16577,6 +16792,7 @@ struct MlsmrApproxCholFactor {
             }
             if (bucket_ordering && old_count > new_count) {
                 bucket_ordering->notify_neighbor_removed_n(nbr.to, old_count - new_count);
+                bucket_ordering->dedup_degree_updated = true;
             }
             nbr.count = new_count;
         }
@@ -16730,8 +16946,9 @@ struct MlsmrApproxCholFactor {
                             std::vector<std::pair<int, int>>,
                             std::greater<std::pair<int, int>>>
             pq;
-        const bool bucket_ordering_enabled =
-            mlsmr_env_enabled("XHDFE_MLSMR_AC_BUCKET_ORDERING", true);
+        const bool bucket_ordering_enabled = mlsmr_env_enabled(
+            "XHDFE_MLSMR_AC_BUCKET_ORDERING", true, &factor->bucket_request.source);
+        factor->bucket_request.value = bucket_ordering_enabled;
         for (int v = 0; v < n; ++v) {
             degree_est[static_cast<std::size_t>(v)] = live_degree(adj, eliminated, v);
             if (!bucket_ordering_enabled) {
@@ -16763,7 +16980,7 @@ struct MlsmrApproxCholFactor {
 
             const bool dedup_degree_updates =
                 bucket_ordering_enabled &&
-                mlsmr_env_enabled("XHDFE_MLSMR_AC_DEDUP_DEGREE_UPDATES", false);
+                mlsmr_env_enabled("XHDFE_MLSMR_AC_DEDUP_DEGREE_UPDATES", false, nullptr, false);
             std::vector<MlsmrAcNeighbor> entries =
                 live_neighbors(adj, eliminated, v, ac2, merge_limit,
                                dedup_degree_updates ? &bucket_ordering : nullptr);
@@ -16905,6 +17122,7 @@ struct MlsmrApproxCholFactor {
             }
         }
 
+        factor->used_dedup = bucket_ordering.dedup_degree_updated;
         return factor->valid() ? factor : nullptr;
     }
 
@@ -17155,7 +17373,7 @@ struct MlsmrApproxCholFactor {
         const int merge_limit = std::max(1, split_merge);
         const int target_steps = std::max(0, n - 1);
         const bool dedup_degree_updates =
-            mlsmr_env_enabled("XHDFE_MLSMR_AC_DEDUP_DEGREE_UPDATES", false);
+            mlsmr_env_enabled("XHDFE_MLSMR_AC_DEDUP_DEGREE_UPDATES", false, nullptr, false);
         const std::vector<int> no_neighbors;
         const std::vector<double> no_fractions;
         std::vector<MlsmrAcNeighbor> raw;
@@ -17303,6 +17521,7 @@ struct MlsmrApproxCholFactor {
                     if (dedup_degree_updates && old_count > new_count) {
                         ordering.notify_neighbor_removed_n(
                             nbr.to, old_count - new_count);
+                        ordering.dedup_degree_updated = true;
                     }
                     nbr.count = new_count;
                 }
@@ -17462,6 +17681,7 @@ struct MlsmrApproxCholFactor {
                       << " copied_slots=" << stats.copied_slots
                       << " blocks_released=" << stats.blocks_released << std::endl;
         }
+        factor->used_dedup = ordering.dedup_degree_updated;
         return factor->valid() ? factor : nullptr;
     }
 
@@ -17479,15 +17699,24 @@ struct MlsmrApproxCholFactor {
         // them 55 → 100 ms). The two builds give the same factor.
         constexpr std::size_t kArenaMinEdges = std::size_t{1} << 16;
         constexpr int kArenaMinVertices = 1 << 18;
+        opt::Switch arena_request{true, opt::Builtin};
+        arena_request.value = mlsmr_env_enabled("XHDFE_MLSMR_AC_ARENA", true, &arena_request.source);
+        opt::Source bucket_source = opt::Builtin;
         const bool arena =
-            mlsmr_env_enabled("XHDFE_MLSMR_AC_ARENA", true) &&
-            mlsmr_env_enabled("XHDFE_MLSMR_AC_BUCKET_ORDERING", true) &&
+            arena_request.value &&
+            mlsmr_env_enabled("XHDFE_MLSMR_AC_BUCKET_ORDERING", true, &bucket_source) &&
             n >= kArenaMinVertices &&
             edges.size() >= kArenaMinEdges &&
             edges.size() <=
                 static_cast<std::size_t>(std::numeric_limits<int>::max() / 4);
-        return arena ? build_arena(n, edges, seed, split_merge)
-                     : build_reference(n, edges, seed, split_merge);
+        auto factor = arena ? build_arena(n, edges, seed, split_merge)
+                            : build_reference(n, edges, seed, split_merge);
+        if (factor) {
+            factor->arena_request = arena_request;
+            factor->used_arena = arena;
+            if (arena) factor->bucket_request = {true, bucket_source};
+        }
+        return factor;
     }
 };
 
@@ -17515,6 +17744,19 @@ struct MlsmrSchwarzDomain {
     bool block_elim = false;
     bool eliminate_q = false;
     bool normalized_operator = true;
+    // Setup witnesses travel with the domain, including domains built on a
+    // worker. The caller collects them while assigning the solution offsets.
+    int observed_schur_team = 0;
+    int reduced_factor_request = -1;
+    opt::Source reduced_factor_source = opt::Builtin;
+    struct SetupNumber {
+        int value = -1;
+        opt::Source source = opt::Builtin;
+    };
+    SetupNumber schur_split, schur_seed, ac_split_merge, ac_seed;
+    opt::Switch block_elim_request{true, opt::Builtin};
+    opt::Switch csr_request{false, opt::Builtin};
+    opt::Switch schur_request{false, opt::Builtin};
 
     bool valid() const {
         const bool full_valid = dense_factor || sparse_factor;
@@ -18174,6 +18416,17 @@ inline void mlsmr_lanes_collect(int begin,
     }
 }
 
+struct MlsmrApplyWitness {
+    opt::Switch parallel{true, opt::Builtin};
+    opt::Switch disjoint{false, opt::Builtin};
+    bool evaluated = false;
+    bool entered_parallel = false;
+    bool supports_disjoint = false;
+    bool accepted = false;
+    int observed_team = 1;
+    int contributors = 0;
+};
+
 struct MlsmrAdditiveSchwarzPreconditioner {
     std::vector<MlsmrSchwarzDomain> domains;
     std::vector<std::size_t> domain_solution_offsets;
@@ -18183,6 +18436,142 @@ struct MlsmrAdditiveSchwarzPreconditioner {
     // domains[pair_begin[p] .. pair_begin[p + 1]) come from one pair of
     // dimensions and have disjoint supports.
     std::vector<std::size_t> pair_begin;
+    opt::Switch parallel_request{true, opt::Builtin};
+    opt::Switch disjoint_request{false, opt::Builtin};
+
+    void configure_apply() {
+#ifdef HDFE_USE_OPENMP
+        if (domains.empty()) return;
+        parallel_request.value = mlsmr_env_enabled("XHDFE_MLSMR_PARALLEL_APPLY", true,
+                                                   &parallel_request.source, false);
+        disjoint_request.value = mlsmr_env_enabled("XHDFE_MLSMR_DISJOINT_DIRECT_APPLY", false,
+                                                   &disjoint_request.source, false);
+#endif
+    }
+
+    struct DomainReport {
+        std::array<int, 8> kind{};
+        int refused = 0;
+        int skipped_pairs = 0;
+        int blocks = 0;
+        int csr = 0;
+        int parallel_schur = 0;
+        int schur_team = 0;
+        int factor_fallback = 0;
+        int arenas = 0;
+        int buckets = 0;
+        bool dedup_eligible = false;
+        int dedup = 0;
+        int prepared_products = 0;
+        int requested_factor = -1;
+        opt::Source factor_source = opt::Builtin;
+        opt::Switch block_request{true, opt::Builtin};
+        opt::Switch csr_request{false, opt::Builtin};
+        opt::Switch schur_request{false, opt::Builtin};
+        opt::Switch arena_request{true, opt::Builtin};
+        opt::Switch bucket_request{true, opt::Builtin};
+        MlsmrSchwarzDomain::SetupNumber schur_split, schur_seed, ac_split_merge, ac_seed;
+
+        void add(const MlsmrSchwarzDomain& domain) noexcept {
+            const int type = domain.dense_factor ? 0 : domain.sparse_factor ? 1 :
+                domain.reduced_dense_factor ? 2 : domain.reduced_ac_factor ? 3 :
+                domain.reduced_ic_factor ? 4 : domain.reduced_sparse_factor ? 5 :
+                domain.reduced_diag_inv.size() > 0 ? 6 : 7;
+            ++kind[static_cast<std::size_t>(type)];
+            blocks += domain.block_elim;
+            block_request = domain.block_elim_request;
+            csr += domain.has_csr_stars();
+            csr_request = domain.csr_request;
+            if (domain.observed_schur_team > 0) {
+                schur_request = domain.schur_request;
+                parallel_schur += domain.observed_schur_team > 1;
+                schur_team = std::max(schur_team, domain.observed_schur_team);
+            }
+            if (domain.schur_split.value >= 0) {
+                schur_split = domain.schur_split;
+                schur_seed = domain.schur_seed;
+            }
+            if (domain.ac_split_merge.value >= 0) {
+                ac_split_merge = domain.ac_split_merge;
+                ac_seed = domain.ac_seed;
+            }
+            if (domain.reduced_factor_request >= 0) {
+                requested_factor = domain.reduced_factor_request;
+                factor_source = domain.reduced_factor_source;
+                factor_fallback += type == 6 && requested_factor != 1;
+            }
+            if (domain.reduced_ac_factor) {
+                const auto& factor = *domain.reduced_ac_factor;
+                arena_request = factor.arena_request;
+                bucket_request = factor.bucket_request;
+                arenas += factor.used_arena;
+                buckets += factor.bucket_request.value;
+                dedup_eligible |= factor.bucket_request.value && !factor.vertices.empty();
+                dedup += factor.used_dedup;
+            }
+        }
+
+        void publish(std::size_t accepted, bool lockstep) const noexcept {
+            using F = OptFeature;
+            opt::start(F::MlsmrDomains);
+            if (accepted) opt::accept(F::MlsmrDomains, accepted);
+            if (refused || factor_fallback) {
+                opt::reject(F::MlsmrDomains, factor_fallback ? "factor_to_diagonal" : "domain_refused",
+                            opt::Baseline);
+            }
+            opt::tuning("mlsmr_refused_domains", refused, opt::Automatic);
+            opt::tuning("mlsmr_skipped_pairs", skipped_pairs, opt::Automatic);
+            opt::tuning("mlsmr_diagonal_fallbacks", factor_fallback, opt::Automatic);
+            constexpr const char* names[] = {
+                "mlsmr_full_dense", "mlsmr_full_sparse", "mlsmr_reduced_dense",
+                "mlsmr_reduced_approx", "mlsmr_reduced_incomplete", "mlsmr_reduced_sparse",
+                "mlsmr_reduced_diagonal", "mlsmr_single_level"
+            };
+            for (std::size_t i = 0; i < kind.size(); ++i)
+                opt::tuning(names[i], kind[i], opt::Automatic);
+            if (requested_factor >= 0)
+                opt::env_tuning("XHDFE_MLSMR_REDUCED_FACTOR", requested_factor, factor_source);
+            const auto number = [](const char* name, MlsmrSchwarzDomain::SetupNumber setting) {
+                if (setting.value >= 0) opt::env_tuning(name, setting.value, setting.source);
+            };
+            number("XHDFE_MLSMR_APPROX_SCHUR_SPLIT", schur_split);
+            number("XHDFE_MLSMR_APPROX_SCHUR_SEED", schur_seed);
+            number("XHDFE_MLSMR_AC_SPLIT_MERGE", ac_split_merge);
+            number("XHDFE_MLSMR_AC_SEED", ac_seed);
+            const auto part = [](F feature, opt::Switch request, int domains) {
+                opt::configure(feature, request);
+                if (!request) opt::off(feature);
+                else if (domains > 0) {
+                    opt::start(feature);
+                    opt::accept(feature, domains);
+                } else opt::gate(feature, false, "domain_shape");
+            };
+            if (accepted) {
+                part(F::MlsmrBlock, block_request, blocks);
+                part(F::MlsmrCsr, csr_request, csr);
+                if (kind[3] > 0) {
+                    part(F::MlsmrArena, arena_request, arenas);
+                    part(F::MlsmrBucket, bucket_request, buckets);
+                    opt::gate(F::MlsmrDedup, dedup_eligible,
+                              buckets == 0 ? "bucket_ordering_off" : "empty_ordering");
+                    if ((*opt::current)[F::MlsmrDedup].request.value_or(0.0) == 0.0) {
+                        opt::off(F::MlsmrDedup);
+                    } else if (dedup > 0) {
+                        opt::start(F::MlsmrDedup);
+                        opt::accept(F::MlsmrDedup, dedup);
+                    }
+                }
+                if (schur_team > 0) {
+                    part(F::MlsmrSchur, schur_request, parallel_schur);
+                    opt::tuning("mlsmr_schur_team", schur_team, opt::Automatic);
+                }
+                if (lockstep && prepared_products > 0) {
+                    opt::start(F::MlsmrProducts);
+                    opt::accept(F::MlsmrProducts, prepared_products);
+                }
+            }
+        }
+    } domain_report;
 
     bool enabled() const {
         return !domains.empty();
@@ -18224,9 +18613,14 @@ struct MlsmrAdditiveSchwarzPreconditioner {
         for (MlsmrSchwarzDomain& domain : domains) {
             if (domain.n_local >= kTeamDomainLevels && domain.has_csr_stars()) {
                 domain.build_keep_major(threads);
-                if (domain.reduced_ac_factor &&
-                    mlsmr_env_enabled("XHDFE_MLSMR_FACTOR_PRODUCTS", true)) {
-                    domain.reduced_ac_factor->prepare_products(threads);
+                if (domain.reduced_ac_factor) {
+                    opt::Source source = opt::Builtin;
+                    const bool requested = mlsmr_env_enabled("XHDFE_MLSMR_FACTOR_PRODUCTS", true, &source);
+                    opt::configure(OptFeature::MlsmrProducts, requested, source);
+                    if (requested) {
+                        const bool prepared = domain.reduced_ac_factor->prepare_products(threads);
+                        if (opt::current) domain_report.prepared_products += prepared;
+                    } else opt::off(OptFeature::MlsmrProducts);
                 }
             }
         }
@@ -19224,7 +19618,7 @@ struct MlsmrAdditiveSchwarzPreconditioner {
     }
 #endif  // XHDFE_HARNESS_HOOKS
 
-    void apply(const Eigen::VectorXd& r, Eigen::VectorXd& z) const {
+    void apply(const Eigen::VectorXd& r, Eigen::VectorXd& z, MlsmrApplyWitness* witness = nullptr) const {
         z.setZero(r.size());
         if (domains.empty()) {
             if (diagonal_inv.size() == r.size()) {
@@ -19236,15 +19630,19 @@ struct MlsmrAdditiveSchwarzPreconditioner {
         }
 
 #ifdef HDFE_USE_OPENMP
-        const bool parallel_apply =
-            mlsmr_env_enabled("XHDFE_MLSMR_PARALLEL_APPLY", true);
-        const bool disjoint_direct_apply =
-            domains_disjoint &&
-            mlsmr_env_enabled("XHDFE_MLSMR_DISJOINT_DIRECT_APPLY", false);
+        const bool parallel_apply = parallel_request.value;
+        const bool disjoint_direct_apply = domains_disjoint && disjoint_request.value;
+        if (witness) {
+            witness->evaluated = true;
+            witness->parallel = parallel_request;
+            witness->supports_disjoint = domains_disjoint;
+            witness->disjoint = disjoint_request;
+        }
         const int apply_threads = std::max(1, omp_get_max_threads());
         if (parallel_apply && apply_threads > 1 && domains.size() > 1 &&
             !omp_in_parallel() &&
             domain_solution_offsets.size() == domains.size() + 1) {
+            if (witness) witness->entered_parallel = true;
             // Domain solves are independent, but their global supports may
             // overlap. Compute every solve in parallel into a stable
             // domain-index slot, then add contributions in domain order.
@@ -19259,6 +19657,7 @@ struct MlsmrAdditiveSchwarzPreconditioner {
             uint8_t* const valid = solution_valid.data();
 #pragma omp parallel num_threads(apply_threads) firstprivate(storage, valid)
             {
+                if (witness && omp_get_thread_num() == 0) witness->observed_team = omp_get_num_threads();
                 Eigen::VectorXd rhs_scratch;
 #pragma omp for schedule(dynamic)
                 for (int d = 0; d < static_cast<int>(domains.size()); ++d) {
@@ -19286,6 +19685,7 @@ struct MlsmrAdditiveSchwarzPreconditioner {
                 if (!solution_valid[d]) {
                     continue;
                 }
+                if (witness) ++witness->contributors;
                 const auto& domain = domains[d];
                 const int n = domain.n_local;
                 Eigen::Map<const Eigen::VectorXd> sol(
@@ -19373,10 +19773,14 @@ bool mlsmr_pair_token_matches(const std::string& token, int q, int r) {
 }
 
 bool mlsmr_pair_explicitly_skipped(int q, int r) {
-    const char* raw = std::getenv("XHDFE_MLSMR_SKIP_PAIR_DIMS");
+    const char* raw = runtime_value("XHDFE_MLSMR_SKIP_PAIR_DIMS");
+    opt::inherited(OptFeature::MlsmrSkip, {raw != nullptr && *raw != '\0',
+        raw ? opt::setting_source("XHDFE_MLSMR_SKIP_PAIR_DIMS", opt::Environment) : opt::Builtin});
     if (!raw || !*raw) {
+        opt::off(OptFeature::MlsmrSkip);
         return false;
     }
+    opt::gate(OptFeature::MlsmrSkip, true);
     std::string spec(raw);
     for (char& c : spec) {
         if (c == ',' || c == ';' || std::isspace(static_cast<unsigned char>(c))) {
@@ -19387,6 +19791,7 @@ bool mlsmr_pair_explicitly_skipped(int q, int r) {
     std::string token;
     while (stream >> token) {
         if (mlsmr_pair_token_matches(token, q, r)) {
+            opt::skip_mlsmr_pair(q, r);
             return true;
         }
     }
@@ -19403,12 +19808,20 @@ std::uint64_t mlsmr_local_edge_key(int lo, int hi) {
            static_cast<std::uint32_t>(hi);
 }
 
-std::string mlsmr_env_string(const char* name, const char* default_value) {
-    if (std::strcmp(name, "XHDFE_MLSMR_BUILD") == 0 ||
-        std::strcmp(name, "XHDFE_MLSMR_EDGE_ORDER") == 0) {
-        return audit_choice(name);
+std::string mlsmr_env_string(const char* name, const char* default_value, opt::Source* source = nullptr) {
+    const bool build = std::strcmp(name, "XHDFE_MLSMR_BUILD") == 0;
+    if (build || std::strcmp(name, "XHDFE_MLSMR_EDGE_ORDER") == 0) {
+        bool from_environment = false;
+        auto value = audit_choice(name, opt::current ? &from_environment : nullptr);
+        if (opt::current) {
+            const int code = build ? (value == "reference" ? 1 : value == "legacy" ? 2 : 0)
+                                   : (value == "hash" ? 1 : 0);
+            opt::env_tuning(name, code, from_environment ? opt::Environment : opt::Builtin);
+        }
+        return value;
     }
-    const char* raw = std::getenv(name);
+    const char* raw = runtime_value(name);
+    if (source) *source = opt::setting_source(name, raw && *raw ? opt::Environment : opt::Builtin);
     if (!raw || !*raw) {
         return std::string(default_value);
     }
@@ -19685,8 +20098,10 @@ bool build_mlsmr_domain_from_component(const MlsmrBuildComponent& comp,
 
     const bool block_eliminate_q = nq >= nr;
     const int block_n_elim = block_eliminate_q ? nq : nr;
+    out.csr_request.value =
+        mlsmr_env_enabled("XHDFE_MLSMR_CSR_DOMAIN", assembly.prefer_csr, &out.csr_request.source);
     const bool csr_domain =
-        mlsmr_env_enabled("XHDFE_MLSMR_CSR_DOMAIN", assembly.prefer_csr) &&
+        out.csr_request.value &&
         comp.edges.size() <=
             static_cast<std::size_t>(std::numeric_limits<int>::max());
     std::vector<std::vector<std::pair<int, double>>> block_elim_to_keep;
@@ -19906,10 +20321,12 @@ bool build_mlsmr_domain_from_component(const MlsmrBuildComponent& comp,
                 target.push_back({a, b, weight});
             };
             const int schur_split = mlsmr_env_positive_int(
-                "XHDFE_MLSMR_APPROX_SCHUR_SPLIT", 1);
+                "XHDFE_MLSMR_APPROX_SCHUR_SPLIT", 1, &out.schur_split.source);
             const std::uint64_t schur_seed =
                 static_cast<std::uint64_t>(mlsmr_env_positive_int(
-                    "XHDFE_MLSMR_APPROX_SCHUR_SEED", 0));
+                    "XHDFE_MLSMR_APPROX_SCHUR_SEED", 0, &out.schur_seed.source));
+            out.schur_split.value = schur_split;
+            out.schur_seed.value = static_cast<int>(schur_seed);
 
             auto emit_star_edges = [&](int k, std::vector<MlsmrSchurEdge>& target) {
                 const double inv_d = inv_diag_elim[static_cast<std::size_t>(k)];
@@ -19977,8 +20394,10 @@ bool build_mlsmr_domain_from_component(const MlsmrBuildComponent& comp,
             // Emission order is free: the edges are sorted by value next, and
             // every sampled star draws from its own seed.
             const bool assembled_team = inner_threads > 1 && !omp_in_parallel();
-            const bool parallel_schur =
-                mlsmr_env_enabled("XHDFE_MLSMR_PARALLEL_SCHUR", assembled_team);
+            const bool parallel_schur = mlsmr_env_enabled("XHDFE_MLSMR_PARALLEL_SCHUR", assembled_team,
+                                                          &out.schur_request.source);
+            out.schur_request.value = parallel_schur;
+            out.observed_schur_team = 1;
             const int parallel_schur_threshold =
                 mlsmr_env_positive_int("XHDFE_MLSMR_PARALLEL_SCHUR_THRESHOLD", 50000);
             const int schur_threads =
@@ -19992,6 +20411,7 @@ bool build_mlsmr_domain_from_component(const MlsmrBuildComponent& comp,
 #pragma omp parallel num_threads(schur_threads)
                 {
                     const int tid = omp_get_thread_num();
+                    if (tid == 0) out.observed_schur_team = omp_get_num_threads();
                     auto& target = local_edges[static_cast<std::size_t>(tid)];
 #pragma omp for schedule(dynamic, 4096)
                     for (int k = 0; k < n_elim; ++k) {
@@ -20032,7 +20452,15 @@ bool build_mlsmr_domain_from_component(const MlsmrBuildComponent& comp,
                 trace_component ? mlsmr_elapsed_seconds(sort_start) : 0.0;
 
             const std::string factor_kind =
-                mlsmr_env_string("XHDFE_MLSMR_REDUCED_FACTOR", "auto");
+                mlsmr_env_string("XHDFE_MLSMR_REDUCED_FACTOR", "auto", &out.reduced_factor_source);
+            out.reduced_factor_request = factor_kind == "auto" ? 0 :
+                (factor_kind == "diag" || factor_kind == "diagonal") ? 1 :
+                (factor_kind == "ac" || factor_kind == "approx" || factor_kind == "approx-chol" ||
+                 factor_kind == "approxchol") ? 2 :
+                (factor_kind == "ic" || factor_kind == "ichol" || factor_kind == "eigen-ic" ||
+                 factor_kind == "eigen-ichol") ? 3 :
+                (factor_kind == "ldlt" || factor_kind == "simplicial" || factor_kind == "sparse" ||
+                 factor_kind == "eigen-ldlt") ? 4 : 5;
             bool factor_built = false;
             Eigen::VectorXd lap_diag;
             Eigen::SparseMatrix<double> schur;
@@ -20086,9 +20514,11 @@ bool build_mlsmr_domain_from_component(const MlsmrBuildComponent& comp,
                 factor_kind == "approxchol") {
                 const std::uint64_t ac_seed =
                     static_cast<std::uint64_t>(mlsmr_env_positive_int(
-                        "XHDFE_MLSMR_AC_SEED", 0));
+                        "XHDFE_MLSMR_AC_SEED", 0, &out.ac_seed.source));
                 const int ac_split_merge = mlsmr_env_positive_int(
-                    "XHDFE_MLSMR_AC_SPLIT_MERGE", 2);
+                    "XHDFE_MLSMR_AC_SPLIT_MERGE", 2, &out.ac_split_merge.source);
+                out.ac_seed.value = static_cast<int>(ac_seed);
+                out.ac_split_merge.value = ac_split_merge;
                 auto factor = MlsmrApproxCholFactor::build(
                     n_keep, offdiag_edges, ac_seed, std::max(1, ac_split_merge));
                 if (factor && factor->valid()) {
@@ -20169,7 +20599,9 @@ bool build_mlsmr_domain_from_component(const MlsmrBuildComponent& comp,
         return true;
     };
 
-    if (mlsmr_env_enabled("XHDFE_MLSMR_BLOCK_ELIM", true) &&
+    out.block_elim_request.value =
+        mlsmr_env_enabled("XHDFE_MLSMR_BLOCK_ELIM", true, &out.block_elim_request.source);
+    if (out.block_elim_request.value &&
         try_build_block_elim()) {
         return true;
     }
@@ -20329,10 +20761,15 @@ MlsmrAdditiveSchwarzPreconditioner build_mlsmr_additive_preconditioner_reference
                 continue;
             }
             const bool explicit_skip = mlsmr_pair_explicitly_skipped(q, r);
+            if (explicit_skip) {
+                opt::configure(OptFeature::MlsmrSkip, 1, opt::Environment);
+                opt::start(OptFeature::MlsmrSkip);
+            }
             const bool tiny_keep_skip =
                 skip_tiny_keep_threshold > 0 &&
                 std::min(nq, nr) <= skip_tiny_keep_threshold;
             if (explicit_skip || tiny_keep_skip) {
+                if (opt::current) ++pre.domain_report.skipped_pairs;
                 if (trace) {
                     std::cerr << "xhdfe_mlsmr_trace pair q=" << q << " r=" << r
                               << " nq=" << nq << " nr=" << nr
@@ -20454,6 +20891,7 @@ MlsmrAdditiveSchwarzPreconditioner build_mlsmr_additive_preconditioner_reference
                 accepted_local_dofs += domain.n_local;
                 pre.domains.push_back(std::move(domain));
             }
+            if (opt::current) pre.domain_report.refused += static_cast<int>(components.size()) - accepted_domains;
             pre.pair_begin.push_back(pre.domains.size());
             if (trace) {
                 std::cerr << "xhdfe_mlsmr_trace pair q=" << q << " r=" << r
@@ -20502,6 +20940,7 @@ MlsmrAdditiveSchwarzPreconditioner build_mlsmr_additive_preconditioner_reference
         pre.domain_solution_offsets[d + 1] =
             pre.domain_solution_offsets[d] +
             static_cast<std::size_t>(std::max(0, pre.domains[d].n_local));
+        if (opt::current) pre.domain_report.add(pre.domains[d]);
     }
 
     if (trace) {
@@ -20813,6 +21252,15 @@ MlsmrAdditiveSchwarzPreconditioner build_mlsmr_additive_preconditioner(
     bool unit_weights,
     bool normalized_operator,
     int n) {
+    if (opt::current) {
+        // The fit owns request provenance. Domain builders may run on workers
+        // and skip the setting when bucket ordering is off.
+        opt::Source source = opt::Builtin;
+        const bool requested =
+            mlsmr_env_enabled("XHDFE_MLSMR_AC_DEDUP_DEGREE_UPDATES", false, &source, false);
+        opt::configure(OptFeature::MlsmrDedup, requested, source);
+        if (!requested) opt::off(OptFeature::MlsmrDedup);
+    }
     const std::string build_mode = mlsmr_env_string("XHDFE_MLSMR_BUILD", "assembled");
     if (build_mode == "reference" || build_mode == "legacy") {
         return build_mlsmr_additive_preconditioner_reference(
@@ -20878,10 +21326,15 @@ MlsmrAdditiveSchwarzPreconditioner build_mlsmr_additive_preconditioner(
                 continue;
             }
             const bool explicit_skip = mlsmr_pair_explicitly_skipped(q, r);
+            if (explicit_skip) {
+                opt::configure(OptFeature::MlsmrSkip, 1, opt::Environment);
+                opt::start(OptFeature::MlsmrSkip);
+            }
             const bool tiny_keep_skip =
                 skip_tiny_keep_threshold > 0 &&
                 std::min(nq, nr) <= skip_tiny_keep_threshold;
             if (explicit_skip || tiny_keep_skip) {
+                if (opt::current) ++pre.domain_report.skipped_pairs;
                 if (trace) {
                     std::cerr << "xhdfe_mlsmr_trace pair q=" << q << " r=" << r
                               << " nq=" << nq << " nr=" << nr
@@ -20979,6 +21432,7 @@ MlsmrAdditiveSchwarzPreconditioner build_mlsmr_additive_preconditioner(
                     pre.domains.push_back(std::move(component_domains[ci]));
                 }
             }
+            if (opt::current) pre.domain_report.refused += static_cast<int>(components.size()) - accepted_domains;
             pre.pair_begin.push_back(pre.domains.size());
             if (trace) {
                 std::cerr << "xhdfe_mlsmr_trace pair q=" << q << " r=" << r
@@ -21034,6 +21488,7 @@ MlsmrAdditiveSchwarzPreconditioner build_mlsmr_additive_preconditioner(
         pre.domain_solution_offsets[d + 1] =
             pre.domain_solution_offsets[d] +
             static_cast<std::size_t>(std::max(0, pre.domains[d].n_local));
+        if (opt::current) pre.domain_report.add(pre.domains[d]);
     }
 
     if (trace) {
@@ -21666,6 +22121,7 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
         double condition = 0.0;
         double condition_times_backward_error = 0.0;
         bool exact_initial_orthogonal = false;
+        MlsmrApplyWitness mlsmr_apply;
     };
     auto finite_diagnostic_or_max = [](double value) {
         return hdfe::detail::ieee_finite(value)
@@ -21696,6 +22152,31 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
             result.krylov_max_condition_times_backward_error = std::max(
                 result.krylov_max_condition_times_backward_error,
                 diagnostics.condition_times_backward_error);
+            const auto& apply = diagnostics.mlsmr_apply;
+            if (opt::current && apply.evaluated) {
+                using F = OptFeature;
+                opt::configure(F::MlsmrApply, apply.parallel);
+                if (!apply.parallel) opt::off(F::MlsmrApply);
+                else if (!apply.entered_parallel) opt::gate(F::MlsmrApply, false, "team_or_domains");
+                else {
+                    opt::start(F::MlsmrApply);
+                    if (apply.accepted && !diagnostics.exact_initial_orthogonal &&
+                        apply.contributors > 0 && apply.observed_team > 1)
+                        opt::accept(F::MlsmrApply, apply.observed_team);
+                    else opt::reject(F::MlsmrApply, "unused_application", opt::Baseline);
+                }
+                if (apply.supports_disjoint) {
+                    opt::configure(F::MlsmrDisjoint, apply.disjoint);
+                    if (!apply.disjoint) opt::off(F::MlsmrDisjoint);
+                    else if (!apply.entered_parallel) opt::gate(F::MlsmrDisjoint, false, "parallel_scope");
+                    else {
+                        opt::start(F::MlsmrDisjoint);
+                        if (apply.accepted && !diagnostics.exact_initial_orthogonal && apply.contributors > 0)
+                            opt::accept(F::MlsmrDisjoint, apply.contributors);
+                        else opt::reject(F::MlsmrDisjoint, "unused_application", opt::Baseline);
+                    }
+                } else opt::gate(F::MlsmrDisjoint, false, "overlapping_domains");
+            }
         };
 
     int threads = 1;
@@ -22153,6 +22634,7 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
         options.absorption_method == AbsorptionMethod::Schwarz;
     DenseSchwarzPreconditioner schwarz_preconditioner;
     if (use_schwarz_preconditioner) {
+        opt::start(OptFeature::Preconditioner);
         schwarz_preconditioner = build_dense_schwarz_preconditioner(
             indexers, offsets, groups_per_dim, diagA, weight_ptr, unit_weights, n);
     }
@@ -22472,9 +22954,11 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
         options.absorption_method == AbsorptionMethod::Mlsmr;
     MlsmrAdditiveSchwarzPreconditioner mlsmr_preconditioner;
     if (use_mlsmr_preconditioner) {
+        opt::start(OptFeature::Preconditioner);
         mlsmr_preconditioner = build_mlsmr_additive_preconditioner(
             indexers, offsets, groups_per_dim, diagA, weight_ptr, unit_weights,
             use_lsmr_column_scaling, n);
+        mlsmr_preconditioner.configure_apply();
     }
 
     auto lsmr_solve = [&](const Eigen::Ref<const Eigen::VectorXd>& raw_rhs,
@@ -22653,6 +23137,7 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
         return x;
     };
 
+    const bool observe_mlsmr_apply = opt::current != nullptr;
     auto mlsmr_solve = [&](const Eigen::Ref<const Eigen::VectorXd>& raw_rhs,
                            int& iters,
                            bool& ok,
@@ -22719,8 +23204,8 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
             window_count = std::min(window_count + 1, local_size);
         };
 
-        auto precondition_and_measure = [&]() {
-            mlsmr_preconditioner.apply(p_tilde, v);
+        auto precondition_and_measure = [&](MlsmrApplyWitness* witness = nullptr) {
+            mlsmr_preconditioner.apply(p_tilde, v, witness);
             if (!hdfe::detail::ieee_all_finite(v)) {
                 v = p_tilde;
                 return v.squaredNorm();
@@ -22730,11 +23215,11 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
             if (!hdfe::detail::ieee_finite(measured) || measured < 0.0) {
                 v = p_tilde;
                 measured = v.squaredNorm();
-            }
+            } else if (witness) witness->accepted = true;
             return measured;
         };
 
-        double vp = precondition_and_measure();
+        double vp = precondition_and_measure(observe_mlsmr_apply ? &diagnostics.mlsmr_apply : nullptr);
         if (!hdfe::detail::ieee_finite(vp) || vp < 0.0) {
             v = p_tilde;
             vp = v.squaredNorm();
@@ -23104,7 +23589,7 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
             level_phase = std::make_unique<MlsmrPhaseTrace>();
         }
 
-        const bool huge_pages = mlsmr_env_enabled("XHDFE_HUGE_PAGES", false);
+        const bool huge_pages = huge_page_policy();
         auto allocate = [huge_pages](std::size_t size) {
             std::unique_ptr<double[]> store(new double[size]);
             if (huge_pages) {
@@ -24070,6 +24555,9 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
         lockstep = mlsmr_preconditioner.lanes_ready();
     }
     const bool solve_rhs_together = use_mlsmr_batch_rhs || lockstep;
+    opt::configure(OptFeature::MlsmrBatch, use_mlsmr_batch_rhs, opt::Automatic);
+    opt::gate(OptFeature::MlsmrBatch, solve_rhs_together, "scope_or_budget");
+    if (solve_rhs_together) opt::start(OptFeature::MlsmrBatch);
     if (mlsmr_trace_enabled() && use_mlsmr_batch_rhs && !lockstep &&
         options.num_threads_explicit && threads > rhs_count) {
         std::cerr
@@ -24231,6 +24719,33 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
 
     result.iterations = max_iters_used;
     result.converged = all_converged;
+    if (opt::current && result.converged && use_mlsmr_preconditioner && max_iters_used > 0) {
+        mlsmr_preconditioner.domain_report.publish(mlsmr_preconditioner.domains.size(), lockstep);
+        auto& skip = (*opt::current)[OptFeature::MlsmrSkip];
+        if (skip.attempts) skip.accept(skip.attempts);
+        opt::tuning("mlsmr_contributing_column_scales", mlsmr_use_column_scaling ? total_fe : 0,
+                    opt::Automatic);
+    }
+    if (solve_rhs_together) {
+        if (result.converged && max_iters_used > 0) opt::accept(OptFeature::MlsmrBatch, lockstep ? 2 : 1);
+        else if (!result.converged) opt::reject(OptFeature::MlsmrBatch, "non_convergence");
+    }
+    if (max_iters_used > 0) {
+        if (!result.converged) {
+            if (use_schwarz_preconditioner || use_mlsmr_preconditioner)
+                opt::reject(OptFeature::Preconditioner, "non_convergence");
+        } else if (use_mlsmr_preconditioner && mlsmr_preconditioner.enabled()) {
+            opt::accept(OptFeature::Preconditioner, 3);
+        } else if (use_schwarz_preconditioner && schwarz_preconditioner.enabled()) {
+            opt::accept(OptFeature::Preconditioner, 2);
+        } else {
+            if (use_schwarz_preconditioner || use_mlsmr_preconditioner)
+                opt::reject(OptFeature::Preconditioner, "no_eligible_blocks", opt::Baseline);
+            else opt::start(OptFeature::Preconditioner);
+            opt::accept(OptFeature::Preconditioner,
+                        use_schwarz_preconditioner || use_mlsmr_preconditioner || use_lsmr_column_scaling ? 1 : 0);
+        }
+    }
 
     if (options.retain_fixed_effects) {
         result.fe_group_ids.resize(indexers.size());
@@ -24278,6 +24793,8 @@ FeRecoveryResult recover_fixed_effects_impl(const Eigen::VectorXd& partial,
         FeRecoveryResult direct;
         if (weighted_two_by_two::try_recover_cpu(partial, indexers[0].group_ids,
                 indexers[1].group_ids, weights, options, direct)) {
+            opt::start(OptFeature::WeightedCells);
+            opt::accept(OptFeature::WeightedCells, 3);
             return direct;
         }
     }
@@ -24289,6 +24806,8 @@ FeRecoveryResult recover_fixed_effects_impl(const Eigen::VectorXd& partial,
             views.push_back({idx.group_ids, idx.num_groups, idx.num_levels_present});
         FeRecoveryResult direct;
         if (weighted_two_by_two::try_recover_cpu(partial, views, weights, options, direct)) {
+            opt::start(OptFeature::WeightedCells);
+            opt::accept(OptFeature::WeightedCells, 3);
             return direct;
         }
     }
@@ -24802,11 +25321,8 @@ FeRecoveryResult recover_fixed_effects_impl(const Eigen::VectorXd& partial,
 // certificate below; anything else, or nothing, judges a regressor that the
 // absorption annihilates in its input scale. Read once per process, here only.
 static bool slope_absorbed_input_scale_enabled() {
-    static const bool on = [] {
-        const char* raw = std::getenv("XHDFE_SLOPE_ABSORBED_INPUT_SCALE");
-        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
-    }();
-    return on;
+    const auto on = runtime_cached([] { return opt::exact_switch("XHDFE_SLOPE_ABSORBED_INPUT_SCALE", true); });
+    return opt::env_tuning("XHDFE_SLOPE_ABSORBED_INPUT_SCALE", on.value, on.source);
 }
 
 // The centred sum of squares of the regressor's FE-collinearity rule
@@ -25944,6 +26460,13 @@ bool repair_cuda_projection(
     const CudaProjectionGeometry geometry(fes, weights, static_cast<int>(y.size()), repair);
     AbsorptionResult refined;
     const bool solved = complete_ordinary_projection_cuda(y, X, geometry.inputs, weights, repair, refined);
+    if (result.cuda_device_iterations >= 0) {
+        // The repair is a device projection from the original inputs. Count
+        // the additional device work even if its projection is discarded.
+        refined.gpu_absorption_iterations = refined.iterations;
+        refined.add_prior_cuda_iterations(result);
+        result.cuda_device_iterations = refined.cuda_device_iterations;
+    }
     result.iterations += refined.iterations;
     result.gpu_absorption_iterations += refined.iterations;
     if (!solved || !refined.converged || refined.fe_levels != result.fe_levels) return false;

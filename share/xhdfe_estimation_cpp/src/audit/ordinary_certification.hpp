@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fe_absorption.hpp"
+#include "hdfe/audit_environment.hpp"
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -14,9 +15,9 @@ namespace hdfe { namespace detail {
 // Private ELF test visibility; no binding, option or environment surface.
 inline thread_local unsigned long long ordinary_audit_work_count=0;
 
-// Read per fit; the existing absorption-cache signature includes this bit.
+// The existing absorption-cache signature includes the resolved audit mode.
 inline bool ordinary_audit_enabled() noexcept {
-    const char* value=std::getenv("XHDFE_CERTIFY");
+    const char* value=runtime_value("XHDFE_CERTIFY");
     return value && std::strcmp(value,"1")==0;
 }
 

@@ -38,7 +38,7 @@ the 2.30.1 device routes included): |db_j| <= 1e-9 max(1,|b_j|),
 |dV_jk| <= 1e-8 sqrt(V_jj V_kk). On the 10 M design the absorbed residuals are
 compared with the CPU fit's (relative L2): a hard check, <= 1e-8 (a bound of
 this harness, not a product contract), on the host routes, which promise the
-CPU's projection (the F2-A tail and the F2-B restart, cuda_tail host-mlsmr);
+CPU's projection (the F2-A tail, host-mlsmr, and F2-B restart, host-mlsmr-restart);
 on the device routes (the 2.30.1 device tail and device restart, and a CG stage
 that converged) the value is recorded without PASS/FAIL, labelled
 DEVICE_ROUTE_UNGRADED_RESIDUALS (coordinator, 08nov2026: missing coverage, the
@@ -84,15 +84,15 @@ XHDFE_CUDA_TAIL_HANDOVER=0 keeps the 2.30.1 budget and accounting
 (iterations = CG + device LSMR, budget max_iter - CG, the CG stage not
 charged with the sweeps).
 Route-dependent variants run up to RESTART_ATTEMPTS = 5 fits each and stop at
-the restarts they need (default: 3; the others: 1). Every fit, whatever its
-route, must be converged, certified, on the GPU, within the floors and the
-residual bound; the F2-B contract (route, cuda_tail, method, ledger, probe
+the restarts they need (default: 3; the others: 1). Every fit must converge,
+certify, report which backend contributed to the accepted projection and
+meet the floors and applicable residual bound. The F2-B contract (route, cuda_tail, method, ledger, probe
 lines rebuilt, one selector evaluation) is checked on the fits that restarted;
 the route of every fit is recorded. A variant with no restart in its 5 fits is
 labelled NOT_EXERCISED_ROUTE (missing coverage, not a pass).
 * cpu_d10m3_1e10: CPU Comparable at tol 1e-10, the reference.
-* cuda_d10m3_1e10 (default): restart->host-mlsmr, host-mlsmr (2), method 6,
-  the selector auto-mlsmr applicable and evaluated once.
+* cuda_d10m3_1e10 (default): restart->host-mlsmr, host-mlsmr-restart (3), method 6,
+  gpu_attempted=1, gpu_used=0, status 9 and the selector auto-mlsmr evaluated once.
 * cuda_d10m3_1e10_budget_small (max_iter 1500): the CG stage is limited to
   1500 - IT and stops there; the restart has no budget: refused, no
   estimates, the message reports iterations=1500/1500, the ledger
@@ -198,6 +198,9 @@ def worker(module, source, threads, out, mode='reghdfe-comparable', method='auto
         converged=bool(reg.converged_), certified=bool(reg.precision_certified_),
         iterations=int(reg.num_iterations_), method=int(reg.absorption_method_used),
         gpu_used=bool(reg.gpu_used_), gpu_status_code=int(reg.gpu_status_code_),
+        gpu_attempted=bool(reg.gpu_attempted_),
+        gpu_absorption_converged=bool(reg.gpu_absorption_converged_),
+        gpu_absorption_iterations=int(reg.gpu_absorption_iterations_),
         cuda_tail=str(reg.cuda_tail_), cuda_tail_code=int(reg.cuda_tail_code_),
         threads_used=int(reg.threads_used_))
     residuals = np.asarray(reg.residuals_, dtype=np.float64)
@@ -283,13 +286,14 @@ def floors(reference, candidate):
 
 
 def accounting(result):
-    """IT + device probe + host iterations, from the hand-over trace."""
+    """Check the device and total iterations against the hand-over trace."""
     if len(result['handovers']) != 1:
         return False
     h = result['handovers'][0]
+    device_iterations = int(h['completed']) + int(h['device_iterations'])
     return (h['outcome'] == 'host-mlsmr' and
-            result['iterations'] == (int(h['completed']) + int(h['device_iterations']) +
-                                     int(h['host_iterations'])) and
+            result['gpu_absorption_iterations'] == device_iterations and
+            result['iterations'] == device_iterations + int(h['host_iterations']) and
             int(h['host_budget']) >= int(h['host_iterations']) and
             0 < result['iterations'] <= MAX_ITER)
 
@@ -347,6 +351,9 @@ def restart_problems(result, mode, outcome, max_iter=MAX_ITER):
                 int(r['iterations']) == counted + device + host):
             problems.append(f'host ledger: device {device} host {host}/{r["host_budget"]} '
                             f'iterations {r["iterations"]} != {counted} + {device} + {host}')
+        if result.get('gpu_absorption_iterations') != counted + device:
+            problems.append(f"reported GPU iterations {result.get('gpu_absorption_iterations')} "
+                            f"!= {counted} + {device}")
         restart_probes = [p for p in result['probes'] if p.get('stage') == 'restart']
         if not restart_probes or any(int(p['budget']) != budget for p in restart_probes):
             problems.append('restart probe lines missing or with a budget other than the ledger')
@@ -509,7 +516,7 @@ def main():
                   f"CPU floors b {r['b_ratio']:.3g} V {r['V_ratio']:.3g}")
         if resid:
             rel = r.get('residuals_rel', 'NOT_EXECUTED')
-            if r.get('cuda_tail') == 'host-mlsmr':
+            if r.get('cuda_tail') in ('host-mlsmr', 'host-mlsmr-restart'):
                 # Host routes reproduce the CPU route: hard check (harness bound).
                 r['residuals_grade'] = 'GRADED'
                 if not isinstance(rel, float):
@@ -670,7 +677,7 @@ def main():
             def restart_variant(name, mode, outcome, method_used, tail, restart_checks,
                                 extra=None, method='auto', want=1, max_iter=MAX_ITER):
                 """Up to RESTART_ATTEMPTS fits; stop after `want` restarts. Every fit:
-                converged, certified, GPU, floors, residuals, route recorded; the
+                converged, certified, provenance, floors, residuals, route recorded; the
                 F2-B contract on the fits that restarted."""
                 fits, restarted = [], []
                 for attempt in range(1, RESTART_ATTEMPTS + 1):
@@ -682,9 +689,17 @@ def main():
                         r['route'] = 'failed'
                         continue
                     r['route'] = route_of(r)
-                    check(r['gpu_used'] and r['gpu_status_code'] == 1 and r['converged'] and
-                          r['certified'] and 0 < r['iterations'] <= max_iter, r['label'],
-                          'no real GPU use, not converged/certified or iterations out of budget')
+                    check(r['converged'] and r['certified'] and
+                          0 < r['iterations'] <= max_iter, r['label'],
+                          'not converged/certified or iterations out of budget')
+                    host_restart = (r['route'] == 'restart' and
+                                    r['restarts'][0]['outcome'] == 'restart->host-mlsmr')
+                    check(r['gpu_attempted'] and r['gpu_used'] == (not host_restart) and
+                          r['gpu_absorption_converged'] == (not host_restart) and
+                          r['gpu_status_code'] == (9 if host_restart else 1), r['label'],
+                          'GPU diagnostics do not identify the accepted projection')
+                    if host_restart:
+                        check(r['cuda_tail_code'] == 3, r['label'], 'CPU restart must report tail 3')
                     grade(r, ref10)
                     check_probes(r)
                     if r['route'] == 'restart':
@@ -719,7 +734,7 @@ def main():
                       'the restart probe must ask the applicable selector exactly once')
 
             restart_variant('cuda_d10m3_1e10', 'adaptive', 'restart->host-mlsmr', METHOD_MLSMR,
-                            'host-mlsmr', default_checks, want=RESTART_REPEATS)
+                            'host-mlsmr-restart', default_checks, want=RESTART_REPEATS)
             # Cumulative budget (round 2): the CG stage gets what the sweeps left.
             for label, extra in (('cuda_d10m3_1e10_budget_small', None),
                                  ('cuda_d10m3_1e10_budget_small_off',
@@ -762,7 +777,7 @@ def main():
                       f'the restart must fit in what is left of {BUDGET_ENOUGH}')
 
             restart_variant('cuda_d10m3_1e10_budget_enough', 'adaptive', 'restart->host-mlsmr',
-                            METHOD_MLSMR, 'host-mlsmr', budget_checks, max_iter=BUDGET_ENOUGH)
+                            METHOD_MLSMR, 'host-mlsmr-restart', budget_checks, max_iter=BUDGET_ENOUGH)
             if args.slow:
                 restart_variant('cuda_d10m3_1e10_off', 'off', 'restart->device-lsmr',
                                 METHOD_LSMR, 'none', lambda r: None,
@@ -774,7 +789,7 @@ def main():
                           r['label'], 'force must hand the restart over after one device iteration')
 
                 restart_variant('cuda_d10m3_1e10_force', 'force', 'restart->host-mlsmr',
-                                METHOD_MLSMR, 'host-mlsmr', force_checks,
+                                METHOD_MLSMR, 'host-mlsmr-restart', force_checks,
                                 extra=dict(XHDFE_CUDA_TAIL_HANDOVER='force'))
 
                 def sweep_checks(r):

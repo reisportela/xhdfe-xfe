@@ -4,6 +4,7 @@
 // generated for fe_absorption.cpp does not change with the tier.
 
 #include "reduced_schur_pcg_entry.hpp"
+#include "fit_optimisation_log.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -51,10 +52,10 @@ void emit_final(const std::string& fields) {
 }
 
 bool companion_enabled() {
-    static const bool enabled = [] {
-        const char* e = std::getenv("XHDFE_REDUCED_PCG_COMPANION");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
-    }();
+    namespace opt = optimisation;
+    const auto enabled = runtime_cached([] { return opt::exact_switch("XHDFE_REDUCED_PCG_COMPANION", false); });
+    opt::inherited(opt::Feature::Companion, enabled);
+    if (!enabled) opt::off(opt::Feature::Companion);
     return enabled;
 }
 
@@ -64,10 +65,9 @@ bool companion_enabled() {
 // (reduced_pcg_chat_stop_applies). Read once per process; the stop, the
 // declines and the cache tag all follow this one reading.
 bool chat_stop_switch() {
-    static const bool on = [] {
-        const char* e = std::getenv("XHDFE_REDUCED_PCG_CHAT_STOP");
-        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
-    }();
+    const auto on = runtime_cached([] { return optimisation::exact_switch("XHDFE_REDUCED_PCG_CHAT_STOP", true); });
+    optimisation::inherited(optimisation::Feature::ChatStop, on);
+    if (!on) optimisation::off(optimisation::Feature::ChatStop);
     return on;
 }
 
@@ -76,12 +76,11 @@ bool chat_stop_switch() {
 // value (kReducedPcgJointBuiltIn, on). Read once per process, in this one place; a fit's own request
 // (HdfeOptions::reduced_pcg_joint) overrides it (reduced_pcg_joint_effective).
 bool joint_switch() {
-    static const bool on = [] {
-        const char* e = std::getenv("XHDFE_REDUCED_PCG_JOINT");
-        if (e != nullptr && e[0] == '0' && e[1] == '\0') return false;
-        if (e != nullptr && e[0] == '1' && e[1] == '\0') return true;
-        return kReducedPcgJointBuiltIn;
-    }();
+    const auto on = runtime_cached([] {
+        return optimisation::exact_switch("XHDFE_REDUCED_PCG_JOINT", kReducedPcgJointBuiltIn);
+    });
+    optimisation::inherited(optimisation::Feature::Joint, on);
+    if (!on) optimisation::off(optimisation::Feature::Joint);
     return on;
 }
 
@@ -154,15 +153,16 @@ bool joint_tolerance_ok(double tol) {
 // else, or nothing, keeps the default. The bits of the fit do not depend on
 // it. Read once per process.
 int prefetch_cells_switch(int fallback) {
-    static const int value = [] {
-        const char* e = std::getenv("XHDFE_REDUCED_PCG_PREFETCH");
+    const int value = runtime_cached([] {
+        const char* e = runtime_value("XHDFE_REDUCED_PCG_PREFETCH");
         if (e == nullptr || e[0] == '\0') return -1;
         char* end = nullptr;
         const long parsed = std::strtol(e, &end, 10);
         if (end == e || *end != '\0' || parsed < 0 || parsed > 4096) return -1;
         return static_cast<int>(parsed);
-    }();
-    return value >= 0 ? value : fallback;
+    });
+    return optimisation::env_tuning("XHDFE_REDUCED_PCG_PREFETCH",
+        value >= 0 ? value : fallback, value >= 0 ? optimisation::Environment : optimisation::Builtin);
 }
 
 // XHDFE_REDUCED_PCG_APPLY_FINE (package A, item A1, 22nov2026; package D,
@@ -179,17 +179,16 @@ struct ApplyFineProcess {
     bool from_environment = false;
 };
 
-const ApplyFineProcess& apply_fine_process() {
-    static const ApplyFineProcess process = [] {
+ApplyFineProcess apply_fine_process() {
+    return runtime_cached([] {
         ApplyFineProcess p;
-        const int parsed = rp::parse_apply_fine_request(std::getenv("XHDFE_REDUCED_PCG_APPLY_FINE"));
+        const int parsed = rp::parse_apply_fine_request(runtime_value("XHDFE_REDUCED_PCG_APPLY_FINE"));
         if (parsed != 0) {
             p.value = parsed;
             p.from_environment = true;
         }
         return p;
-    }();
-    return process;
+    });
 }
 
 static_assert(rp::kApplyFineAuto == kReducedPcgApplyFineAuto,
@@ -425,31 +424,27 @@ double since(std::chrono::steady_clock::time_point t0) {
 // Verifications/perf_stata_path_20261114/fase2/DESENHO_FASE2.md, section 6);
 // anything else, or nothing, hands it the attempt's codes. Read once per process.
 bool shared_fe_coding_enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("XHDFE_SHARED_FE_CODING");
-        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
-    }();
-    return on;
+    namespace opt = optimisation;
+    const auto request = runtime_cached([] { return opt::exact_switch("XHDFE_SHARED_FE_CODING", true); });
+    return opt::env_tuning("XHDFE_SHARED_FE_CODING", request.value, request.source);
 }
 
 }  // namespace
 
 bool reduced_pcg_enabled() {
-    static const bool enabled = [] {
-        const char* e = std::getenv("XHDFE_REDUCED_PCG");
-        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
-    }();
+    const auto enabled = runtime_cached([] { return optimisation::exact_switch("XHDFE_REDUCED_PCG", true); });
+    optimisation::inherited(optimisation::Feature::Reduced, enabled);
+    if (!enabled) optimisation::off(optimisation::Feature::Reduced);
     return enabled;
 }
 
 int reduced_pcg_trace_level() {
-    static const int level = [] {
-        const char* e = std::getenv("XHDFE_REDUCED_PCG_TRACE");
+    return runtime_cached([] {
+        const char* e = runtime_value("XHDFE_REDUCED_PCG_TRACE");
         // An empty value is level 0; e[1] is read only after e[0] proved non-empty.
         if (e == nullptr || e[0] == '\0' || e[1] != '\0') return 0;
         return e[0] == '1' ? 1 : (e[0] == '2' ? 2 : 0);
-    }();
-    return level;
+    });
 }
 
 bool reduced_pcg_effective(const HdfeOptions& options) {
@@ -476,10 +471,9 @@ bool reduced_pcg_chat_stop_applies(const HdfeOptions& options, double accept_tri
 bool reduced_pcg_split_effective(const HdfeOptions& options) noexcept {
     if (options.reduced_pcg_split != ReducedPcgRequest::Default)
         return options.reduced_pcg_split == ReducedPcgRequest::On;
-    static const bool enabled = [] {
-        const char* value = std::getenv("XHDFE_REDUCED_PCG_SPLIT");
-        return value != nullptr && value[0] == '1' && value[1] == '\0';
-    }();
+    const auto enabled = runtime_cached([] { return optimisation::exact_switch("XHDFE_REDUCED_PCG_SPLIT", false); });
+    optimisation::inherited(optimisation::Feature::Split, enabled);
+    if (!enabled) optimisation::off(optimisation::Feature::Split);
     return enabled;
 }
 
@@ -519,7 +513,9 @@ int reduced_pcg_apply_fine_request(const HdfeOptions& options) {
 
 int reduced_pcg_apply_fine_source(const HdfeOptions& options) {
     if (fit_requests_apply_fine(options)) return 1;
-    return apply_fine_process().from_environment ? 2 : 3;
+    if (!apply_fine_process().from_environment) return 3;
+    const auto source = optimisation::setting_source("XHDFE_REDUCED_PCG_APPLY_FINE", optimisation::Environment);
+    return source == optimisation::Option ? 1 : source == optimisation::Global ? 4 : 2;
 }
 
 int reduced_pcg_apply_fine_effective(const HdfeOptions& options) {
@@ -702,6 +698,90 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     double compact_seconds = 0.0, certificate_seconds = 0.0;
     int eliminated = -1;
     std::vector<int> levels(static_cast<std::size_t>(k), 0);
+    // The solver already reports the split and joint applications. Fold this
+    // attempt at its final decision, including refusals before its certificate.
+    const auto record_partitions = [&](bool accepted, const char* failure) noexcept {
+        using namespace optimisation;
+        if (!current) return;
+        if (retry.ran) {
+            optimisation::start(Feature::Fine);
+            reject(Feature::Fine, "memory", Coarse);
+        }
+        if (report.apply_parts > 0) {
+            gate(Feature::Fine, true);
+            if (report.apply_fine_alloc_failed) {
+                optimisation::start(Feature::Fine);
+                reject(Feature::Fine, "alloc", Coarse);
+            }
+            if (report.hinted_applies > 0) {
+                optimisation::start(Feature::Fine);
+                if (!accepted) reject(Feature::Fine, failure);
+                else if (report.apply_fine_used > 1) accept(Feature::Fine, report.apply_fine_used);
+                else (*current)[Feature::Fine].effective = 1.0;
+            }
+        }
+        if (report.split_reason != rp::kSplitOff) {
+            const auto code = report.split_reason;
+            const auto why = rp::split_reason_name(code);
+            const bool admitted = code == rp::kSplitUsed || code == rp::kSplitUnused ||
+                                  code == rp::kSplitGeometry || code == rp::kSplitAlloc;
+            gate(Feature::Split, admitted, why);
+            if (code == rp::kSplitUnused) state(Feature::Split, NotTriggered, "unused", FullOperator);
+            else if (admitted) {
+                optimisation::start(Feature::Split);
+                if (accepted && report.split_applies > 0) accept(Feature::Split, report.split_applies);
+                else reject(Feature::Split, code == rp::kSplitUsed ? failure : why,
+                            accepted ? FullOperator : NoAlternative);
+            } else if (accepted) {
+                state(Feature::Split, Ineligible, why, FullOperator);
+            }
+        }
+        if (report.escalation.probes > 0) {
+            optimisation::start(Feature::Joint);
+            if (accepted && report.escalation.applications > 0) {
+                accept(Feature::Joint, report.escalation.applications);
+            } else if (report.escalation.built) {
+                reject(Feature::Joint, failure);
+            } else if (escalation && escalation->status() != rp::escalation::Status::None) {
+                reject(Feature::Joint, escalation->reason(), accepted ? FullOperator : NoAlternative);
+            } else {
+                state(Feature::Joint, NotTriggered, report.escalation.probe_decision,
+                      accepted ? FullOperator : NoAlternative);
+            }
+        }
+        if (escalation) {
+            const auto fold_team = [&](Feature feature, int team, int workers, bool ran) {
+                if (!ran) return;
+                auto& row = (*current)[feature];
+                row.effective = team;
+                if (workers > 1) {
+                    if (accepted && report.escalation.applications > 0) row.accept(team);
+                    else row.reject(report.escalation.built ? failure : escalation->reason(),
+                                    accepted ? FullOperator : NoAlternative);
+                } else if (row.attempts > row.rejected) {
+                    row.reject("serial_team", Serial);
+                } else if (row.fallback == NoAlternative) {
+                    row.fallback = Serial;
+                }
+            };
+            const auto& probe = escalation->probe_report();
+            const auto& pattern = escalation->pattern_report();
+            fold_team(Feature::JointProbe, probe.team, probe.workers, probe.team > 0);
+            fold_team(Feature::JointPattern, pattern.team, pattern.workers, pattern.team > 0);
+            fold_team(Feature::JointValues, escalation->values_team(), escalation->values_workers(),
+                      escalation->values_team() > 0);
+        }
+        if (chat_stop > 0.0 && report.apply_parts > 0) {
+            optimisation::start(Feature::ChatStop);
+            if (accepted) accept(Feature::ChatStop, chat_stop);
+            else reject(Feature::ChatStop, failure);
+        }
+        if ((*current)[Feature::Companion].request == 1.0 && report.hinted_applies > 0) {
+            optimisation::start(Feature::Companion);
+            if (accepted) accept(Feature::Companion, accept_trigger);
+            else reject(Feature::Companion, failure);
+        }
+    };
     auto phases = [&]() {
         if (trace <= 0) return;
         const double iterate = report.split_seconds > 0.0
@@ -916,6 +996,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     };
     // The outcome is recorded first, without allocating; the trace after it.
     auto decline = [&](const char* reason, double rel) -> std::optional<AbsorptionResult> {
+        record_partitions(false, reason);
         if (joint_built()) return discard_joint(reason, rel);
         declined_iterations = report.iterations;
         if (outcome != nullptr) {
@@ -1048,6 +1129,19 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         }
         config.split_short = allow_split && k == 3 && (!joint_requested || joint) &&
                              !options.retain_fixed_effects && reduced_pcg_split_effective(options);
+        if (optimisation::current) {
+            using namespace optimisation;
+            const auto& split = (*current)[Feature::Split];
+            if (split.request == 0.0) off(Feature::Split);
+            else if (!config.split_short) {
+                gate(Feature::Split, false, !allow_split ? "joint_restart" :
+                     options.retain_fixed_effects ? "savefe" : k != 3 ? "fe_count" : "joint_unavailable");
+            }
+            if (engine_creation_failed) {
+                optimisation::start(Feature::Joint);
+                reject(Feature::Joint, "alloc", FullOperator);
+            }
+        }
         // S1 (round 02, Astra): no repetition on the coarse blocks once the joint factor existed; the memory decline
         // then discards the attempt and the tier runs once more without S1, from the original data.
         auto allow_coarse = [&](const rp::Report& first) {
@@ -1162,6 +1256,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             outcome->iterations = report.iterations;
             if (joint_requested) outcome->joint_transient = s1_transient();
         }
+        record_partitions(true, "none");
         return result;
     } catch (const std::bad_alloc&) {
         return decline("memory", -1.0);
@@ -1192,6 +1287,12 @@ std::optional<AbsorptionResult> absorb_reduced_pcg(
         // factor exists, it is discarded whole and the tier runs once more without S1, from the
         // original data, so the fit gets the tier's result without S1, bit for bit.
         const bool joint = allow_joint && reduced_pcg_joint_applies(options, accept_trigger);
+        if (optimisation::current) {
+            using namespace optimisation;
+            auto& row = (*current)[Feature::Joint];
+            if (row.request == 0.0) off(Feature::Joint);
+            else gate(Feature::Joint, joint, allow_joint ? "stop_rule_or_scope" : "savefe");
+        }
         if (!joint)
             return attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations, false, nullptr);
         JointAttempt info;
@@ -1219,8 +1320,12 @@ std::optional<AbsorptionResult> absorb_reduced_pcg(
         }
         declined_iterations = 0;
         // A discarded joint continuation repeats the original tier with the full operator.
-        return attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations, false, nullptr,
-                                   /*allow_split=*/false);
+        auto fallback = attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations,
+                                            false, nullptr, /*allow_split=*/false);
+        if (fallback && optimisation::current) {
+            (*optimisation::current)[optimisation::Feature::Joint].fallback = optimisation::FullOperator;
+        }
+        return fallback;
     } catch (const std::bad_alloc&) {
         return decline_last_resort(outcome, "memory", declined_iterations);
     } catch (const std::exception&) {

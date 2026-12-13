@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.0.0  08dec2026}{...}
+{* *! version 1.0.0  13dec2026}{...}
 {vieweralsosee "xhdfegelbach" "help xhdfegelbach"}{...}
 {vieweralsosee "xhdfegelbachbootstrap" "help xhdfegelbachbootstrap"}{...}
 {vieweralsosee "xhdfegelbachcoefplot" "help xhdfegelbachcoefplot"}{...}
@@ -9,7 +9,7 @@
 {p2col :{cmd:xhdfegelbachetable} {hline 2}}Multi-panel Gelbach tables{p_end}
 {p2colreset}{...}
 
-{pstd}{bf:Version 1.0.0 (08dec2026), distributed with xhdfegelbach 1.6.2.}{p_end}
+{pstd}{bf:Version 1.0.0 (13dec2026), distributed with xhdfegelbach 1.6.2.}{p_end}
 
 
 {title:Syntax}
@@ -23,7 +23,7 @@
 {synoptline}
 {synopt :{opt panels(type)}}{cmd:all}, {cmd:levels}, {cmd:share_base}/{cmd:share_full}, or {cmd:share_movement}/{cmd:share_explained}{p_end}
 {synopt :{opt format(type)}}{cmd:display} (default), {cmd:markdown}/{cmd:md}, {cmd:latex}/{cmd:tex}, {cmd:html}, or {cmd:csv}{p_end}
-{synopt :{opt focal(names)}}X1 names; default {cmd:r(focal_names)}, then {cmd:r(x1_names)}{p_end}
+{synopt :{opt focal(names)}}unique X1 names; default {cmd:r(focal_names)}, then {cmd:r(x1_names)}{p_end}
 {synopt :{opt keep(pattern)}}retain component names matching a regular expression{p_end}
 {synopt :{opt drop(pattern)}}drop matching retained component names{p_end}
 {synopt :{opt exact}}interpret keep/drop as exact name lists{p_end}
@@ -36,7 +36,7 @@
 {synopt :{opt interval(type)}}{cmd:auto} (default), {cmd:normal}, or require {cmd:bootstrap}{p_end}
 {synopt :{opt sharetol(#)}}override the inherited absolute share-denominator threshold{p_end}
 {synopt :{opt sharetmin(#)}}override the inherited weak-denominator t threshold{p_end}
-{synopt :{opt saving(filename)}}write the selected markup format{p_end}
+{synopt :{opt saving(filename)}}write the selected format to a file; {cmd:display} writes plain text{p_end}
 {synopt :{opt replace}}replace an existing output file{p_end}
 {synoptline}
 {p2colreset}{...}
@@ -94,10 +94,13 @@ from a point decomposition. The
 {help xhdfe_examples##bootstrap:public automobile example} produces a
 table with bootstrap intervals.{p_end}
 
-{pstd}After the point decomposition in the NLS example, show the levels panel
-and relabel the selected component. The remaining components are pooled.{p_end}
-{phang2}{cmd:. xhdfegelbachetable, focal(tenure) panels(levels) format(markdown)}
-{cmd:keep("experience") labels("experience = Experience")}{p_end}
+{pstd}Fit a point decomposition using the public automobile dataset. Show
+the levels panel and relabel one component. The remaining components
+are pooled.{p_end}
+{phang2}{cmd:. sysuse auto, clear}{p_end}
+{phang2}{cmd:. xhdfegelbach price, x1(weight) x2groups("size = length : efficiency = mpg")}{p_end}
+{phang2}{cmd:. xhdfegelbachetable, focal(weight) panels(levels) format(markdown)}
+{cmd:keep("efficiency") labels("efficiency = Fuel economy")}{p_end}
 
 {title:Also see}
 

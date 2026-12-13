@@ -188,18 +188,23 @@ stopifnot(m$gpu_used == 1, m$gpu_status == "used")
 
 ## What happens when the GPU cannot be used
 
-If you request the GPU but it can't be honored (you installed a CPU build, no
-device is present, or the GPU path fails), the behavior differs by version:
-
-- **Stata, R and Python are fail-closed**: an explicit CUDA request that cannot
-  be honoured **stops with an error** rather than quietly returning CPU
-  results (Stata error 498; R `stop()`; Python `RuntimeError` "Requested GPU
-  backend is unavailable; CPU fallback is disabled"). Check `gpu_used_` /
-  `e(gpu_used)` / `gpu_used` to confirm actual GPU execution.
+An explicit CUDA request stops with an error if the requested backend is
+unavailable or the fit fails its checks. The solver can return a certified
+CPU restart or the explicitly requested weighted CPU route. Both report
+their own status. Check `gpu_used_`, `e(gpu_used)` or `gpu_used` to confirm
+device work contributed to the fitted projection.
 
 `gpu_status_code` values (Stata `e(gpu_status_code)`, Python
 `reg.gpu_status_code_`): `0` not requested, `1` used, `2` unavailable,
-`3` did not converge on GPU, `4` failed, `5` CPU cache/profile result.
+`3` did not converge on GPU, `4` failed, `5` CPU cache/profile result,
+`7` weighted CPU route, `9` `cpu_restart_after_cuda`.
+
+In eligible unweighted three-effect Comparable fits, `host-mlsmr` identifies
+CPU completion from the CUDA-transformed columns. A restart completed entirely
+on CPU from the original data reports `host-mlsmr-restart`, `gpu_attempted=1`,
+`gpu_used=0`, and status `cpu_restart_after_cuda`. The GPU and host stages
+share one iteration budget. The GPU iteration count identifies the CUDA work
+alone when CPU MLSMR completed the projection.
 
 ## Confirm a build actually has CUDA
 
@@ -224,6 +229,13 @@ device is present, or the GPU path fails), the behavior differs by version:
   argument; a fresh process avoids retaining an old native library.
 - **`nvcc: command not found`** — install the CUDA toolkit and put `nvcc` on
   `PATH` (or set `CUDA_HOME`).
+- **`CUDA Schur could not load its math libraries`** (Stata `r(498)`) — make
+  the matching cuBLAS and cuSPARSE runtime libraries and their dependencies
+  visible to the Linux system loader, for example through `LD_LIBRARY_PATH`
+  set before launch. The solver resolves them on first use and remembers the
+  outcome for the lifetime of the process. Restart Stata, Python or R after
+  making the change. The conventional fit can run with `slopesolver(off)`
+  in Stata or `slope_solver="off"` in Python and R.
 - **`fatal error: cublas_v2.h: No such file or directory`** (or `cusparse.h`)
   — the toolkit lacks the cuBLAS and cuSPARSE development files. Install the
   full toolkit or those two components (packages `libcublas-devel` and
