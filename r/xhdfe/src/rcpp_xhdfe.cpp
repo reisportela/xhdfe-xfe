@@ -453,6 +453,26 @@ void parse_options(const Rcpp::List& opts, hdfe::HdfeOptions& out,
                                    ? hdfe::ReducedPcgRequest::On
                                    : hdfe::ReducedPcgRequest::Off;
     }
+    // The joint factor of the CPU tier (absent follows XHDFE_REDUCED_PCG_JOINT,
+    // else on) and its product through the employment runs (absent: on; no
+    // environment variable is read).
+    if (opt_has<bool>(opts, "reduced_pcg_joint")) {
+        out.reduced_pcg_joint = Rcpp::as<bool>(opts["reduced_pcg_joint"])
+                                    ? hdfe::ReducedPcgRequest::On
+                                    : hdfe::ReducedPcgRequest::Off;
+    }
+    if (opt_has<bool>(opts, "reduced_pcg_runs")) {
+        out.reduced_pcg_runs = Rcpp::as<bool>(opts["reduced_pcg_runs"])
+                                   ? hdfe::ReducedPcgRequest::On
+                                   : hdfe::ReducedPcgRequest::Off;
+    }
+    // The experimental short-effect operator of the CPU tier (absent follows
+    // XHDFE_REDUCED_PCG_SPLIT, exactly 1 on, else off).
+    if (opt_has<bool>(opts, "reduced_pcg_split")) {
+        out.reduced_pcg_split = Rcpp::as<bool>(opts["reduced_pcg_split"])
+                                    ? hdfe::ReducedPcgRequest::On
+                                    : hdfe::ReducedPcgRequest::Off;
+    }
     if (opt_has<bool>(opts, "weighted_cpu_route")) {
         out.weighted_cpu_route = Rcpp::as<bool>(opts["weighted_cpu_route"]);
     }
@@ -905,7 +925,9 @@ Rcpp::List xhdfe_cpp_partial_out(Rcpp::NumericVector y,
     out["slope_accuracy_retry_iterations"] = partial.slope_accuracy_retry_iterations;
     out["slope_internal_tolerance"] = partial.slope_internal_tolerance;
     out["precision_certified"] = partial.precision_certified;
-    out["schwarz_used"] = partial.schwarz_used;
+    // Package B (14dec2026): TRUE when the Schwarz absorber produced the published
+    // transform, a cache hit included (the attempt flag is not restored by a hit).
+    out["schwarz_used"] = partial.schwarz_projection;
     out["mlsmr_used"] = partial.mlsmr_used;
     out["gpu_used"] = partial.gpu_used;
     out["gpu_status_code"] = partial.gpu_status_code;

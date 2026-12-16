@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.9.0  13dec2026}{...}
+{* *! version 1.10.0  17dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xhdfeconnected" "help xhdfeconnected"}{...}
 {vieweralsosee "xhdfegelbach" "help xhdfegelbach"}{...}
@@ -47,6 +47,7 @@
 {synopt :{opt directmax:firms(#)}}firm cap for the direct sparse solve (default 50000){p_end}
 {synopt :{opt cgtol(#)}}two-way solver tolerance (default 1e-10){p_end}
 {synopt :{opt fwltol(#)}}absorber tolerance for the control step (default 1e-10){p_end}
+{synopt :{opt compat:ibility(mode)}}{cmd:stata} (default) or {cmd:environment}: where the engine's settings come from{p_end}
 
 {syntab:Output}
 {synopt :{opt verb:ose}}stream the active phase live (leave-out set, FWL, solver, JLA draws d/D with elapsed/ETA, SE sims, ...){p_end}
@@ -270,10 +271,11 @@ and a strict residual certificate without relaxing {opt fwltol()}; the two-way
 solver remains independently eligible for real CUDA execution.
 
 {phang}{opt threads(#)} sets the OpenMP request for this command (0 =
-automatic policy). A positive request bypasses workload and environment
-heuristics and is limited only by the logical-processor/OpenMP capacity
-visible to the process. The leave-out sample, FWL absorber, and two-way KSS
-solver report their effective teams and useful-worker counts separately.
+automatic policy). A positive request bypasses the workload heuristics (and,
+with {cmd:compatibility(environment)}, {cmd:XHDFE_AKM_TEAM}) and is limited
+only by the logical-processor/OpenMP capacity visible to the process. The
+leave-out sample, FWL absorber, and two-way KSS solver report their effective
+teams and useful-worker counts separately.
 
 {phang}{opt directmaxfirms(#)} caps the firm dimension for the direct sparse
 Cholesky solve (default 50000); larger problems use preconditioned CG.
@@ -282,7 +284,19 @@ Cholesky solve (default 50000); larger problems use preconditioned CG.
 {opt fwltol(#)} is the absorber tolerance for the {opt controls()} step
 (default 1e-10).
 
-{phang}{it:Advanced performance environment variables} (defaults are tuned;
+{phang}{opt compatibility(stata|environment)} says where the settings of the
+call come from. With {it:stata}, the default, the call ignores process
+environment settings for the command: only its options count, as in
+{help xhdfe##runtime_settings:xhdfe}, and the variables below keep their
+built-in values. With {it:environment} the recognised {cmd:XHDFE_} variables of
+the process act on the call, as with packages up to 2.42.0. The two can
+alternate within a session; {cmd:r(compatibility)} records the mode. An
+{cmd:xhdfe.plugin} of an earlier version, still loaded after the package was
+replaced, is refused with error r(498): restart Stata.
+
+{phang}{it:Advanced performance environment variables}, read only in calls with
+{cmd:compatibility(environment)}; from package 2.43.0 a call with the default
+{cmd:compatibility(stata)} uses the built-in values given here (defaults are tuned;
 override only for diagnostics or unusual hardware; none changes the default
 numeric output). With {cmd:threads(0)}, {cmd:XHDFE_AKM_TEAM} tunes the
 automatic per-iteration solver team. A positive {cmd:threads()} request
@@ -380,6 +394,7 @@ precision certificate{p_end}
 {synopt:{cmd:r(cmd)}}{cmd:xhdfeakm}{p_end}
 {synopt:{cmd:r(leave_out_level)}}the leave-out unit used{p_end}
 {synopt:{cmd:r(sigma_centering)}}{cmd:leaveouttwoway} or {cmd:person_year}{p_end}
+{synopt:{cmd:r(compatibility)}}{cmd:stata} or {cmd:environment}: where the settings of the call came from{p_end}
 {synopt:{cmd:r(inference_method)}}{cmd:worker_projection} with invariant-mode inference{p_end}
 {synopt:{cmd:r(inference_cluster)}}{cmd:worker} for that inference{p_end}
 {synopt:{cmd:r(inference_backend)}}{cmd:cpu} for that inference{p_end}

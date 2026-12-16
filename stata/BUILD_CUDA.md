@@ -44,10 +44,9 @@ Outputs:
 
 ## Stata-side verification
 
-Always check which ado/plugin is being used:
+In a new Stata session, always check which ado/plugin is being used:
 
 ```stata
-discard
 adopath ++ "/PATH/TO/xhdfe/stata"
 which xhdfe
 which xfepout
@@ -55,13 +54,9 @@ which xfepout
 
 `which` should point to this repository's `stata/` folder.
 
-If you rebuilt or switched plugin binaries in the same Stata session, run:
-
-```stata
-discard
-```
-
-before rerunning `xhdfe` or `xfepout`.
+If you rebuilt or switched plugin binaries while Stata was open, restart Stata
+before rerunning `xhdfe` or `xfepout`: a session keeps the plugin it loaded
+first, and `discard` does not unload it.
 
 Then verify CUDA usage:
 
@@ -92,7 +87,7 @@ Typical causes:
 
 - the plugin was rebuilt without `--cuda auto` or another CUDA enable flag
 - the wrong plugin is being picked up on the `adopath`
-- Stata is still holding an older plugin in memory after a rebuild or plugin-path switch; run `discard` with no arguments
+- Stata is still holding an older plugin in memory after a rebuild or plugin-path switch; restart Stata
 - CUDA is unavailable at runtime
 
 ## Notes

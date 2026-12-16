@@ -6,12 +6,13 @@
 * receives the files (synthetic data only, numthreads(1), CPU):
 *
 *   XHDFE_STATA_ADOPATH=<package>/stata stata-mp -b do string_id_encoding_contract.do codes
-*   XHDFE_STATA_ADOPATH=<package>/stata XHDFE_PROFILE_CPU=1 stata-mp -b do string_id_encoding_contract.do profile
+*   XHDFE_STATA_ADOPATH=<package>/stata stata-mp -b do string_id_encoding_contract.do profile
 *   XHDFE_STATA_ADOPATH=<package>/stata stata-mp -b do string_id_encoding_contract.do battery patched
 *   XHDFE_STATA_ADOPATH=<package>/stata stata-mp -b do string_id_encoding_contract.do battery native
 *   stata-mp -b do string_id_encoding_contract.do compare
 *
-* XHDFE_PROFILE_CPU must be unset in every process but profile. The native arm
+* No process needs an XHDFE_ variable other than the package's path: xhdfe reads
+* its profile switch from the fit's settings, not from the environment. The native arm
 * is the same package and plugin, loaded the same way (run), with
 * _xhdfe_string_group replaced, in this test only, by a program that runs
 * "egen long target = group(varlist) if touse", which is what the ado did at
@@ -36,7 +37,9 @@
 *          strict mode it stops, Break (rc 1) always stops, and nothing is left
 *          behind; prints what the helper and egen leave in r(); shows which
 *          calls reach the helper.
-* profile: under XHDFE_PROFILE_CPU, the fallback prints its one profile line.
+* profile: with the helper's profile option, and with optsettings(profile_cpu(on))
+*          on the command, the fallback prints its one profile line; without
+*          them it prints none.
 * battery: the same fits in each arm, with the return code each must give and,
 *          after a successful fit, e(converged) 1 and e(gpu_used) 0; written in
 *          %21x: e(b), the whole e(V), N, df_r, rss, rank, df_a, df_m, the
@@ -223,7 +226,8 @@ void s4_native_file(string scalar out)
     fput(fh, "    version 16.0")
     fput(fh, "    gettoken target 0 : 0")
     fput(fh, "    gettoken touse 0 : 0")
-    fput(fh, "    syntax varlist")
+    // The ado calls the helper with its profile option (empty or "profile"): the program accepts the same syntax.
+    fput(fh, "    syntax varlist [, PROFILE]")
     fput(fh, "    scalar s4_native_calls = scalar(s4_native_calls) + 1")
     fput(fh, "    quietly egen long " + bq + "target" + sq + " = group(" + bq + "varlist" + sq + ") if " + bq + "touse" + sq)
     fput(fh, "end")
@@ -744,8 +748,11 @@ if ("`mode'" == "codes") {
 * profile
 * ---------------------------------------------------------------------------
 if ("`mode'" == "profile") {
-    local profile : environment XHDFE_PROFILE_CPU
-    if (`"`adopath'"' == "" | "`profile'" != "1") error 198
+    * Package T (16dec2026): xhdfe reads its profile switch from the fit's settings (optsettings(), or the session's
+    * $XHDFE_OPTSETTINGS), never from the process environment outside compatibility(environment), and passes it to
+    * the helper as its profile option. The step therefore asks for the line through the option and the setting; the
+    * same calls without them must print no line, so that the step can fail.
+    if (`"`adopath'"' == "") error 198
     adopath ++ `"`adopath'"'
     run `"`adopath'/xhdfe.ado"'
     s4_data
@@ -753,22 +760,29 @@ if ("`mode'" == "profile") {
     quietly egen long s4_eref = group(s_many) if t_all
     s4_mata_fault error
     global XHDFE_STRING_GROUP_STRICT ""
-    * The helper alone, and the command as a user calls it (noisily).
-    log using "string_id_encoding_profile.log", text replace name(s4profile) nomsg
-    capture noisily _xhdfe_string_group s4_f t_all s_many
-    local rc = _rc
-    log close s4profile
-    assert `rc' == 0
-    assert s4_f == s4_eref
-    s4_log_count "string_id_encoding_profile.log" "ado_profile label=string_group_fallback rc=3498"
-    assert r(found) == 1
-    log using "string_id_encoding_profile_fit.log", text replace name(s4profile) nomsg
-    capture noisily xhdfe y x1 x2, absorb(s_many year) numthreads(1)
-    local rc = _rc
-    log close s4profile
-    assert `rc' == 0
-    s4_log_count "string_id_encoding_profile_fit.log" "ado_profile label=string_group_fallback rc=3498"
-    assert r(found) == 1
+    * The helper alone, and the command as a user calls it (noisily); first without the switch, then with it.
+    foreach switch in off on {
+        local helper_option = cond("`switch'" == "on", ", profile", "")
+        local fit_option = cond("`switch'" == "on", "optsettings(profile_cpu(on))", "")
+        local expect = ("`switch'" == "on")
+        log using "string_id_encoding_profile_`switch'.log", text replace name(s4profile) nomsg
+        capture noisily _xhdfe_string_group s4_f t_all s_many `helper_option'
+        local rc = _rc
+        log close s4profile
+        assert `rc' == 0
+        assert s4_f == s4_eref
+        drop s4_f
+        s4_log_count "string_id_encoding_profile_`switch'.log" "ado_profile label=string_group_fallback rc=3498"
+        assert r(found) == `expect'
+        log using "string_id_encoding_profile_fit_`switch'.log", text replace name(s4profile) nomsg
+        capture noisily xhdfe y x1 x2, absorb(s_many year) numthreads(1) `fit_option'
+        local rc = _rc
+        log close s4profile
+        assert `rc' == 0
+        s4_log_count "string_id_encoding_profile_fit_`switch'.log" "ado_profile label=string_group_fallback rc=3498"
+        assert r(found) == `expect'
+        display "STRING_ID_PROFILE switch `switch': helper and fit print " r(found) " fallback line(s)"
+    }
     display "STRING_ID_ENCODING_PROFILE_PASS"
     exit
 }

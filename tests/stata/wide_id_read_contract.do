@@ -3,8 +3,9 @@
 * fused pass, straight into (value, row) pairs, and ranked on the team, with
 * today's codes. Old package against new on synthetic data only.
 * tests/stata/wide_id_read_contract.sh runs each mode in a fresh Stata process,
-* in its own folder, with the package on XHDFE_STATA_ADOPATH and
-* XHDFE_PROFILE_CPU=1 (the positive controls read stderr):
+* in its own folder, with the package on XHDFE_STATA_ADOPATH and the leg's
+* settings in WR_SETTINGS (profile_cpu(on), whose lines on stderr the positive
+* controls read, among them):
 *
 *   fit               every case below; e() (each scalar, macro and matrix, with
 *                     names), e(sample) (count and a signature), the signature,
@@ -23,7 +24,7 @@ version 16
 clear all
 set more off
 set linesize 255
-args mode leg other
+args mode leg other scope
 local adopath : env XHDFE_STATA_ADOPATH
 while (strlen(`"`adopath'"') > 1 & substr(`"`adopath'"', -1, 1) == "/") {
     local adopath = substr(`"`adopath'"', 1, strlen(`"`adopath'"') - 1)
@@ -84,6 +85,20 @@ program define wr_group_data
     }
 end
 
+* A text of any length posted in pieces of at most 2000 characters, i = 1, 2, ... (j = the number of pieces), so
+* that the str2045 column keeps every character (package T, 16dec2026: e() macros of today's xhdfe, among them the
+* settings and diagnostics it records, can exceed 2045 characters, which the earlier assert refused).
+capture program drop wr_post_text
+program define wr_post_text
+    args tag kind name text
+    local length = strlen(`"`macval(text)'"')
+    local pieces = max(1, ceil(`length' / 2000))
+    forvalues p = 1/`pieces' {
+        local piece = substr(`"`macval(text)'"', 2000 * (`p' - 1) + 1, 2000)
+        post WRPOST ("`tag'") ("`kind'") ("`name'") (`p') (`pieces') (`length') (`"`macval(piece)'"')
+    }
+end
+
 * rc, every e() scalar, macro and matrix (with names), e(sample) and the data.
 capture program drop wr_record
 program define wr_record
@@ -95,8 +110,7 @@ program define wr_record
     }
     local mc : e(macros)
     foreach m of local mc {
-        assert strlen(`"`e(`m')'"') < 2045
-        post WRPOST ("`tag'") ("macro") ("`m'") (0) (0) (.) (`"`e(`m')'"')
+        wr_post_text "`tag'" macro "`m'" `"`e(`m')'"'
     }
     local mt : e(matrices)
     foreach m of local mt {
@@ -104,9 +118,8 @@ program define wr_record
         matrix `M' = e(`m')
         local rn : rownames `M'
         local cn : colnames `M'
-        assert strlen(`"`rn'"') < 2045 & strlen(`"`cn'"') < 2045
-        post WRPOST ("`tag'") ("rownames") ("`m'") (0) (0) (.) (`"`rn'"')
-        post WRPOST ("`tag'") ("colnames") ("`m'") (0) (0) (.) (`"`cn'"')
+        wr_post_text "`tag'" rownames "`m'" `"`rn'"'
+        wr_post_text "`tag'" colnames "`m'" `"`cn'"'
         forvalues i = 1/`=rowsof(`M')' {
             forvalues j = 1/`=colsof(`M')' {
                 post WRPOST ("`tag'") ("matrix") ("`m'") (`i') (`j') (`M'[`i', `j']) ("")
@@ -119,9 +132,9 @@ program define wr_record
     foreach v of local vl {
         local types "`types' `: type `v''"
     }
-    assert strlen(`"`vl'"') < 2045 & strlen(`"`types'"') < 2045
-    post WRPOST ("`tag'") ("data") ("varlist") (0) (0) (c(k)) (`"`vl'"')
-    post WRPOST ("`tag'") ("data") ("types") (0) (0) (.) (`"`types'"')
+    post WRPOST ("`tag'") ("data") ("k") (0) (0) (c(k)) ("")
+    wr_post_text "`tag'" data varlist `"`vl'"'
+    wr_post_text "`tag'" data types `"`types'"'
     local sb : sortedby
     post WRPOST ("`tag'") ("data") ("sortedby") (0) (0) (.) (`"`sb'"')
     assert `"`sb'"' == `"`sortbefore'"'
@@ -158,6 +171,13 @@ if ("`adopath'" != "" & "`mode'" != "compare") {
     assert `"`r(fn)'"' == `"`adopath'/xhdfe.ado"'
     display as text `"xhdfe.ado: `r(fn)'"'
 }
+* Package T (16dec2026): xhdfe reads no XHDFE_ variable of the process outside compatibility(environment). The runner
+* gives each leg its settings in WR_SETTINGS (profile_cpu(on) in every leg; wide_id_read(off), fused_read(off),
+* parallel_read(off) or parallel_read_pretouch(off) in the legs that turn one off), which reach every fit through
+* this session list. XHDFE_TEST_WIDE_ID_READ_ANOMALY, a test hook, is still read from the process (anomaly leg).
+local leg_settings : environment WR_SETTINGS
+global XHDFE_OPTSETTINGS `"`leg_settings'"'
+display as text `"wide_id_read_contract settings: $XHDFE_OPTSETTINGS"'
 
 if ("`mode'" == "fit") {
     * postfile takes no strL; str2045 holds every text recorded here.
@@ -198,11 +218,31 @@ if ("`mode'" == "fit") {
     assert value == 198 if substr(tag, 1, 4) == "ind_"
 }
 else if ("`mode'" == "compare") {
+    * scope "results" (package T, 16dec2026), for the legs that switch the read path off or make it fail, against a
+    * reference from before phase 3 (a reference with it runs the same legs; then everything is compared): left out of
+    * both sides are the e(opt_*) macros and matrices, which record the leg's own settings and the routes they produce,
+    * and the read path's own diagnostics, which describe the path the leg changes: the e(read_*) results (package D,
+    * after phase 3) and e(threads_used) and e(parallel_workers_active), which count the read's team (the automatic fit:
+    * 48 with the team read, 16 without). Every estimate, the sample, the saved outputs and the data are compared.
+    * Without it, everything is.
+    if (!inlist("`scope'", "", "all", "results")) {
+        display as error "unknown compare scope `scope'"
+        exit 198
+    }
+    local out_of_scope (substr(name, 1, 4) == "opt_" & kind != "scalar") | ///
+        (inlist(kind, "scalar", "macro") & (substr(name, 1, 5) == "read_" | ///
+        inlist(name, "threads_used", "parallel_workers_active")))
     use "../`other'/wr.dta", clear
+    if ("`scope'" == "results") quietly drop if `out_of_scope'
     rename (value text) (value_b text_b)
     tempfile b
     quietly save `b'
     use "../`leg'/wr.dta", clear
+    if ("`scope'" == "results") {
+        quietly count if `out_of_scope'
+        display as text "read-path diagnostics and e(opt_*) left out (scope results): " r(N) " records"
+        quietly drop if `out_of_scope'
+    }
     merge 1:1 tag kind name i j using `b'
     list tag kind name i j if _merge != 3, noobs abbreviate(24)
     assert _merge == 3
@@ -212,6 +252,12 @@ else if ("`mode'" == "compare") {
     quietly count if timing & !same
     display as text "timing values not compared: " r(N)
     replace same = 1 if timing
+    * The package's version and date, e(version), are its identity, not a result: present in both, not
+    * compared (package I, 2.43.0: the reference can be an earlier release). Every other record is.
+    generate byte identity = kind == "macro" & name == "version"
+    quietly count if identity & !same
+    display as text "version identity not compared: " r(N)
+    replace same = 1 if identity
     list tag kind name i j value value_b if !same, noobs abbreviate(24)
     list tag kind name text text_b if !same & text != text_b, noobs abbreviate(24)
     assert same

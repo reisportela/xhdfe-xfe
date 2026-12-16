@@ -449,8 +449,8 @@ display "`e(gpu_backend)'"          // must be "cuda"
 display "`e(gpu_status)'"           // must be "used"
 ```
 
-If you rebuild or switch the plugin binary inside one Stata session, run
-`discard` (with no arguments) before rerunning.
+If you rebuild or switch the plugin binary while Stata is open, restart Stata
+before rerunning; `discard` does not unload the plugin.
 
 **Python** — select the backend by environment variable (requires a CUDA build):
 

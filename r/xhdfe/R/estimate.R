@@ -11,7 +11,9 @@ build_opts <- function(se_type, tol, maxiter, check_interval, convergence,
                        fe_recovery_method, stats_style, weights_type,
                        groupvar, reduced_pcg = NULL, reduced_pcg_cuda = NULL,
                        weighted_cpu_route = FALSE, reduced_pcg_apply_fine = NULL,
-                       slope_solver = NULL, slope_scores = NULL, slope_csr_owner = NULL) {
+                       slope_solver = NULL, slope_scores = NULL, slope_csr_owner = NULL,
+                       reduced_pcg_joint = NULL, reduced_pcg_runs = NULL,
+                       reduced_pcg_split = NULL) {
   thread_values <- c(threads, default_threads, max_threads)
   if (any(lengths(list(threads, default_threads, max_threads)) != 1L) ||
       any(!is.finite(thread_values)) || any(thread_values < 0) ||
@@ -73,6 +75,20 @@ build_opts <- function(se_type, tol, maxiter, check_interval, convergence,
       stop("reduced_pcg_cuda must be NULL, TRUE or FALSE", call. = FALSE)
     }
     opts$reduced_pcg_cuda <- reduced_pcg_cuda
+  }
+  # The joint factor of the CPU tier (NULL follows XHDFE_REDUCED_PCG_JOINT, else
+  # on), its product through the employment runs (NULL: on; no environment
+  # variable is read) and its experimental short-effect operator (NULL follows
+  # XHDFE_REDUCED_PCG_SPLIT, else off), as in the Python interface.
+  tier_switches <- list(reduced_pcg_joint = reduced_pcg_joint, reduced_pcg_runs = reduced_pcg_runs,
+                        reduced_pcg_split = reduced_pcg_split)
+  for (name in names(tier_switches)) {
+    value <- tier_switches[[name]]
+    if (is.null(value)) next
+    if (!is.logical(value) || length(value) != 1L || is.na(value)) {
+      stop(name, " must be NULL, TRUE or FALSE", call. = FALSE)
+    }
+    opts[[name]] <- value
   }
   # The finer blocks of the tier's segment pass for this fit (package D): NULL
   # follows the process value (XHDFE_REDUCED_PCG_APPLY_FINE, else the built-in

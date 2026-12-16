@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.0.2  13dec2026}{...}
+{* *! version 1.1.0  17dec2026}{...}
 {vieweralsosee "xhdfegelbach" "help xhdfegelbach"}{...}
 {vieweralsosee "xhdfegelbachetable" "help xhdfegelbachetable"}{...}
 {vieweralsosee "xhdfegelbachcoefplot" "help xhdfegelbachcoefplot"}{...}
@@ -9,7 +9,7 @@
 {p2col :{cmd:xhdfegelbachbootstrap} {hline 2}}Full-refit pairs bootstrap for Gelbach coefficient-movement accounting{p_end}
 {p2colreset}{...}
 
-{pstd}{bf:Version 1.0.2 (13dec2026), distributed with xhdfegelbach 1.6.2.}{p_end}
+{pstd}{bf:Version 1.1.0 (17dec2026), distributed with xhdfegelbach 1.7.0.}{p_end}
 
 
 {title:Syntax}
@@ -41,7 +41,9 @@
 The following {help xhdfegelbach} point-estimate options are accepted:
 {opt vce()}, {opt cluster()}, {opt gamma0}, {opt cov0},
 {opt absorbedtargets()}, {opt focal()}, {opt tol()}, {opt threads()},
-{opt gpu}, {opt weightedcpuroute(on|off)}, {opt verbose}, {opt connected()} and {opt connectivityfes()}.
+{opt gpu}, {opt weightedcpuroute(on|off)}, {opt verbose}, {opt connected()}, {opt connectivityfes()} and
+{opt compatibility(stata|environment)}. {opt compatibility()} (default {cmd:stata}) is passed to the point
+fit and to every replication, and {cmd:r(compatibility)} records it; see {help xhdfegelbach}.
 {opt verbose} applies to the point fit. The point VCE and the resampling unit
 are separate choices. Use {helpb xhdfegelbachetable} to report shares and
 intervals from the returned point and bootstrap matrices.{p_end}
@@ -94,7 +96,8 @@ observations.{p_end}
 themselves cure product nonregularity, few-cluster inference, weak
 identification or a normalization-dependent FE split. Existing
 {cmd:xhdfegelbach} diagnostics remain authoritative. They are nevertheless
-the calibrated alternative exposed by the package when
+the calibrated alternative exposed by the package when, in the results of
+{cmd:xhdfegelbach} itself (this command does not return them),
 {cmd:r(share_interval_status)} reports
 {cmd:weak_denominator_delta_method_unreliable} or
 {cmd:r(fe_variance_status)} reports
@@ -152,6 +155,7 @@ point covariance contract {cmd:r(cov)}, {cmd:r(total_cov)},
 {synopt:{cmd:r(interval_status)}}nonregularity qualification{p_end}
 {synopt:{cmd:r(rng)}}Stata RNG reproducibility convention{p_end}
 {synopt:{cmd:r(version)}}bootstrap-command version and date{p_end}
+{synopt:{cmd:r(compatibility)}}{cmd:stata} or {cmd:environment}, the mode of the point fit and of every refit{p_end}
 {synopt:{cmd:r(identity_status)}}point-decomposition accounting identity{p_end}
 {synopt:{cmd:r(groups)}, {cmd:r(x1_names)}, {cmd:r(focal_names)}}component and coefficient ordering metadata{p_end}
 {synopt:{cmd:r(notes)}}point-estimator warnings and qualifications, when nonempty{p_end}

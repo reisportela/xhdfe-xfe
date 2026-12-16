@@ -26,7 +26,9 @@ xhdfe_fit(y, X, fes = NULL,
           backend = c("default", "cpu", "cuda", "metal"),
           reduced_pcg = NULL, reduced_pcg_cuda = NULL, weighted_cpu_route = FALSE,
           reduced_pcg_apply_fine = NULL,
-          slope_solver = NULL, slope_scores = NULL, slope_csr_owner = NULL)
+          slope_solver = NULL, slope_scores = NULL, slope_csr_owner = NULL,
+          reduced_pcg_joint = NULL, reduced_pcg_runs = NULL,
+          reduced_pcg_split = NULL)
 }
 \arguments{
 \item{y}{numeric outcome vector (no \code{NA}s).}
@@ -190,6 +192,13 @@ see \code{\link{xhdfe}}.}
 
 \item{slope_csr_owner}{optional logical for parallel sparse assembly;
 see \code{\link{xhdfe}}.}
+
+\item{reduced_pcg_joint,reduced_pcg_runs,reduced_pcg_split}{\code{NULL}
+(default), \code{TRUE} or \code{FALSE}: the joint factor of that tier, its
+product through runs of consecutive periods and its experimental
+short-effect operator, on CPU fits only; asking for the operator keeps the
+runs out of the fit, also when it then does not apply; see
+\code{\link{xhdfe}}.}
 }
 \value{
 The same \code{"xhdfe"} object documented in

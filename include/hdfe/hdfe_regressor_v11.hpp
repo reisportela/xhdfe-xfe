@@ -3,6 +3,7 @@
 
 #include <Eigen/Dense>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -49,6 +50,19 @@ struct ReducedPcgFineDiagnostics {
     int retry_parts = 0;
     int retry_iterations = 0;
     bool cache_hit = false;
+};
+
+// Package G (G4, 15dec2026): the optional files a fit, a grouped fit or a
+// partial_out() can write, and what became of the last write of each kind:
+// requested when the caller asked for it (mode write, or a path given by an
+// option or the environment), failed when it did not leave the file whole.
+// Reset with every attempt. A failure changes no estimate, mark or return
+// code; a requested one is for the caller to report.
+enum class OptionalFile { FeStructureCache = 0, AbsorptionCache = 1, MobilityProfile = 2 };
+
+struct OptionalFileWrite {
+    bool requested = false;
+    bool failed = false;
 };
 
 struct ThreadingOptions {
@@ -203,10 +217,21 @@ public:
     int resolved_thread_count(int n_rows, int num_fes) const;
     // ReducedPcg when the reduced-system tier published the fit, KrylovPcg when
     // the fit's route was forced to the Krylov-PCG absorber and that absorber
-    // produced the published transform, otherwise the route's method.
+    // produced the published transform, otherwise the route's method. Schwarz
+    // (code 4) when, and only when, the Schwarz absorber produced the published
+    // transform, whatever the internal method (package B, 14dec2026: the method
+    // benchmark keeps its candidate's sweep code while the gate's Schwarz produced
+    // the transform); Lsmr or Mlsmr (codes 5, 6) when the LSMR or MLSMR absorber
+    // produced it under such a sweep code (package C, 14dec2026: the gate's MLSMR in
+    // the method benchmark); an internal Schwarz route whose attempt was abandoned
+    // reports the sweep selected for the fit, as any route without a code of its own.
     AbsorptionMethod absorption_method_used() const noexcept {
         if (reduced_pcg_status_ == 1) return AbsorptionMethod::ReducedPcg;
-        return krylov_pcg_published_ ? AbsorptionMethod::KrylovPcg : method_used_;
+        if (krylov_pcg_published_) return AbsorptionMethod::KrylovPcg;
+        if (schwarz_projection_published_) return AbsorptionMethod::Schwarz;
+        if (mlsmr_projection_published_ != AbsorptionMethod::Auto) return mlsmr_projection_published_;
+        if (method_used_ == AbsorptionMethod::Schwarz) return schwarz_sweep_method_;
+        return method_used_;
     }
     // The reduced-system tier in this fit: status 0 not applicable (tier off,
     // ineligible, not reached), 1 accepted (the tier published the fit, fresh
@@ -221,6 +246,10 @@ public:
     int reduced_pcg_discarded_iterations() const noexcept { return reduced_pcg_discarded_iterations_; }
     // Package D: the finer blocks of the fit (ReducedPcgFineDiagnostics).
     const ReducedPcgFineDiagnostics& reduced_pcg_fine() const noexcept { return reduced_pcg_fine_; }
+    // Package G (G4): the last write of an optional file in this attempt (OptionalFileWrite).
+    const OptionalFileWrite& optional_file_write(OptionalFile kind) const noexcept {
+        return optional_file_writes_[static_cast<std::size_t>(kind)];
+    }
     bool gpu_used() const noexcept { return gpu_used_; }
     int gpu_status_code() const noexcept { return gpu_status_code_; }
     bool gpu_attempted() const noexcept { return gpu_attempted_; }
@@ -291,6 +320,10 @@ private:
     void begin_parallel_observation(const ThreadResolution& resolution);
     void end_parallel_observation();
     void clear_consumable_state() noexcept;
+    // Package G (G4): what became of the write of an optional file (OptionalFileWrite).
+    void note_optional_write(OptionalFile kind, bool requested, bool written) noexcept {
+        optional_file_writes_[static_cast<std::size_t>(kind)] = {requested, !written};
+    }
     void record_absorption_backend(const detail::AbsorptionResult& absorption) noexcept;
     void begin_attempt();
     void fail_attempt() noexcept;
@@ -298,9 +331,12 @@ private:
     void invalidate_semantics() noexcept;
     void reset_moved_from() noexcept;
     AbsorptionMethod select_method(std::size_t num_fes) const;
-    // The method an absorption-cache record stores: absorption_method_used()
-    // without KrylovPcg, which is reported, never stored (a hit on such a
-    // transform reports the stored sweep method, as before code 9 existed).
+    // The method an absorption-cache record stores: ReducedPcg when the tier
+    // published, otherwise the internal method. KrylovPcg is reported, never
+    // stored (a hit on such a transform reports the stored sweep method, as
+    // before code 9 existed); the provenance of a Schwarz transform, or of an
+    // abandoned Schwarz attempt, travels in the record's flags (package B), and so
+    // does that of an LSMR or MLSMR transform stored under a sweep code (package C).
     AbsorptionMethod cached_method_used() const noexcept {
         return reduced_pcg_status_ == 1 ? AbsorptionMethod::ReducedPcg : method_used_;
     }
@@ -342,6 +378,7 @@ private:
     std::string reduced_pcg_reason_ = "not_reached";
     int reduced_pcg_discarded_iterations_ = 0;
     ReducedPcgFineDiagnostics reduced_pcg_fine_;
+    std::array<OptionalFileWrite, 3> optional_file_writes_;  // package G (G4)
     // Package D: a transient memory fallback of the tier ran in this fit (the
     // finer blocks not allocated, the repetition on the coarse blocks, or a
     // decline for memory that left the fit to the chain), so the fit writes no
@@ -352,6 +389,20 @@ private:
     // absorber under a forced Krylov route (absorption_method_used reports
     // KrylovPcg). Reset with every fit; read by nothing else.
     bool krylov_pcg_published_ = false;
+    // Package B (14dec2026): the published transform carries the Schwarz mark
+    // (AbsorptionResult::schwarz_projection), and the sweep selected for the
+    // fit, reported in place of an abandoned Schwarz attempt. Set with the
+    // published transform (restored from a cache record on a hit); reset with
+    // every fit; no computation reads them.
+    bool schwarz_projection_published_ = false;
+    AbsorptionMethod schwarz_sweep_method_ = AbsorptionMethod::GaussSeidel;
+    // Package C (14dec2026): the Krylov absorber of a published transform that the
+    // LSMR or MLSMR absorber produced (krylov_method_used of the transform with
+    // mlsmr_used), Auto otherwise; set with the published transform of an ordinary
+    // fit or of partial_out (restored from a cache record on a hit), never by a
+    // group()/individual() fit, where mlsmr_used means LSMR; reset with every fit;
+    // no computation reads it.
+    AbsorptionMethod mlsmr_projection_published_ = AbsorptionMethod::Auto;
     SlopeSolverDiagnostics slope_solver_diagnostics_;
     bool slope_scores_enabled_ = false;
     bool slope_csr_owner_enabled_ = false;

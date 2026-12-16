@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import importlib.util
+import os
 from pathlib import Path
 import sys
 from time import perf_counter
@@ -52,7 +53,7 @@ _witness = None
 _CHUNK = 131_072
 _HERE = Path(__file__).resolve().parent
 _STATA_DIR = globals().get("_RGPU_STATA_DIR", _HERE)
-_VERSION = "2.42.0.20261213"
+_VERSION = "2.43.0.20261217"
 
 
 def _module(name, origin, stata_dir=None):
@@ -104,11 +105,22 @@ def _discover_provider():
     if provider is not None:
         return provider
     ado = Macro.getLocal("rgpu_zoa_ado")
-    if not ado or not Path(ado).is_absolute():
+    if not ado:
+        return None
+    # findfile reports a provider in a tilde'd PLUS folder (the Unix default
+    # ~/ado/plus) as ~/...: expand it first, as the ados do, only "~" or a
+    # leading "~/" and only with a non-empty HOME (not ~user/..., nor ./~/...,
+    # which pathlib would rewrite to ~/...). Anything else stays as given, and
+    # a relative path is refused below.
+    home = os.environ.get("HOME", "")
+    if home and (ado == "~" or ado.startswith("~/")):
+        ado = home + ado[1:]
+    ado_path = Path(ado)
+    if not ado_path.is_absolute():
         return None
     # Only resolve siblings of an explicitly located ado-path provider.
     # The implicit current-directory lookup returns a relative filename.
-    folder = Path(ado).resolve().parent
+    folder = ado_path.resolve().parent
     bridge = folder / "quregress_stata.py"
     circuit = folder / "wage_ols_gpu.py"
     if any(not path.is_file() or path.resolve().parent != folder for path in (bridge, circuit)):

@@ -26,7 +26,7 @@
 //     -ftree-vectorize -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math -fassociative-math
 //     -freciprocal-math -fopenmp -DHDFE_USE_OPENMP -I src -I include -I tests -isystem r/xhdfe/src/eigen
 //     tests/reduced_pcg_price_gate_unit.cpp src/reduced_schur_escalation.cpp src/reduced_schur_joint.cpp
-//     -o reduced_pcg_price_gate_unit
+//     src/reduced_schur_runs.cpp -o reduced_pcg_price_gate_unit
 // Prints PRICE_GATE_UNIT PASS <checks> checks, 0 failures.
 
 #include "reduced_pcg_escalation_designs.hpp"

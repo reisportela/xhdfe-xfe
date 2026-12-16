@@ -355,11 +355,17 @@ def check_stata_case(name: str, command: str, args, workdir: Path, capacity: int
         # savefe is a suboption of absorb() in xhdfe.
         absorb = "absorb(fe1 fe2, savefe)" if options.get("retain_fes") else "absorb(fe1 fe2)"
         if command == "xhdfe":
+            # xhdfe takes the registry's folder and the switch from optsettings(), never from the environment
+            # (package H, 15dec2026): the same settings as the environment of the case.
+            settings = f'auto_team_registry_dir("{directory}")'
+            if CASES[name][2].get(SWITCH_ENV) == "0":
+                settings += " auto_team_coordination(off)"
             line = (f"xhdfe y x1 x2, {absorb} vce(cluster fe1) keepsingletons "
-                    "tolerance(1e-10) tolerancemode(reghdfe-comparable) gpubackend(cpu)")
+                    f"tolerance(1e-10) tolerancemode(reghdfe-comparable) gpubackend(cpu) optsettings({settings})")
         else:
+            # The registry's folder comes from the environment, which acts on xfepout only on request (15dec2026).
             line = ("xfepout y x1 x2, absorb(fe1 fe2) generate(a3r_) keepsingletons "
-                    "tolerance(1e-10) gpubackend(cpu)")
+                    "tolerance(1e-10) gpubackend(cpu) compatibility(environment)")
         do_file = directory / "a3_case.do"
         do_file.write_text(STATA_DO.format(root=args.repo_root, rows=ROWS,
                                            command=line + extra))

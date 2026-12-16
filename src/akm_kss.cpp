@@ -20,6 +20,7 @@
 
 #include "hdfe/akm_kss.hpp"
 #include "hdfe/akm_kss_am_tabulation.hpp"
+#include "hdfe/audit_environment.hpp"
 #include "hdfe/deterministic_parallel.hpp"
 #include "hdfe/ieee_bits.hpp"
 #include "hdfe/parallel_work_observer.hpp"
@@ -269,11 +270,15 @@ struct UnionFind {
 
 // Env-gated phase profiler (XHDFE_AKM_PROFILE=1 -> stderr): diagnostic only,
 // no effect on results or default behavior.
+// Package I (2.43.0): this switch and the nine below are read through
+// detail::runtime_value, on the calling thread: the process environment, as
+// before, unless the call installed RuntimeControls (the Stata commands'
+// default compatibility(stata)), in which case the built-in value applies.
 struct AkmPhaseProfiler {
     bool on = false;
     std::chrono::steady_clock::time_point t0;
     AkmPhaseProfiler() {
-        const char* e = std::getenv("XHDFE_AKM_PROFILE");
+        const char* e = detail::runtime_value("XHDFE_AKM_PROFILE");
         on = (e != nullptr && e[0] != '\0' && e[0] != '0');
         t0 = std::chrono::steady_clock::now();
     }
@@ -1127,7 +1132,7 @@ struct TwoWaySolver {
                 if (default_team_cap > 0) {
                     team = std::min(team, default_team_cap);
                 }
-                if (const char* e = std::getenv("XHDFE_AKM_TEAM")) {
+                if (const char* e = detail::runtime_value("XHDFE_AKM_TEAM")) {
                     const int v = std::atoi(e);
                     if (v == 0) {
                         team = amb;
@@ -2032,7 +2037,7 @@ double sigma_row_product(double yc, double corr_r, double eta_r, double m) {
 // XHDFE_AKM_SE_BLOCK=0 keeps every sequential single-RHS loop verbatim.
 int akm_se_block_env() {
     int blk = 8;
-    if (const char* sbe = std::getenv("XHDFE_AKM_SE_BLOCK")) {
+    if (const char* sbe = detail::runtime_value("XHDFE_AKM_SE_BLOCK")) {
         const int v = std::atoi(sbe);
         if (v >= 0 && v <= 64) {
             blk = v;
@@ -2905,7 +2910,7 @@ AkmKssResult akm_kss_decompose(const Eigen::VectorXd& y,
         // the pre-2.14 sequential loop bitwise). The CUDA mode batches the
         // draw solves on the device.
         int jla_block = 8;
-        if (const char* jbe = std::getenv("XHDFE_AKM_JLA_BLOCK")) {
+        if (const char* jbe = detail::runtime_value("XHDFE_AKM_JLA_BLOCK")) {
             const int v = std::atoi(jbe);
             if (v >= 0 && v <= 64) {
                 jla_block = v;
@@ -2943,7 +2948,7 @@ AkmKssResult akm_kss_decompose(const Eigen::VectorXd& y,
             // pre-P3 module and vs XHDFE_AKM_SCATTER_CSR=0 in-binary).
             // XHDFE_AKM_SCATTER_CSR=0 restores the sequential loops.
             bool csr_scatter = true;
-            if (const char* cse = std::getenv("XHDFE_AKM_SCATTER_CSR")) {
+            if (const char* cse = detail::runtime_value("XHDFE_AKM_SCATTER_CSR")) {
                 csr_scatter = std::atoi(cse) != 0;
             }
             // Use the CSR-parallel scatters only when the work amortizes the
@@ -5283,7 +5288,7 @@ int gelbach_recovery_team(int effective_threads,
     } else if (n < 30000000) {
         team = std::min(team, 16);
     }
-    if (const char* e = std::getenv("XHDFE_GELBACH_TEAM")) {
+    if (const char* e = detail::runtime_value("XHDFE_GELBACH_TEAM")) {
         const int v = std::atoi(e);
         if (v == 0) {
             team = 1;
@@ -5993,7 +5998,7 @@ GelbachResult decompose(const Eigen::VectorXd& y_in,
     // the retained fit uses, at ~1/(p+q) of the absorption cost.
     // XHDFE_GELBACH_FAST_FIT=0 restores the single retained fit.
     bool gel_fast_fit = true;
-    if (const char* gf = std::getenv("XHDFE_GELBACH_FAST_FIT")) {
+    if (const char* gf = detail::runtime_value("XHDFE_GELBACH_FAST_FIT")) {
         gel_fast_fit = !(gf[0] == '0' && gf[1] == '\0');
     }
     HdfeOptions ho;
@@ -6035,7 +6040,7 @@ GelbachResult decompose(const Eigen::VectorXd& y_in,
     bool near_fe_collinear = false;
     bool near_warning_enabled = true;
     if (const char* raw =
-            std::getenv("XHDFE_GELBACH_NEAR_COLLINEAR_WARN")) {
+            detail::runtime_value("XHDFE_GELBACH_NEAR_COLLINEAR_WARN")) {
         near_warning_enabled = !(raw[0] == '0' && raw[1] == '\0');
     }
     for (int c = 0; c < p; ++c) {
@@ -6170,7 +6175,7 @@ GelbachResult decompose(const Eigen::VectorXd& y_in,
         // rule. From-scratch GS recovery on this graph needs ~70 sweeps.
         // Fail-closed: any non-convergence falls back to from-scratch recovery.
         bool warm_recovery = !fes_k.empty();
-        if (const char* wr = std::getenv("XHDFE_GELBACH_WARM_RECOVERY")) {
+        if (const char* wr = detail::runtime_value("XHDFE_GELBACH_WARM_RECOVERY")) {
             warm_recovery = warm_recovery && !(wr[0] == '0' && wr[1] == '\0');
         }
         bool warm_done = false;
@@ -7044,7 +7049,7 @@ GelbachResult decompose(const Eigen::VectorXd& y_in,
             Kx = score_design_cols;
             W.resize(n, Kx);
             bool within_batch = true;
-            if (const char* wb = std::getenv("XHDFE_GELBACH_WITHIN_BATCH")) {
+            if (const char* wb = detail::runtime_value("XHDFE_GELBACH_WITHIN_BATCH")) {
                 within_batch = !(wb[0] == '0' && wb[1] == '\0');
             }
             HdfeOptions hw;

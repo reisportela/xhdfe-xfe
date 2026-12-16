@@ -1,5 +1,5 @@
 *! version 2.6.2-pr9-heterogeneous-experimental 05jun2026
-program define xhdfe_hetero, eclass sortpreserve
+program define xhdfe_hetero, eclass
     version 16.0
 
     capture syntax, version
@@ -18,6 +18,33 @@ program define xhdfe_hetero, eclass sortpreserve
         xhdfe_hetero_display `0'
         exit
     }
+
+    // Package D (D2, 14dec2026): the estimation runs in _xhdfe_hetero_estimate, the one
+    // sortpreserve level. A failure after it started, an implicit one or a Break included,
+    // leaves no output of this call: the body lists in xhdfe_hetero_created each name it
+    // creates (residuals, groupvar(), the saved effects and their slopes), once the name is
+    // known to be new and before it is generated, and the names are dropped one by one, by
+    // their exact names, with e() cleared and the return code kept. Break is recognised only
+    // inside the body (break); the cleanup always runs.
+    local output = cond(c(noisily), "noisily", "quietly")
+    local xhdfe_hetero_created
+    nobreak {
+        capture `output' break _xhdfe_hetero_estimate `0'
+        local rc = _rc
+        if (`rc') {
+            ereturn clear
+            foreach created of local xhdfe_hetero_created {
+                capture confirm variable `created', exact
+                if (!_rc) drop `created'
+            }
+        }
+    }
+    if (`rc') exit `rc'
+end
+
+program define _xhdfe_hetero_estimate, eclass sortpreserve
+    version 16.0
+    local xhdfe_hetero_created
 
     local __xhdfe_profile_env : environment XHDFE_PROFILE_CPU
     local __xhdfe_profile 0
@@ -797,6 +824,11 @@ program define xhdfe_hetero, eclass sortpreserve
     if ("`weight'" != "") {
         local has_weight 1
         local wvar : subinstr local exp "=" "", all
+        // Package D (D2): the weight variable by its full name, before the inputs are listed
+        // (an abbreviation would escape the protection of _reghdfe_resid below). A weight
+        // that is not one variable keeps its text and fails as before.
+        capture unab wvar_full : `wvar', max(1)
+        if (!_rc) local wvar "`wvar_full'"
         if (!inlist("`weight'", "aweight", "fweight", "pweight", "iweight")) {
             di as err "unsupported weight type: `weight'"
             exit 198
@@ -1019,12 +1051,39 @@ program define xhdfe_hetero, eclass sortpreserve
         di as err "only one of residuals and residuals() may be specified"
         exit 198
     }
+    // Package D (D2): each output name enters xhdfe_hetero_created (see xhdfe_hetero) once it
+    // is known to be new and before it is created; a name that already exists is refused
+    // (no output of an earlier call is reused here).
     if ("`residuals2'" != "") {
-        capture drop _reghdfe_resid
+        // reghdfe's convention, as in xhdfe: an earlier _reghdfe_resid is dropped by its exact
+        // name (never an abbreviation of another variable), and the command is refused first
+        // when the model uses that variable (regressors, absorbed and slope variables, clusters,
+        // weight, group, individual, instruments).
+        if (regexm("`varlist' `markvars'", "(^|[^a-zA-Z0-9_])_reghdfe_resid([^a-zA-Z0-9_]|$)")) {
+            di as err "residuals: _reghdfe_resid is a variable of the model; rename it or specify residuals(newvar)"
+            exit 198
+        }
+        // Nor when it is the time or the panel variable of the data, as in xhdfe (tsset and
+        // xtset; iis and tis, read where the newer characteristic is empty).
+        local resid_ts_time : char _dta[_TStvar]
+        if ("`resid_ts_time'" == "") local resid_ts_time : char _dta[tis]
+        local resid_ts_panel : char _dta[_TSpanel]
+        if ("`resid_ts_panel'" == "") local resid_ts_panel : char _dta[iis]
+        local resid_ts_role
+        if ("`resid_ts_time'" == "_reghdfe_resid") local resid_ts_role "time"
+        else if ("`resid_ts_panel'" == "_reghdfe_resid") local resid_ts_role "panel"
+        if ("`resid_ts_role'" != "") {
+            di as err "residuals: _reghdfe_resid is the `resid_ts_role' variable of the data (tsset, xtset, iis or tis); rename it or specify residuals(newvar)"
+            exit 198
+        }
+        capture confirm variable _reghdfe_resid, exact
+        if (!_rc) drop _reghdfe_resid
         local residuals "_reghdfe_resid"
     }
     if ("`residuals'" != "") {
         confirm new variable `residuals'
+        local xhdfe_hetero_created `xhdfe_hetero_created' `residuals'
+        c_local xhdfe_hetero_created `xhdfe_hetero_created'
         gen double `residuals' = .
         local resid_var "`residuals'"
         local store_resid 1
@@ -1034,6 +1093,8 @@ program define xhdfe_hetero, eclass sortpreserve
     local groupvar_var
     if ("`groupvar'" != "") {
         confirm new variable `groupvar'
+        local xhdfe_hetero_created `xhdfe_hetero_created' `groupvar'
+        c_local xhdfe_hetero_created `xhdfe_hetero_created'
         gen long `groupvar' = .
         local groupvar_var "`groupvar'"
         local store_groupvar 1
@@ -1050,9 +1111,11 @@ program define xhdfe_hetero, eclass sortpreserve
         foreach entry of local absorb_ordered {
             local ++idx
             local alias_name : word `idx' of `absorb_aliases'
-            if ("`alias_name'" == ".") local alias_name ""
-            if ("`alias_name'" == "`entry'") local alias_name ""
-            if ("`alias_name'" != "") local savefe_alias 1
+            // Package D (D2): keep "." as the placeholder of an unnamed term, as xhdfe does: an
+            // empty token would collapse out of the list and shift every later alias onto the
+            // wrong absorbed effect (absorb(id gf=f#c.z) gave gf to the id effect).
+            if ("`alias_name'" == "" | "`alias_name'" == "`entry'") local alias_name "."
+            if ("`alias_name'" != ".") local savefe_alias 1
             local fe_alias_out "`fe_alias_out' `alias_name'"
         }
     }
@@ -1080,18 +1143,24 @@ program define xhdfe_hetero, eclass sortpreserve
             if ("`kind'" == "slope" & "`slopeintercept'" == "0") {
                 local slope_vname "`vname'Slope1"
                 confirm new variable `slope_vname'
+                local xhdfe_hetero_created `xhdfe_hetero_created' `slope_vname'
+                c_local xhdfe_hetero_created `xhdfe_hetero_created'
                 gen double `slope_vname' = .
                 label variable `slope_vname' "[FE] `k'.`fe_slope_label'"
                 local fe_out_vars "`fe_out_vars' `slope_vname'"
             }
             else {
                 confirm new variable `vname'
+                local xhdfe_hetero_created `xhdfe_hetero_created' `vname'
+                c_local xhdfe_hetero_created `xhdfe_hetero_created'
                 gen double `vname' = .
                 label variable `vname' "[FE] `k'.`fe'"
                 local fe_out_vars "`fe_out_vars' `vname'"
                 if ("`kind'" == "slope" & "`slopeintercept'" == "1") {
                     local slope_vname "`vname'Slope1"
                     confirm new variable `slope_vname'
+                    local xhdfe_hetero_created `xhdfe_hetero_created' `slope_vname'
+                    c_local xhdfe_hetero_created `xhdfe_hetero_created'
                     gen double `slope_vname' = .
                     label variable `slope_vname' "[FE] `k'.`fe_slope_label'"
                     local fe_out_vars "`fe_out_vars' `slope_vname'"
@@ -1143,17 +1212,23 @@ program define xhdfe_hetero, eclass sortpreserve
             if ("`kind'" == "slope" & "`slopeintercept'" == "0") {
                 local slope_vname "`vname'Slope1"
                 confirm new variable `slope_vname'
+                local xhdfe_hetero_created `xhdfe_hetero_created' `slope_vname'
+                c_local xhdfe_hetero_created `xhdfe_hetero_created'
                 gen double `slope_vname' = .
                 label variable `slope_vname' "[FE] `k'.`fe_slope_label'"
                 local fe_out_vars "`fe_out_vars' `slope_vname'"
             }
             else {
+                local xhdfe_hetero_created `xhdfe_hetero_created' `vname'
+                c_local xhdfe_hetero_created `xhdfe_hetero_created'
                 gen double `vname' = .
                 label variable `vname' "[FE] `k'.`fe'"
                 local fe_out_vars "`fe_out_vars' `vname'"
                 if ("`kind'" == "slope" & "`slopeintercept'" == "1") {
                     local slope_vname "`vname'Slope1"
                     confirm new variable `slope_vname'
+                    local xhdfe_hetero_created `xhdfe_hetero_created' `slope_vname'
+                    c_local xhdfe_hetero_created `xhdfe_hetero_created'
                     gen double `slope_vname' = .
                     label variable `slope_vname' "[FE] `k'.`fe_slope_label'"
                     local fe_out_vars "`fe_out_vars' `slope_vname'"
@@ -1178,6 +1253,7 @@ program define xhdfe_hetero, eclass sortpreserve
                 local entry_slope_label "`entry_group_label'#c.`slopevar'"
             }
             local alias_name : word `k' of `fe_alias_out'
+            if ("`alias_name'" == ".") local alias_name ""
             local vname "`alias_name'"
             if ("`vname'" == "") local vname "__hdfe`k'__"
             if ("`kind'" == "slope" & strlen("`vname'") > 26) {
@@ -1187,18 +1263,24 @@ program define xhdfe_hetero, eclass sortpreserve
             if ("`kind'" == "slope" & "`slopeintercept'" == "0") {
                 local slope_vname "`vname'Slope1"
                 confirm new variable `slope_vname'
+                local xhdfe_hetero_created `xhdfe_hetero_created' `slope_vname'
+                c_local xhdfe_hetero_created `xhdfe_hetero_created'
                 gen double `slope_vname' = .
                 label variable `slope_vname' "[FE] `k'.`entry_slope_label'"
                 local fe_out_vars "`fe_out_vars' `slope_vname'"
             }
             else {
                 confirm new variable `vname'
+                local xhdfe_hetero_created `xhdfe_hetero_created' `vname'
+                c_local xhdfe_hetero_created `xhdfe_hetero_created'
                 gen double `vname' = .
                 label variable `vname' "[FE] `k'.`entry'"
                 local fe_out_vars "`fe_out_vars' `vname'"
                 if ("`kind'" == "slope" & "`slopeintercept'" == "1") {
                     local slope_vname "`vname'Slope1"
                     confirm new variable `slope_vname'
+                    local xhdfe_hetero_created `xhdfe_hetero_created' `slope_vname'
+                    c_local xhdfe_hetero_created `xhdfe_hetero_created'
                     gen double `slope_vname' = .
                     label variable `slope_vname' "[FE] `k'.`entry_slope_label'"
                     local fe_out_vars "`fe_out_vars' `slope_vname'"
@@ -1363,6 +1445,11 @@ program define xhdfe_hetero, eclass sortpreserve
             local mobility_profile = substr("`mobility_profile'", 2, ///
                 strlen("`mobility_profile'") - 2)
         }
+        // The plug-in opens the file with the C library, which does not expand ~.
+        if (`"`mobility_profile'"' == "~" | substr(`"`mobility_profile'"', 1, 2) == "~/") {
+            local __path_home : env HOME
+            if (`"`__path_home'"' != "") local mobility_profile = `"`__path_home'"' + substr(`"`mobility_profile'"', 2, .)
+        }
         if (strpos("`mobility_profile'", ";") > 0) {
             di as err "mobilityprofile path cannot contain ';'"
             exit 198
@@ -1390,6 +1477,11 @@ program define xhdfe_hetero, eclass sortpreserve
             substr("`absorption_cache'", strlen("`absorption_cache'"), 1) == `"""') {
             local absorption_cache = substr("`absorption_cache'", 2, ///
                 strlen("`absorption_cache'") - 2)
+        }
+        // The plug-in opens the file with the C library, which does not expand ~.
+        if (`"`absorption_cache'"' == "~" | substr(`"`absorption_cache'"', 1, 2) == "~/") {
+            local __path_home : env HOME
+            if (`"`__path_home'"' != "") local absorption_cache = `"`__path_home'"' + substr(`"`absorption_cache'"', 2, .)
         }
         if (strpos("`absorption_cache'", ";") > 0) {
             di as err "absorptioncache path cannot contain ';'"
@@ -1442,6 +1534,11 @@ program define xhdfe_hetero, eclass sortpreserve
             local fe_structure_cache = substr("`fe_structure_cache'", 2, ///
                 strlen("`fe_structure_cache'") - 2)
         }
+        // The plug-in opens the file with the C library, which does not expand ~.
+        if (`"`fe_structure_cache'"' == "~" | substr(`"`fe_structure_cache'"', 1, 2) == "~/") {
+            local __path_home : env HOME
+            if (`"`__path_home'"' != "") local fe_structure_cache = `"`__path_home'"' + substr(`"`fe_structure_cache'"', 2, .)
+        }
         if (strpos("`fe_structure_cache'", ";") > 0) {
             di as err "festructurecache path cannot contain ';'"
             exit 198
@@ -1454,8 +1551,6 @@ program define xhdfe_hetero, eclass sortpreserve
     local plugin_indepvars
     local coef_indepvars
     local omit_priority_list
-    local fv_stub "__xhdfe_"
-    local fv_created 0
     local fv_terms
     if ("`indepvars'" != "") {
         local has_fv = (strpos("`indepvars'", ".") > 0) | (strpos("`indepvars'", "#") > 0)
@@ -1463,9 +1558,12 @@ program define xhdfe_hetero, eclass sortpreserve
         if (`has_fv') {
             quietly fvexpand `indepvars' if `touse'
             local fv_terms "`r(varlist)'"
-            quietly fvrevar `indepvars' if `touse', stub(`fv_stub')
+            // Package D (D2): fvrevar's temporary variables (its default), which live until
+            // this program ends, after the constant is recomputed below. Before, named
+            // __xhdfe_# variables were dropped by prefix, together with any variable of the
+            // user's whose name begins so, also after a successful fit.
+            quietly fvrevar `indepvars' if `touse'
             local raw_x "`r(varlist)'"
-            local fv_created 1
         }
 
         local fv_i 0
@@ -1690,21 +1788,30 @@ program define xhdfe_hetero, eclass sortpreserve
     quietly findfile xhdfe_hetero.ado
     local plugin_path "`r(fn)'"
     local plugin_path : subinstr local plugin_path "xhdfe_hetero.ado" "xhdfe_hetero.plugin", all
+    // `program ..., plugin using()' does not expand a leading ~ (a tilde'd PLUS dir gives
+    // r(601)); expand "~" or "~/..." so the confirm, the guard and the load see one path.
+    if (`"`plugin_path'"' == "~" | substr(`"`plugin_path'"', 1, 2) == "~/") {
+        local __plugin_home : env HOME
+        if (`"`__plugin_home'"' != "") local plugin_path = `"`__plugin_home'"' + substr(`"`plugin_path'"', 2, .)
+    }
+    // Package D (D2): each return code is kept right after its capture, before any message.
     capture confirm file "`plugin_path'"
-    if (_rc) {
+    local rc = _rc
+    if (`rc') {
         di as err "xhdfe_hetero.plugin not found next to xhdfe_hetero.ado; rebuild the plugin in `plugin_path'"
-        exit _rc
+        exit `rc'
     }
     local plugin_prog "__xhdfe_hetero_plugin_dispatch"
     if ("$XHDFE_HET_PLUGIN_PATH" != "" & "$XHDFE_HET_PLUGIN_PATH" != "`plugin_path'") {
         di as err "xhdfe_hetero: the active session is still bound to an older xhdfe_hetero.plugin path"
-        di as err "xhdfe_hetero: run discard (with no arguments) and rerun the command so Stata reloads the current plugin"
+        di as err "xhdfe_hetero: restart Stata to use the current one (discard does not unload the plugin)"
         exit 498
     }
     capture program `plugin_prog', plugin using("`plugin_path'")
-    if (_rc & _rc != 110) {
+    local rc = _rc
+    if (`rc' & `rc' != 110) {
         di as err "xhdfe_hetero.plugin could not be loaded from `plugin_path'"
-        exit _rc
+        exit `rc'
     }
     global XHDFE_HET_PLUGIN_PATH "`plugin_path'"
 
@@ -1736,21 +1843,22 @@ program define xhdfe_hetero, eclass sortpreserve
                 di as err "xhdfe_hetero: no observations left for estimation (all observations may have been dropped as singletons)"
             }
         }
-        if (`fv_created') {
-            capture drop `fv_stub'*
-        }
         exit `rc'
+    }
+
+    // Package G (G7, 15dec2026): an absorption that did not converge publishes nothing: r(498) before e() is
+    // posted, and the caller (xhdfe_hetero) drops the outputs this call created.
+    if (scalar(`sConv') == 0) {
+        di as err "xhdfe_hetero: the absorption did not converge in " scalar(`sIter') " iterations (maxiter(`maxiter')); no estimates returned"
+        exit 498
     }
 
     // When the user explicitly requests a GPU backend, do not silently accept
     // CPU results. This catches stale plugin loads and CUDA/Metal-unavailable runs.
     if ("`gpu_backend'" != "" & "`gpu_backend'" != "cpu" & scalar(`sGpuUsed') < 0.5) {
-        if (`fv_created') {
-            capture drop `fv_stub'*
-        }
         di as err "xhdfe_hetero: requested gpubackend(`gpu_backend') but the effective backend was CPU"
         di as err "xhdfe_hetero: rebuild the plugin with `gpu_backend' support and ensure the requested backend is available at runtime"
-        di as err "xhdfe_hetero: if you recently rebuilt or switched plugins, run discard (with no arguments) and rerun the command"
+        di as err "xhdfe_hetero: if you rebuilt or switched plugins in this session, restart Stata (discard does not unload the plugin)"
         exit 498
     }
 
@@ -1945,10 +2053,6 @@ program define xhdfe_hetero, eclass sortpreserve
         }
         quietly summarize `depvar' `wgt' if `esample', meanonly
         matrix `b'[1,`k'] = r(mean) - scalar(`xbarb')
-    }
-
-    if (`fv_created') {
-        capture drop `fv_stub'*
     }
 
     local absorb_ordered = strtrim("`absorb_ordered'")

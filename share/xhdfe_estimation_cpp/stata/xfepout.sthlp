@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.14.10 13dec2026}{...}
+{* *! version 1.15.0 17dec2026}{...}
 {vieweralsosee "hdfe" "help hdfe"}{...}
 {vieweralsosee "reghdfe" "help reghdfe"}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
@@ -67,6 +67,10 @@ previous estimates before validating the specification.{p_end}
 {p 4 6 2}{opt absorb(absvars)} is required.{p_end}
 {p 4 6 2}Specify exactly one of {cmd:clear} or {cmd:generate()}. {cmd:sample()} is only allowed with
 {cmd:generate()}, while {cmd:keepvars()} and {cmd:keepids} are only allowed with {cmd:clear}.{p_end}
+{p 4 6 2}A command that fails after it started, for any reason and also after Break, leaves no estimates and
+none of the variables it created: the {cmd:generate()} columns, {cmd:groupvar()}, {cmd:sample()} and the
+identifiers kept by {cmd:keepids} are dropped. In {cmd:clear} mode the columns of {it:varlist} already replaced
+are not restored.{p_end}
 {p 4 6 2}{cmd:fweight}s, {cmd:aweight}s, {cmd:pweight}s, and {cmd:iweight}s are allowed; see {help weight}.{p_end}
 {p 4 6 2}Negative importance weights are rejected; zero-weight rows are excluded.{p_end}
 
@@ -106,7 +110,10 @@ named {it:stub}{it:varname}. Each new variable is labelled {cmd:Residuals: <sour
 {opt generate()}; the generated variable is labelled {cmd:[XFEPOUT Sample]}.{p_end}
 {phang}{opt keepvars(varlist)} in {opt clear} mode, keep additional variables in the rewritten dataset.{p_end}
 {phang}{opt keepids} in {opt clear} mode, keep the materialized integer FE/cluster ids created for the
-plugin (for example {cmd:__xfe_ID*__} and {cmd:__xfe_CL*__}).{p_end}
+plugin (for example {cmd:__xfe_ID*__} and {cmd:__xfe_CL*__}). An existing variable with one of these names is
+replaced only when an earlier {cmd:xfepout, keepids} created it (it carries the characteristic
+{cmd:xfepout_keepid}) and it is not an input of the call; any other such variable is an error and is never
+replaced. Without {opt keepids} the ids are temporary variables.{p_end}
 {phang}{opt clustervars(varlist)} supplies cluster identifiers for absorbed-DoF
 bookkeeping in {cmd:e(df_a)}. Missing cluster identifiers exclude rows from
 the sample used for all transformed variables. Aliases are {opt cl()} and
@@ -147,7 +154,8 @@ device LSMR on CUDA and shares the original
 {pmore}{cmd:xfepout} never enters the reduced-system tier of {help xhdfe##reduced_pcg:xhdfe}: the absorption
 runs the route selected here, whatever {cmd:XHDFE_REDUCED_PCG} is set to.{p_end}
 {phang}{opt symmetricsweep} force forward/backward sweeps per iteration.{p_end}
-{phang}{opt jacobirelaxation(#)} Jacobi relaxation parameter (default 0).{p_end}
+{phang}{opt jacobirelaxation(#)} Jacobi relaxation parameter (default 0, which uses 2/(J+1), where J is the
+number of FE dimensions; values above 1 are capped at 1, and negative values are refused).{p_end}
 {phang}{opt keepsingletons} do not drop singleton observations.{p_end}
 
 {dlgtab:Threading}
@@ -162,27 +170,30 @@ The default, 0, is automatic: one thread per 25,000 rows within the problem-size
 cap (one thread below 100,000 rows, at most 8 below 250,000 and at most 16
 otherwise). A positive value applies that fixed budget; 500000 restores the
 automatic rule of package version 2.30.1. Setting {cmd:XHDFE_AUTO_ROWS_PER_THREAD}
-to a positive integer before Stata starts replaces the 25,000.{p_end}
+to a positive integer before Stata starts replaces the 25,000 in calls with
+{cmd:compatibility(environment)}.{p_end}
 {phang}On Linux and macOS the automatic teams of one user's simultaneous fits
 share the machine as described under {help xhdfe##opt_parallel:parallel execution}
 in {help xhdfe}: an automatic team never exceeds the rule above nor falls below
 that of {cmd:targetrowsperthread(500000)}, a positive {opt numthreads()} is never
 reduced, and {cmd:e(thread_limit_code)} 6 reports a team lowered by the
 coordination. {cmd:XHDFE_AUTO_TEAM_COORDINATION=0} before Stata starts turns it
-off.{p_end}
+off in calls with {cmd:compatibility(environment)}.{p_end}
 
 {dlgtab:GPU}
 {phang}{opt gpubackend(cpu|cuda|metal)} selects the backend. CUDA needs a
 CUDA-enabled plugin and an available device. Metal is reserved. An explicit
-non-CPU request generally returns error 498 if the requested backend cannot
-provide an accepted result. A certified CPU restart after a CUDA attempt can
+non-CPU request that the requested backend cannot answer with an accepted
+result returns an error: 498 when the command refuses the result, or 198 when
+the backend itself refuses (an unavailable device, an absorption that does not
+converge). A certified CPU restart after a CUDA attempt can
 return a result with {cmd:e(gpu_used)=0}, {cmd:e(gpu_backend)=cpu},
 {cmd:e(gpu_status)=cpu_restart_after_cuda}, and
 {cmd:e(cuda_tail)=host-mlsmr-restart}. A CPU completion that uses the CUDA
 sweeps reports {cmd:e(cuda_tail)=host-mlsmr} and retains {cmd:e(gpu_used)=1}.
 See {helpb xhdfegpu} for Linux CUDA builds. Restart Stata after replacing a
-plugin. After changing its {cmd:adopath} entry, use {cmd:discard} with no
-arguments or restart Stata.{p_end}
+plugin or changing its {cmd:adopath} entry; {cmd:discard} does not unload the
+plugin.{p_end}
 
 {dlgtab:Cache and Profile}
 {phang}{opt mobilityprofile} write/update a mobility profile at the path supplied by
@@ -191,10 +202,12 @@ arguments or restart Stata.{p_end}
 {cmd:mobilityfile()} and {cmd:mobilityprofilefile()} are accepted as aliases.{p_end}
 {pmore}Version-2 profiles have explicit {cmd:standard} scope and FE-structure signatures. They are
 method-selection hints, not transformed-data caches: the applicable signature and scope must match before
-reuse. Legacy version-1 files and mismatches are safe misses. A suggested method is retained only
-after convergence and independent precision certification; otherwise automatic selection restarts
-from the original data. CPU-only method hints are not forced on CUDA runs, and profiles are written
-only after convergence and certification.{p_end}
+reuse. Legacy version-1 files and mismatches are safe misses. A suggested Krylov route works within
+the same {opt maxiter()} budget as any other and is not replaced by the automatic choice: if it has
+not converged when it reaches that limit, {cmd:xfepout} stops with error r(198) and returns no
+estimates, so increase {opt maxiter()} or drop the profile. A suggested sparse solver that does not
+converge gives way to the automatic choice. CPU-only method hints are not forced on CUDA runs, and
+profiles are written only after convergence and certification.{p_end}
 {phang}{opt absorptioncache(path)} specifies a cache of transformed variables.
 {opt abscachefile()} is an alias.{p_end}
 {phang}{opt abscachemode(mode)} selects {it:off}, {it:auto}, {it:read}, or {it:write}.
@@ -212,7 +225,13 @@ CUDA absorption skips reads from this cache.{p_end}
 {cmd:festructurecache()} and {cmd:festructurecachefile()} are accepted as aliases for
 {cmd:fescache()}.{p_end}
 {phang}{opt fecachemode(mode)} FE-structure cache mode: {it:off}, {it:auto}, {it:read}, {it:write}.
-{cmd:fescachemode()} and {cmd:festructurecachemode()} are accepted as aliases.{p_end}
+{cmd:fescachemode()} and {cmd:festructurecachemode()} are accepted as aliases.
+The FE-structure cache file is trusted input, like the dataset: its digest detects accidental
+corruption but does not authenticate where the file came from, and a file altered outside
+{cmd:xfepout} can change the estimation sample, so keep it in a trusted folder; on a successful write,
+{cmd:fescachemode(write)} rewrites a file of the previous format in the current one.{p_end}
+{pmore}If a cache or profile file that was asked for, by its path or by the mode {it:write}, cannot be
+written, {cmd:xfepout} displays a note; the results are not affected.{p_end}
 
 {dlgtab:DoF}
 {phang}{opt dofadjustments(list)} reghdfe-style DoF adjustments (tokens include {it:all},
@@ -222,6 +241,12 @@ CUDA absorption skips reads from this cache.{p_end}
 1-based) as a new variable when the backend computes the relevant mobility structure.{p_end}
 
 {dlgtab:Compatibility}
+{phang}{opt compat:ibility(stata|environment)} says where the settings of the call come from. With
+{it:stata}, the default, the call ignores process environment settings for the command: only its options
+count, as in {help xhdfe##runtime_settings:xhdfe}, and the environment is left as it was. With
+{it:environment} the recognised {cmd:XHDFE_} variables of the process act on the call, as in versions up
+to 1.14.10. The two can alternate within a session. An {cmd:xfepout.plugin} of an earlier version, still
+loaded after the package was replaced, is refused with error r(498): restart Stata.{p_end}
 {phang}{opt maxiterations(#)} alias for {opt maxiter(#)}.{p_end}
 {phang}{opt iterate(#)}, {opt iterations(#)}, and {opt iter(#)} are aliases for {opt maxiter(#)}.{p_end}
 {phang}{opt a(...)}/{opt abs(...)} are aliases for {opt absorb(...)}; {opt groupv()} is an alias
@@ -254,7 +279,8 @@ Use {helpb xhdfe} when you need absorbed DoF and regression inference.{p_end}
 {synopt:{cmd:e(df_a_exact)}}exact absorbed DoF count used in reporting{p_end}
 {synopt:{cmd:e(df_a_nested)}}DoF nested in clustering dimensions{p_end}
 {synopt:{cmd:e(N_hdfe)}}number of absorbed FE dimensions{p_end}
-{synopt:{cmd:e(N)}}kept observations after singleton handling{p_end}
+{synopt:{cmd:e(N)}}kept observations after singleton handling; 0, with a note, when every observation was
+dropped as a singleton{p_end}
 {synopt:{cmd:e(N_full)}}candidate observations before singleton handling{p_end}
 {synopt:{cmd:e(num_singletons)}}number of dropped singleton observations{p_end}
 {synopt:{cmd:e(iterations)}}absorption iterations used by the backend{p_end}
@@ -269,8 +295,9 @@ Use {helpb xhdfe} when you need absorbed DoF and regression inference.{p_end}
 5 automatic request made inside an active OpenMP region, 6 automatic team shared with the same user's
 simultaneous fits; its label is the macro {cmd:e(thread_limit_reason)}{p_end}
 {synopt:{cmd:e(gpu_used)}}1 if GPU backend was effectively used, 0 if CPU path was used{p_end}
-{synopt:{cmd:e(gpu_status_code)}}GPU status code: 0 not requested, 1 used, 2 unavailable, 3 not converged, 4 failed,
-5 CPU cache/profile result, 9 certified CPU restart after a CUDA attempt{p_end}
+{synopt:{cmd:e(gpu_status_code)}}GPU status code: 0 not requested, or requested with no observation left to absorb
+({cmd:e(gpu_status)} {cmd:empty_sample}), 1 used, 2 unavailable, 3 not converged, 4 failed, 5 CPU cache/profile
+result, 9 certified CPU restart after a CUDA attempt{p_end}
 {synopt:{cmd:e(gpu_attempted)}}1 if GPU absorption was attempted, 0 otherwise{p_end}
 {synopt:{cmd:e(gpu_absorption_converged)}}1 if attempted GPU absorption converged, 0 if not, missing if not attempted{p_end}
 {synopt:{cmd:e(gpu_absorption_iterations)}}GPU absorption iterations, missing if GPU absorption was not attempted{p_end}
@@ -278,7 +305,10 @@ simultaneous fits; its label is the macro {cmd:e(thread_limit_reason)}{p_end}
 3 CPU MLSMR restarted from the original data (see {help xhdfe##opt_gpu:backend selection}){p_end}
 {synopt:{cmd:e(method_used)}}method code: 0 auto, 1 Gauss-Seidel, 2 symmetric Gauss-Seidel,
 3 Jacobi, 4 Schwarz/CG, 5 LSMR, 6 MLSMR, 7 Auto-MLSMR, 9 Krylov-PCG
-(a profile-selected route). Internal direct methods can report the chosen sweep code.{p_end}
+(a profile-selected route). Internal direct methods can report the chosen sweep code. Codes 5 and 6 are
+reported when the LSMR or MLSMR absorber produced the projection. On the CPU an {it:auto-mlsmr} request
+reports 1, the Gauss-Seidel sweep it runs; 7 comes only from an absorption-cache record of an earlier
+version.{p_end}
 
 {synoptset 24 tabbed}{...}
 {p2col 5 24 28 2: Macros}{p_end}
@@ -289,7 +319,8 @@ simultaneous fits; its label is the macro {cmd:e(thread_limit_reason)}{p_end}
 {synopt:{cmd:e(gpu_backend)}}effective backend after an explicit request or a CPU restart following a CUDA attempt{p_end}
 {synopt:{cmd:e(gpu_status)}}GPU status label: {cmd:not_requested}, {cmd:used},
 {cmd:backend_unavailable}, {cmd:gpu_absorption_not_converged},
-{cmd:gpu_backend_failed}, {cmd:cpu_cache_or_profile_result}, or {cmd:cpu_restart_after_cuda}{p_end}
+{cmd:gpu_backend_failed}, {cmd:cpu_cache_or_profile_result}, {cmd:cpu_restart_after_cuda}, or
+{cmd:empty_sample} (a GPU was requested and no observation was left to absorb; code 0){p_end}
 {synopt:{cmd:e(cuda_tail)}}label of {cmd:e(cuda_tail_code)}: {cmd:none}, {cmd:device-lsmr},
 {cmd:host-mlsmr}, or {cmd:host-mlsmr-restart}{p_end}
 {synopt:{cmd:e(cuda_tail_source)}}input passed to CPU MLSMR: {cmd:cuda_sweeps} or {cmd:original_data}, for the two labelled host routes{p_end}

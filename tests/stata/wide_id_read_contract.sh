@@ -2,16 +2,16 @@
 # The Stata contract of phase 3 of the Stata-path plan
 # (tests/stata/wide_id_read_contract.do): the old package against the new one,
 # every leg in a fresh stata-mp process and its own folder, with
-# XHDFE_PROFILE_CPU=1 and stderr kept. Synthetic data only.
+# profile_cpu(on) and stderr kept. Synthetic data only.
 #
-#   old        the package of the previous phase
+#   old        the reference package (originally the package of the previous phase)
 #   new        the new package
-#   off        the new package with XHDFE_WIDE_ID_READ=0 (today's column reader)
+#   off        the new package with wide_id_read(off) (today's column reader)
 #   anomaly    the new package with XHDFE_TEST_WIDE_ID_READ_ANOMALY=1: the team
 #              read marks an anomaly after writing block 1, and is discarded
-#   fusedoff   the new package with XHDFE_FUSED_READ=0
-#   paroff     the new package with XHDFE_PARALLEL_READ=0
-#   nopretouch the new package with XHDFE_PARALLEL_READ_PRETOUCH=0 (the workers
+#   fusedoff   the new package with fused_read(off)
+#   paroff     the new package with parallel_read(off)
+#   nopretouch the new package with parallel_read_pretouch(off) (the workers
 #              touch the pages of the pairs and codes first)
 # then every leg against old, value by value; the input fingerprint of every
 # fit identical in every leg (it covers the codes of every identifier); the
@@ -32,17 +32,25 @@ clean=(env -u XHDFE_SPARSE_RANK -u XHDFE_SPARSE_RANK_VERIFY -u XHDFE_PROFILE_CPU
        -u XHDFE_ABSORPTION_CACHE -u XHDFE_ABSORPTION_CACHE_MODE -u XHDFE_GPU_BACKEND
        -u XHDFE_SORTPRESERVE -u XHDFE_PARALLEL_READ -u XHDFE_PARALLEL_READ_MIN_VALUES
        -u XHDFE_FUSED_READ -u XHDFE_WIDE_ID_READ -u XHDFE_TEST_WIDE_ID_READ_ANOMALY
-       -u XHDFE_PARALLEL_READ_PRETOUCH -u OMP_THREAD_LIMIT)
+       -u XHDFE_PARALLEL_READ_PRETOUCH -u WR_SETTINGS -u OMP_THREAD_LIMIT)
 status=0
 fail() { echo "FAIL $*"; status=1; }
 # leg <folder> <package> <env assignment>... -- <do-file arguments>...
+# Package T (16dec2026): xhdfe reads its switches from the fit's settings, not from the process environment (outside
+# compatibility(environment)); each leg's settings go to the do-file in WR_SETTINGS, which puts them in the session
+# list of every fit (both packages must have optsettings()). The test hook XHDFE_TEST_WIDE_ID_READ_ANOMALY stays in
+# the environment of the anomaly leg. A reference with phase 3 runs every leg that switches the read path off or
+# makes it fail with the same settings (old_<leg>), and each leg is compared with its own on everything; against a
+# reference from before phase 3, those legs are compared with old on every estimate, the sample, the saved outputs
+# and the data, but not on the diagnostics of the path they change (the e(opt_*) macros and matrices, the e(read_*)
+# results and e(threads_used)/e(parallel_workers_active): scope results).
 leg() {
   local dir=$1 pkg=$2; shift 2
   local vars=()
   while [ "$1" != "--" ]; do vars+=("$1"); shift; done
   shift
   mkdir -p "$dir"
-  ( cd "$dir" && "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" XHDFE_PROFILE_CPU=1 "${vars[@]}" \
+  ( cd "$dir" && "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "WR_SETTINGS=profile_cpu(on)" "${vars[@]}" \
       "$STATA" -q -b do ../wide_id_read_contract.do "$@" 2> stderr.txt )
   if grep -q "^WR_PASS" "$dir/wide_id_read_contract.log"; then
     echo "PASS $dir"
@@ -51,15 +59,36 @@ leg() {
   fi
 }
 legs="new off anomaly fusedoff paroff nopretouch"
+# The settings (or the test hook) of each leg that switches the read path off or makes it fail.
+leg_vars() {
+  case "$1" in
+    off) echo "WR_SETTINGS=profile_cpu(on) wide_id_read(off)" ;;
+    anomaly) echo "XHDFE_TEST_WIDE_ID_READ_ANOMALY=1" ;;
+    fusedoff) echo "WR_SETTINGS=profile_cpu(on) fused_read(off)" ;;
+    paroff) echo "WR_SETTINGS=profile_cpu(on) parallel_read(off)" ;;
+    nopretouch) echo "WR_SETTINGS=profile_cpu(on) parallel_read_pretouch(off)" ;;
+  esac
+}
 leg old "$OLD" -- fit
 leg new "$NEW" -- fit
-leg off "$NEW" XHDFE_WIDE_ID_READ=0 -- fit
-leg anomaly "$NEW" XHDFE_TEST_WIDE_ID_READ_ANOMALY=1 -- fit
-leg fusedoff "$NEW" XHDFE_FUSED_READ=0 -- fit
-leg paroff "$NEW" XHDFE_PARALLEL_READ=0 -- fit
-leg nopretouch "$NEW" XHDFE_PARALLEL_READ_PRETOUCH=0 -- fit
+for l in off anomaly fusedoff paroff nopretouch; do
+  leg "$l" "$NEW" "$(leg_vars "$l")" -- fit
+done
+# A reference with phase 3 (it prints wide_id_read lines) runs each of those legs too, with the same settings, and
+# every leg is compared with its own reference leg on everything. Against a reference from before phase 3, which has
+# no such switch, those legs are compared with old on every estimate, the sample, the saved outputs and the data, but
+# not on the diagnostics of the read path they change (scope results).
+ref_phase3=0
+grep -q "label=wide_id_read" old/stderr.txt && ref_phase3=1
 for l in $legs; do
-  leg "cmp_$l" "$NEW" -- compare "$l" old
+  if [ "$l" = new ]; then
+    leg "cmp_$l" "$NEW" -- compare new old all
+  elif [ "$ref_phase3" = 1 ]; then
+    leg "old_$l" "$OLD" "$(leg_vars "$l")" -- fit
+    leg "cmp_$l" "$NEW" -- compare "$l" "old_$l" all
+  else
+    leg "cmp_$l" "$NEW" -- compare "$l" old results
+  fi
 done
 
 # Every input as the estimator received it, codes included, fit by fit.
@@ -116,7 +145,16 @@ done
 for l in fusedoff paroff; do
   [ "$(count "$l" 'path=team ')" -eq 0 ] || fail "control $l: a column was read on the team"
 done
-grep -q "label=wide_id_read" old/stderr.txt && fail "control old: the old plugin printed wide_id_read"
+# Package T (16dec2026): a reference with phase 3 prints its own wide_id_read lines, which must then be new's; a
+# reference from before it prints none.
+wide_lines() {  # what, var, path, reason, team and rows of each wide_id_read line (the worker counts may vary)
+  grep -o 'label=wide_id_read what=[^ ]* var=[^ ]* path=[^ ]* reason=[^ ]* team=[^ ]*' "$1" | sort | uniq -c
+}
+if grep -q "label=wide_id_read" old/stderr.txt; then
+  echo "reference package: phase 3 present (wide_id_read lines in old)"
+  [ "$(wide_lines old/stderr.txt)" = "$(wide_lines new/stderr.txt)" ] ||
+    fail "control old: the reference's wide_id_read lines differ from new's"
+fi
 echo "controls: new team=$nt serial_first_pass=$ns; off switch_off=$(count off 'reason=switch_off '); anomaly test_anomaly=$(count anomaly 'reason=test_anomaly ')"
 if [ "$status" -eq 0 ]; then echo "WR_CONTRACT_PASS"; else echo "WR_CONTRACT_FAIL"; fi
 exit "$status"

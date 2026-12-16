@@ -29,8 +29,10 @@ public:
     using Values = std::map<std::string, RuntimeSetting, std::less<>>;
     using Observe = void (*)(const RuntimeSetting*) noexcept;
 
-    RuntimeControls(Values choices, bool legacy_environment, Observe observe = nullptr)
-        : choices_(std::move(choices)), legacy_environment_(legacy_environment), observe_(observe) {}
+    // keyed: false when the choices never were part of a cache key (xfepout's dedicated options: its key stays the
+    // one of version 1.14.10, hash_runtime_controls).
+    RuntimeControls(Values choices, bool legacy_environment, Observe observe = nullptr, bool keyed = true)
+        : choices_(std::move(choices)), legacy_environment_(legacy_environment), observe_(observe), keyed_(keyed) {}
 
     const RuntimeSetting* find(std::string_view name) const noexcept {
         if (choices_.empty()) return nullptr;
@@ -47,12 +49,14 @@ public:
     }
 
     bool legacy_environment() const noexcept { return legacy_environment_; }
+    bool keyed() const noexcept { return keyed_; }
     const Values& choices() const noexcept { return choices_; }
 
 private:
     const Values choices_;
     const bool legacy_environment_;
     const Observe observe_;
+    const bool keyed_;
 };
 
 inline const char* runtime_value(const char* name) noexcept;
@@ -169,6 +173,20 @@ inline const RuntimeControls* active_runtime_controls() noexcept {
 inline const char* runtime_value(const char* name) noexcept {
     const auto* controls = active_runtime_controls();
     return controls ? controls->value(name) : std::getenv(name);
+}
+
+// Package C (14dec2026): a path read from a setting, with a leading "~" or "~/"
+// replaced by HOME, the way a shell expands it; any other value, and any value
+// when HOME is unset or empty, unchanged (spaces included). Applied once, where
+// the path is read; an expanded path starts with HOME, so it is never expanded
+// twice. "~user" is left alone.
+inline std::string expand_home_path(const char* raw) {
+    if (raw == nullptr) return std::string();
+    std::string value(raw);
+    if (value != "~" && value.rfind("~/", 0) != 0) return value;
+    const char* home = std::getenv("HOME");
+    if (home == nullptr || *home == '\0') return value;
+    return std::string(home) + value.substr(1);
 }
 
 template <typename Reader>

@@ -3,6 +3,9 @@
 # (tests/stata/reduced_pcg_session_switch.do): every mode in its own fresh stata-mp
 # process, in a new scratch directory, with stderr kept (the tier's trace).
 # Synthetic data only, CPU.
+# Package T (16dec2026): each leg gives xhdfe its settings in SW_SETTINGS, which the do-file makes the session list of
+# optsettings(): the trace by reduced_pcg_trace(1) (since 2.42.0, 5f3d632db, xhdfe ignores XHDFE_* variables outside
+# optsettings(compatibility(environment))); that mode only in envoff, which is about the environment's request.
 # usage: reduced_pcg_session_switch.sh <package stata dir> <new scratch dir>
 set -u
 PKG=${1:?package stata directory}
@@ -13,7 +16,7 @@ if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
 mkdir -p "$OUT" && cp "$HERE/reduced_pcg_session_switch.do" "$OUT/" && cd "$OUT" || exit 2
 clean=(env -u XHDFE_REDUCED_PCG -u XHDFE_REDUCED_PCG_TRACE -u XHDFE_TEST_REDUCED_PCG_DECLINE
        -u XHDFE_ABSORPTION_CACHE -u XHDFE_ABSORPTION_CACHE_MODE -u XHDFE_GPU_BACKEND
-       -u XHDFE_PROFILE_CPU -u XHDFE_REDUCED_PCG_COMPANION "XHDFE_STATA_ADOPATH=$PKG")
+       -u XHDFE_PROFILE_CPU -u XHDFE_REDUCED_PCG_COMPANION -u SW_SETTINGS "XHDFE_STATA_ADOPATH=$PKG")
 status=0
 # leg <name> <env assignment>... -- <do-file arguments>...
 leg() {
@@ -30,10 +33,11 @@ leg() {
   fi
 }
 finals() { grep -c "reduced_pcg event=final" "$1" || true; }
-leg session XHDFE_REDUCED_PCG_TRACE=1 -- session
-leg envoff XHDFE_REDUCED_PCG=0 XHDFE_REDUCED_PCG_TRACE=1 -- envoff
-leg first0 XHDFE_REDUCED_PCG_TRACE=1 -- first0
-leg firstdefault XHDFE_REDUCED_PCG_TRACE=1 -- firstdefault
+TRACE="SW_SETTINGS=reduced_pcg_trace(1)"
+leg session "$TRACE" -- session
+leg envoff "SW_SETTINGS=compatibility(environment) reduced_pcg_trace(1)" XHDFE_REDUCED_PCG=0 -- envoff
+leg first0 "$TRACE" -- first0
+leg firstdefault "$TRACE" -- firstdefault
 leg compare -- compare
 # The session: one final line per fit with the tier on, none for the 3 off fits and none
 # for the two refused calls: 7 final lines. The 6 fits without saved effects are accepted;
@@ -56,12 +60,18 @@ fi
 n=$(grep -c "event=final status=accepted" trace_envoff.txt || true)
 m=$(finals trace_envoff.txt)
 if [ "$n" -ne 2 ] || [ "$m" -ne 2 ]; then echo "FAIL envoff trace: $n accepted of $m final lines"; status=1; fi
-# first0: with the global at 0, the first fit and its auxiliary fits print nothing;
-# the second IV fit (reducedpcg(on), ineligible by iv) prints its own line only, and
-# its auxiliary fits and estat firststage's follow the global: nothing.
+# first0: with the global at 0, the first fit and its auxiliary fits print nothing (the
+# auxiliary fits keep the recorded reducedpcg(off)); the second IV fit (reducedpcg(on),
+# ineligible by iv) prints its own line, and its two auxiliary fits (ffirst) enter the tier:
+# package T (16dec2026), the rule of 2.42.0 (5f3d632db; xhdfe.sthlp: "Auxiliary first-stage
+# fits keep the relevant recorded choices"), where they followed the global before. estat
+# firststage reuses the stored e(first): no fit, no line.
 n=$(grep -c "event=final status=ineligible reason=iv" trace_first0.txt || true)
+a=$(grep -c "event=final status=accepted" trace_first0.txt || true)
 m=$(finals trace_first0.txt)
-if [ "$n" -ne 1 ] || [ "$m" -ne 1 ]; then echo "FAIL first0 trace: $n iv lines of $m final lines"; status=1; fi
+if [ "$n" -ne 1 ] || [ "$a" -ne 2 ] || [ "$m" -ne 3 ]; then
+  echo "FAIL first0 trace: $n iv and $a accepted lines of $m final lines"; status=1
+fi
 # firstdefault: the auxiliary fits enter the tier (positive control).
 n=$(grep -c "event=final status=accepted" trace_firstdefault.txt || true)
 if [ "$n" -lt 2 ]; then echo "FAIL firstdefault trace: $n accepted auxiliary lines"; status=1; fi

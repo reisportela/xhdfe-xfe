@@ -5,6 +5,13 @@
 # Synthetic data only; CPU and CUDA (a CUDA plugin and a visible device are required). The do-file
 # is copied once per leg under the leg's name, so that each batch log carries that name (nothing is
 # moved or renamed).
+# Package T (16dec2026): each leg gives xhdfe its settings in RQ_SETTINGS, which the do-file makes the session list of
+# optsettings(): the trace by reduced_pcg_trace(1) (since 2.42.0, 5f3d632db, xhdfe ignores XHDFE_* variables outside
+# optsettings(compatibility(environment))); that mode only in envon and envoff (the environment request is what they
+# test). A published projection is counted from the do-file's REQUEST_PROJECTION lines (the row savefe_projection of
+# e(opt_diagnostics)), no longer from the line of XHDFE_AUTO_ROUTING_RETRY_DIAG, a diagnostic outside the settings
+# catalogue that no Stata fit has read since 2.42.0, even in that mode (the ado sends runtime_environment=0). The test
+# hook XHDFE_TEST_REDUCED_PCG_CUDA_FATAL stays as it was (read directly by the plugin).
 # usage: reduced_cuda_request_contract.sh <package stata dir> <new scratch dir>
 set -u
 PKG=${1:?package stata directory}
@@ -25,7 +32,7 @@ clean=(env -u LD_LIBRARY_PATH -u XHDFE_REDUCED_PCG -u XHDFE_REDUCED_PCG_CUDA -u 
        -u XHDFE_ABSORPTION_CACHE -u XHDFE_ABSORPTION_CACHE_MODE -u XHDFE_FE_STRUCTURE_CACHE
        -u XHDFE_FE_STRUCTURE_MODE -u XHDFE_MOBILITY_MODE -u XHDFE_MOBILITY_PROFILE
        -u XHDFE_GPU_BACKEND -u XHDFE_PROFILE_CPU -u XHDFE_REDUCED_PCG_COMPANION
-       -u XHDFE_AUTO_ROUTING_RETRY_DIAG -u XHDFE_SAVEFE_ACCURATE_PROJECTION
+       -u XHDFE_AUTO_ROUTING_RETRY_DIAG -u XHDFE_SAVEFE_ACCURATE_PROJECTION -u RQ_SETTINGS
        "XHDFE_STATA_ADOPATH=$PKG" "CUDA_CACHE_PATH=$OUT/cuda_cache" "RQ_CUDA_BUILTIN=$B")
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader \
@@ -48,29 +55,32 @@ leg() {
   fi
 }
 # Lines of the trace: final lines (CUDA tier accepted, CPU tier accepted, by reason), CUDA operator
-# lines with and without products, and the saved-effects projection's diagnostic line.
+# lines with and without products; and, in the leg's log (package T), the fits whose saved-effects
+# projection was published or not (REQUEST_PROJECTION, the row savefe_projection of e(opt_diagnostics)).
 cuda_ok() { grep "event=final status=accepted" "$OUT/trace_$1.txt" | grep -c " backend=cuda " || true; }
 cpu_ok() { grep "event=final status=accepted" "$OUT/trace_$1.txt" | grep -vc " backend=cuda " || true; }
 why() { grep -c "event=final status=ineligible reason=$2\$" "$OUT/trace_$1.txt" || true; }
 finals() { grep -c "reduced_pcg event=final" "$OUT/trace_$1.txt" || true; }
 calls() { grep "reduced_pcg_cuda event=operator calls=" "$OUT/trace_$1.txt" | grep -vc " calls=0 " || true; }
 calls0() { grep -c "reduced_pcg_cuda event=operator calls=0 " "$OUT/trace_$1.txt" || true; }
-published() { grep -c "savefe_accurate_projection published=1" "$OUT/trace_$1.txt" || true; }
+published() { grep -c "^REQUEST_PROJECTION .* used=1\$" "$OUT/rq_$1.log" || true; }
+unpublished() { grep -c "^REQUEST_PROJECTION .* used=0\$" "$OUT/rq_$1.log" || true; }
 expect() {
   local name=$1 what=$2 got=$3 want=$4
   if [ "$got" -ne "$want" ]; then echo "FAIL $name trace: $what $got, expected $want"; status=1; fi
 }
-leg session XHDFE_REDUCED_PCG_TRACE=1 -- session
-leg reverse XHDFE_REDUCED_PCG_TRACE=1 -- reverse
-leg envon XHDFE_REDUCED_PCG_CUDA=1 XHDFE_REDUCED_PCG_TRACE=1 -- envon
-leg envoff XHDFE_REDUCED_PCG_CUDA=0 XHDFE_REDUCED_PCG_TRACE=1 -- envoff
-leg profile XHDFE_REDUCED_PCG_TRACE=1 -- profile
-leg invalid XHDFE_REDUCED_PCG_TRACE=1 -- invalid
-leg savefe XHDFE_REDUCED_PCG_TRACE=1 XHDFE_AUTO_ROUTING_RETRY_DIAG=1 -- savefe
-leg savefefatal XHDFE_REDUCED_PCG_TRACE=1 XHDFE_AUTO_ROUTING_RETRY_DIAG=1 \
-    XHDFE_TEST_REDUCED_PCG_CUDA_FATAL=2 -- savefefatal
-leg firstoption XHDFE_REDUCED_PCG_TRACE=1 -- firstoption
-leg firstglobal XHDFE_REDUCED_PCG_TRACE=1 -- firstglobal
+TRACE="RQ_SETTINGS=reduced_pcg_trace(1)"
+ENVTRACE="RQ_SETTINGS=compatibility(environment) reduced_pcg_trace(1)"
+leg session "$TRACE" -- session
+leg reverse "$TRACE" -- reverse
+leg envon "$ENVTRACE" XHDFE_REDUCED_PCG_CUDA=1 -- envon
+leg envoff "$ENVTRACE" XHDFE_REDUCED_PCG_CUDA=0 -- envoff
+leg profile "$TRACE" -- profile
+leg invalid "$TRACE" -- invalid
+leg savefe "$TRACE" -- savefe
+leg savefefatal "$TRACE" XHDFE_TEST_REDUCED_PCG_CUDA_FATAL=2 -- savefefatal
+leg firstoption "$TRACE" -- firstoption
+leg firstglobal "$TRACE" -- firstglobal
 leg cpufresh -- cpufresh
 leg compare -- compare
 # session: 5 CUDA tier fits, 3 CPU tier fits, 5 CUDA fits without the request (gpu), one
@@ -118,26 +128,32 @@ expect savefe "CUDA accepted" "$(cuda_ok savefe)" 2
 expect savefe "reason savefe" "$(why savefe savefe)" 0
 expect savefe "operator lines with products" "$(calls savefe)" 2
 expect savefe "projection published" "$(published savefe)" 1
+expect savefe "projection not published (the twin has none)" "$(unpublished savefe)" 1
 # savefefatal: three fits with saved effects; the second one's projection meets the injected fatal
 # error (no operator line, no published projection, no estimates: its line stays savefe); the first
 # and the third publish it, and their final lines are the projection's (accepted on the device).
+# The failed fit leaves no e(), hence no REQUEST_PROJECTION line.
 expect savefefatal "reason savefe" "$(why savefefatal savefe)" 1
 expect savefefatal "CUDA accepted" "$(cuda_ok savefefatal)" 2
 expect savefefatal "final lines" "$(finals savefefatal)" 3
 expect savefefatal "operator lines with products" "$(calls savefefatal)" 2
 expect savefefatal "projection published" "$(published savefefatal)" 2
-# firstoption: the auxiliary fits of estat firststage follow the (absent) global and environment,
-# hence the built-in value: reason gpu with B=0, the CUDA tier with B=1.
-if [ "$B" -eq 0 ]; then
-  expect firstoption "CUDA accepted" "$(cuda_ok firstoption)" 0
-  n=$(why firstoption gpu)
-  if [ "$n" -lt 2 ]; then echo "FAIL firstoption trace: $n auxiliary lines with reason gpu"; status=1; fi
-else
-  n=$(cuda_ok firstoption)
-  if [ "$n" -lt 2 ]; then echo "FAIL firstoption trace: $n CUDA accepted auxiliary lines (built-in on)"; status=1; fi
-fi
-# firstglobal: with the global at 1 they enter the CUDA tier.
-n=$(cuda_ok firstglobal)
-if [ "$n" -lt 2 ]; then echo "FAIL firstglobal trace: $n CUDA accepted auxiliary lines"; status=1; fi
+expect savefefatal "projection not published" "$(unpublished savefefatal)" 0
+# Package T (16dec2026), the rule of 2.42.0 (5f3d632db: the auxiliary fits get the IV fit's resolved request,
+# recorded in e(firststage_options)), whatever the built-in value. firstoption: the IV fit with reducedpcgcuda(on)
+# prints reason iv and its two auxiliary fits the CUDA tier; the IV fit with reducedpcgcuda(off) prints reason gpu (a
+# CUDA fit outside the CUDA tier: gpu comes before iv) and so do its two auxiliary fits.
+expect firstoption "CUDA accepted" "$(cuda_ok firstoption)" 2
+expect firstoption "CPU accepted" "$(cpu_ok firstoption)" 0
+expect firstoption "reason gpu" "$(why firstoption gpu)" 3
+expect firstoption "reason iv" "$(why firstoption iv)" 1
+expect firstoption "final lines" "$(finals firstoption)" 6
+# firstglobal: the global at 0 when the IV fit runs (reason gpu), at 1 when estat firststage runs: the two auxiliary
+# fits keep the recorded off (reason gpu). With the built-in value on, a CUDA tier line here would mean that the
+# recorded request did not reach them.
+expect firstglobal "CUDA accepted" "$(cuda_ok firstglobal)" 0
+expect firstglobal "CPU accepted" "$(cpu_ok firstglobal)" 0
+expect firstglobal "reason gpu" "$(why firstglobal gpu)" 3
+expect firstglobal "final lines" "$(finals firstglobal)" 3
 if [ "$status" -eq 0 ]; then echo "REQUEST_CONTRACT_PASS"; else echo "REQUEST_CONTRACT_FAIL"; fi
 exit "$status"

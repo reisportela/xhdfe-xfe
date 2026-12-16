@@ -7,6 +7,15 @@
 * tests/stata/reduced_cuda_request_contract.sh runs the modes, each in a fresh Stata process, from
 * one new scratch directory with stderr kept (the tier's trace):
 *
+*   (package T, 16dec2026: each leg's settings come from the runner in RQ_SETTINGS, which this
+*   do-file makes the session list $XHDFE_OPTSETTINGS: reduced_pcg_trace(1) for the trace, since
+*   2.42.0 (5f3d632db) xhdfe ignores the process environment outside optsettings(compatibility(
+*   environment)); that mode only in envon and envoff, which are about the environment request.
+*   Whether the projection of a fit with saved effects was published is read from the row
+*   savefe_projection of e(opt_diagnostics) (rq_projection below), no longer from the line of
+*   XHDFE_AUTO_ROUTING_RETRY_DIAG, which no Stata fit reads since 2.42.0, in either mode. The test
+*   hook XHDFE_TEST_REDUCED_PCG_CUDA_FATAL stays in the environment: the plugin reads it directly)
+*
 *   (package D, round 11: "CUDA alone" and a global that is not a decision follow the built-in value
 *   kReducedPcgCudaBuiltIn, passed by the runner as RQ_CUDA_BUILTIN: gpu with it off, as written below
 *   for 2.34.2, the CUDA tier with it on; under the implicit profile, mobility_profile with it on)
@@ -41,9 +50,15 @@
 *   savefefatal  XHDFE_TEST_REDUCED_PCG_CUDA_FATAL=2 (the second attempt of the CUDA tier throws):
 *                the fit with saved effects; the same fit fails without estimates; the same fit
 *                again gives the e(b) and e(V) of the first bit for bit
-*   firstoption  no global: an IV fit on CUDA with reducedpcgcuda(on), then estat firststage: the
-*                auxiliary fits follow the global and the environment, not the option, and stay out
-*   firstglobal  the same IV fit, then the global at 1 and estat firststage: they enter
+*   firstoption  no global: an IV fit on CUDA with reducedpcgcuda(on), then estat firststage, then
+*                the same with reducedpcgcuda(off): e(firststage_options) records each request and
+*                the auxiliary fits follow it (since 2.42.0, 5f3d632db: "Auxiliary first-stage fits
+*                keep the relevant recorded choices", xhdfe.sthlp), on the CUDA tier with on, reason
+*                gpu with off (the runner counts their trace lines)
+*   firstglobal  the same IV fit with the global at 0 and no option, then the global at 1 and estat
+*                firststage: e(firststage_options) records off, and the auxiliary fits keep it
+*                (reason gpu), whatever the global says when they run. With the built-in value on,
+*                the off requests are the control that fails if the request stops reaching them
 *   cpufresh     the CPU default fit alone, saved for compare
 *   compare      the CPU fits of session (first and after the CUDA fits) and of reverse equal the fit
 *                of cpufresh bit for bit; the CUDA tier fit of reverse agrees with that of session
@@ -62,6 +77,13 @@ while (strlen(`"`adopath'"') > 1 & substr(`"`adopath'"', -1, 1) == "/") {
     local adopath = substr(`"`adopath'"', 1, strlen(`"`adopath'"') - 1)
 }
 macro drop XHDFE_REDUCED_PCG XHDFE_REDUCED_PCG_CUDA
+* Package T (16dec2026): the leg's settings (see above); compatibility(environment) only where the leg needs it.
+local settings : env RQ_SETTINGS
+global XHDFE_OPTSETTINGS `"`settings'"'
+display as text `"REQUEST settings: `settings'"'
+local compat = strpos(`"`settings'"', "compatibility(environment)") > 0
+if (inlist("`mode'", "envon", "envoff")) assert `compat'
+else assert !`compat'
 
 capture program drop rq_data
 program define rq_data
@@ -131,6 +153,23 @@ program define rq_show
         " reason=`e(reduced_pcg_reason)' iterations=" e(iterations) " abs_residual_rel=" e(abs_residual_rel) ///
         " converged=" e(converged) " certified=" e(precision_certified) " gpu_used=" e(gpu_used) ///
         " gpu_status=`e(gpu_status)' N=" e(N)
+end
+
+* Package T (16dec2026): whether the projection of the correction E1 supplied the published results, from the row
+* savefe_projection of e(opt_diagnostics) (xhdfe.sthlp, optimisation diagnostics): xhdfe accepts that row, used 1, only
+* where it publishes the projection (src/hdfe_regressor_v11.cpp, publish_savefe_projection). One marked line per fit,
+* which the runner counts; it replaces the line "savefe_accurate_projection published=" of
+* XHDFE_AUTO_ROUTING_RETRY_DIAG, a diagnostic outside the settings catalogue that the plugin no longer receives (the
+* ado sends runtime_environment=0, and compatibility(environment) imports catalogue settings only).
+capture program drop rq_projection
+program define rq_projection
+    args tag
+    tempname D
+    matrix `D' = e(opt_diagnostics)
+    local r = rownumb(`D', "savefe_projection")
+    assert !missing(`r')
+    display as text "REQUEST_PROJECTION `tag' attempts=" `D'[`r', colnumb(`D', "attempts")] ///
+        " used=" `D'[`r', colnumb(`D', "used")]
 end
 
 capture mata: mata drop rq_limits_q()
@@ -363,11 +402,13 @@ else if ("`mode'" == "savefe") {
     quietly xhdfe y x1 x2, absorb(worker firm year) vce(cluster worker) numthreads(4) ///
         gpubackend(cuda) reducedpcgcuda(on) residuals(rq_rp)
     rq_check savefe_twin tier 1
+    rq_projection savefe_twin
     matrix RQ_BW = e(b)
     matrix RQ_VW = e(V)
     quietly xhdfe y x1 x2, absorb(worker firm year, savefe) vce(cluster worker) numthreads(4) ///
         gpubackend(cuda) reducedpcgcuda(on) residuals(rq_rs)
     rq_show savefe_fit
+    rq_projection savefe_fit
     assert e(converged) == 1 & e(precision_certified) == 1
     assert e(gpu_used) == 1 & "`e(gpu_backend)'" == "cuda" & "`e(gpu_status)'" == "used"
     rq_limits RQ_BW RQ_VW
@@ -388,6 +429,7 @@ else if ("`mode'" == "savefefatal") {
     quietly xhdfe y x1 x2, absorb(worker firm year, savefe) vce(cluster worker) numthreads(4) ///
         gpubackend(cuda) reducedpcgcuda(on)
     rq_show savefe_first
+    rq_projection savefe_first
     assert e(converged) == 1 & e(gpu_used) == 1
     matrix RQ_B0 = e(b)
     matrix RQ_V0 = e(V)
@@ -402,23 +444,33 @@ else if ("`mode'" == "savefefatal") {
     quietly xhdfe y x1 x2, absorb(worker firm year, savefe) vce(cluster worker) numthreads(4) ///
         gpubackend(cuda) reducedpcgcuda(on)
     rq_show savefe_again
+    rq_projection savefe_again
     assert e(converged) == 1 & e(gpu_used) == 1
     rq_same RQ_B0 RQ_V0
 }
 else if ("`mode'" == "firstoption" | "`mode'" == "firstglobal") {
+    * Package T (16dec2026): the rule of 2.42.0 (stata/xhdfe.ado, the fsopts lines), replacing that of
+    * package 1 (the auxiliary fits followed the global and the environment, not the option).
     rq_data
-    quietly xhdfe yiv x1 x2 d1, absorb(worker firm year) endogenous(d1) instruments(z1 z2) ///
-        vce(cluster worker) numthreads(4) gpubackend(cuda) reducedpcgcuda(on)
-    display as text "REQUEST `mode' iv status=" e(reduced_pcg_status) " reason=`e(reduced_pcg_reason)'" ///
-        " gpu_used=" e(gpu_used)
-    assert e(gpu_used) == 1
-    assert strpos(`"`e(firststage_options)'"', "reducedpcgcuda") == 0
-    if ("`mode'" == "firstglobal") global XHDFE_REDUCED_PCG_CUDA 1
-    estat firststage
-    matrix RQ_FG = r(first_gpu_used)
-    matrix list RQ_FG
-    mata: assert(all(st_matrix("RQ_FG") :== 1))
-    macro drop XHDFE_REDUCED_PCG_CUDA
+    local requests = cond("`mode'" == "firstoption", "on off", "off")
+    foreach request of local requests {
+        local fitopt
+        if ("`mode'" == "firstoption") local fitopt "reducedpcgcuda(`request')"
+        else global XHDFE_REDUCED_PCG_CUDA 0
+        quietly xhdfe yiv x1 x2 d1, absorb(worker firm year) endogenous(d1) instruments(z1 z2) ///
+            vce(cluster worker) numthreads(4) gpubackend(cuda) `fitopt'
+        display as text "REQUEST `mode' request=`request' iv status=" e(reduced_pcg_status) ///
+            " reason=`e(reduced_pcg_reason)' gpu_used=" e(gpu_used)
+        display as text `"REQUEST `mode' firststage_options: `e(firststage_options)'"'
+        assert e(gpu_used) == 1
+        assert strpos(`"`e(firststage_options)'"', "reducedpcgcuda(`request')") > 0
+        if ("`mode'" == "firstglobal") global XHDFE_REDUCED_PCG_CUDA 1
+        estat firststage
+        matrix RQ_FG = r(first_gpu_used)
+        matrix list RQ_FG
+        mata: assert(all(st_matrix("RQ_FG") :== 1))
+        macro drop XHDFE_REDUCED_PCG_CUDA
+    }
 }
 else if ("`mode'" == "cpufresh") {
     rq_data

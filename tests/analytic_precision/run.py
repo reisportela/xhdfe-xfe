@@ -79,8 +79,6 @@ def catalogue(case, interfaces, backends):
                 job['reject_pattern'] = 'iweights not allowed'
             elif engine=='reghdfe':
                 job['reject_pattern'] = 'FixedEffects::update_preconditioner'
-            elif interface=='stata' and method=='schwarz':
-                job['reject_pattern'] = 'unknown absorption_method: schwarz'
             elif precision=='invalid-strict-slope':
                 job['reject_pattern'] = 'strict-residual.*not supported with heterogeneous slopes'
             elif job.get('savefe'):
@@ -89,12 +87,16 @@ def catalogue(case, interfaces, backends):
                 job['reject_pattern'] = r'absorptionmethod\(lsmr/mlsmr\) is CPU-only'
             elif case.kind=='group_individual':
                 job['reject_pattern'] = '(not supported with group/individual|CPU.only with group/individual)'
+            elif backend=='cuda' and method=='schwarz':
+                # An explicit Schwarz request on CUDA fails instead of running other sweeps (package B).
+                job['reject_pattern'] = r'absorptionmethod\(schwarz\) is CPU-only'
             elif case.slopes:
                 job['reject_pattern'] = 'does not support heterogeneous slopes'
-            elif (interface=='native' and backend=='cpu' and method=='schwarz'
-                  and case.kind=='standard' and case.weight):
+            elif backend=='cpu' and method=='schwarz' and case.kind=='standard' and case.weight:
+                # Stata wraps this long message in its log, so the Stata pattern keeps to one line of it.
                 job['reject_pattern'] = (r'absorptionmethod\(schwarz\).*CPU Schwarz requires no weights'
-                                         r'.*use absorptionmethod\(auto\).*No estimates returned')
+                                         r'.*use absorptionmethod\(auto\).*No estimates returned'
+                                         if interface=='native' else 'CPU Schwarz requires no weights')
             else:
                 job['reject_pattern'] = '(CPU.only|CPU only|not supported.*GPU|not supported.*CUDA|Requested GPU backend was unavailable during HDFE absorption)'
             if interface=='native' and backend=='cpu' and method=='schwarz' and case.weight:
@@ -111,9 +113,8 @@ def catalogue(case, interfaces, backends):
             methods = ('auto', 'lsmr')
         for method in methods:
             reject = case.kind == 'group_individual' and method in ('jacobi','schwarz','mlsmr','auto-mlsmr')
-            reject |= bool(case.slopes) and method in ('lsmr','mlsmr')
-            reject |= interface=='stata' and method=='schwarz'
-            reject |= interface=='native' and method=='schwarz' and bool(case.weight)
+            reject |= bool(case.slopes) and method in ('lsmr','mlsmr','schwarz')
+            reject |= method=='schwarz' and bool(case.weight)
             add(interface, 'xhdfe', method, expected_rejection=reject)
         add(interface, 'xhdfe', precision='strict')
         add(interface, 'xhdfe', precision='fast')
@@ -147,7 +148,7 @@ def catalogue(case, interfaces, backends):
         if 'cuda' in backends and case.fes:
             gpu_methods = METHODS if not case.stress and len(case.fes)>=2 else ('auto',)
             for method in gpu_methods:
-                reject = method in ('lsmr','mlsmr') or interface=='stata' and method=='schwarz'
+                reject = method in ('lsmr','mlsmr','schwarz')
                 reject |= case.kind=='group_individual' and method in ('jacobi','schwarz','auto-mlsmr')
                 add(interface, 'xhdfe', method, backend='cuda', expected_rejection=reject)
             add(interface, 'xhdfe', precision='strict', backend='cuda')

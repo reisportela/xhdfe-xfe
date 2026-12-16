@@ -225,8 +225,8 @@ alone when CPU MLSMR completed the projection.
 - **Wrong architecture / no kernels run** — the build arch must match your card;
   below `sm_75` is unsupported. Re-check Step 1 and rebuild.
 - **Stata still uses an old build** — restart Stata and confirm `which xhdfe`
-  points to the intended `stata/` folder. `discard` takes no command-name
-  argument; a fresh process avoids retaining an old native library.
+  points to the intended `stata/` folder. `discard` does not unload the
+  plugin: a session keeps the one it loaded first.
 - **`nvcc: command not found`** — install the CUDA toolkit and put `nvcc` on
   `PATH` (or set `CUDA_HOME`).
 - **`CUDA Schur could not load its math libraries`** (Stata `r(498)`) — make

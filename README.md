@@ -2,15 +2,15 @@
 
 **Linear regression with high-dimensional fixed effects in Stata, Python and R on one C++ core.**
 
-`Version 2.42.0` · `License: MIT` · `Stata + Python + R` · `Optional CUDA GPU`
+`Version 2.43.0` · `License: MIT` · `Stata + Python + R` · `Optional CUDA GPU`
 
 [Installation and examples](#choose-your-language) ·
 [Performance tuning](#performance-tuning) ·
 [Benchmarks](#benchmarks) ·
 [Stata runtime settings](#stata-runtime-settings) ·
 [Working paper](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7271338) ·
-[Release notes](docs/releases/RELEASE_NOTES_2.42.0.20261213.md) ·
-[2.42.0 validation](docs/releases/VALIDATION_2.42.0.20261213.md)
+[Release notes](docs/releases/RELEASE_NOTES_2.43.0.20261217.md) ·
+[2.43.0 validation](docs/releases/VALIDATION_2.43.0.20261217.md)
 
 The installation commands below point to the public distribution. Check the
 installed version with `xhdfe, version` in Stata, `python -m xhdfe --version`
@@ -53,7 +53,7 @@ in Python, or `packageVersion("xhdfe")` in R.
 `xhdfe` focuses on linear OLS and 2SLS. These packages provide options for
 other estimators, inference or execution workflows.
 
-| Package | Capabilities outside xhdfe 2.42.0 | Documentation |
+| Package | Capabilities outside xhdfe 2.43.0 | Documentation |
 | --- | --- | --- |
 | `reghdfe` 6.14.1 and the Stata ecosystem | `reghdfe, parallel(#)` runs separate Stata processes using `parallel`. `ivreghdfe` 1.1.4 provides LIML and two-step GMM with absorbed effects. `ppmlhdfe` provides Poisson PML with separation checks. | [reghdfe help](https://scorreia.com/help/reghdfe.html) · [ivreghdfe](https://github.com/sergiocorreia/ivreghdfe#comparison-with-other-commands) · [ppmlhdfe help](https://scorreia.com/help/ppmlhdfe.html) |
 | Johannes F. Schmieder's `fereg` 0.6.8 (Stata) | `feppml` for Poisson PML, `memory(low)` and `poolsize(#)` for low-memory work blocks, and explicit combinatorial multigrid (CMG) preconditioning. `solver(cg, reduce(eliminate) precondition(cmg))` is an experimental route for two categorical intercept effects. | [Tagged README](https://github.com/johannes-schmieder/fereg/blob/v0.6.8/README.md) |
@@ -191,8 +191,8 @@ foreach field in request source eligible attempts rejected used reason fallback 
 }
 ```
 
-The catalogue defines 162 runtime settings. Schema 2 (`e(opt_diag_version)`
-equal to 2) publishes 93 named rows and distinguishes an ineligible path
+The catalogue defines 163 runtime settings. Schema 3 (`e(opt_diag_version)`
+equal to 3) publishes 94 named rows and distinguishes an ineligible path
 from a rejected attempt. Consult `e(opt_used)` for paths that contributed and
 `e(opt_outcomes)` for the compact decisions. The matrix and macros are
 available with traces off. [Stata help](stata/xhdfe.sthlp)
@@ -672,6 +672,7 @@ requests keep the required model and output fixed. See the [Stata help](stata/xh
 | **R0.** Ordinary, unweighted CPU OLS with two to five categorical FEs and no slopes or grouping | Start with `absorptionmethod(auto) reducedpcg(on) reducedpcgjoint(on) reducedpcgfine(auto)` in Comparable mode with automatic convergence. The reduced tier eliminates the FE with the most levels. Check the rules for saved effects, cache use and mobility profiles if the fit requires them. |
 | **R1.** R0 with slow reduced iterations and an affordable joint factor | Keep `reducedpcgjoint(on)` as the reference and compare `off`. Long chains or sparse links can slow iteration. Factor dimension, fill, work and memory determine whether the joint factor pays. |
 | **R2.** R0 with three FEs, one transposed remaining effect and one of 2–64 levels after elimination | Compare `reducedpcgsplit(on)` with `off` at a fixed joint setting. Split can run with the joint factor disabled or after a definitive refusal without a factor. It requires the confirmed residual stopping rule and must pass cost and memory checks. |
+| **R2a.** R0 with three FEs, one remaining effect of 65–256 levels after elimination (months, for example), another above 256, and units that stay at least eight consecutive periods in one of its levels on average | `reducedpcgruns(on)` is the default. Compare `off`, which restores the earlier order of the sums and its last digits: the rule that admits the runs measures no time. It asks for a joint factor refused for its work and many iterations ahead. `reduced_pcg_runs` in `e(opt_outcomes)` shows whether the runs acted. |
 | **R3.** R0 with a large segment pass and enough memory for finer blocks | Start at `reducedpcgfine(auto)`. Compare factors such as `1`, `4` and `8` where the effective partitions differ. |
 | **R4.** Parallel Stata reading is a material part of command time | Compare `readpretouch(off)` and `on` for the same thread team. It changes which threads first touch the read buffers. |
 | **R5.** The original normal-equation check runs for unweighted CUDA OLS in Comparable mode, without slopes or retained effects | Compare `tilednormal(on)` with `off` on a build that supports x87 tiling. |
@@ -947,7 +948,7 @@ median uses three completed clocks.
 
 ### Validation and accuracy
 
-The [2.42.0 validation note](docs/releases/VALIDATION_2.42.0.20261213.md)
+The [2.43.0 validation note](docs/releases/VALIDATION_2.43.0.20261217.md)
 records the checks, results and scope of this release.
 
 The default `reghdfe-comparable` mode is evaluated against independent
@@ -1081,7 +1082,7 @@ If you use `xhdfe` in academic work, please cite it (see
 [`CITATION.cff`](CITATION.cff)):
 
 > Portela, Miguel, and Tiago Tavares. 2026. *xhdfe: High-dimensional fixed
-> effects regression via a C++ backend.* Version 2.42.0.
+> effects regression via a C++ backend.* Version 2.43.0.
 > https://github.com/reisportela/xhdfe-xfe
 
 > Portela, Miguel, and Tiago Tavares. *xhdfe: Fast High-Dimensional

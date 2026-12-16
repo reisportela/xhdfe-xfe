@@ -2,6 +2,35 @@ version 16.0
 clear all
 set more off
 
+* Arguments (package T, 16dec2026): the automatic rows per thread ("default", or
+* empty, for the built-in kAutoRowsPerThreadAbsorb; or a positive integer) and
+* the parallel read ("off", or "host"/empty to leave it to the host). xhdfe reads
+* neither from the process environment outside compatibility(environment): both
+* reach every fit of this file through the session's $XHDFE_OPTSETTINGS
+* (auto_rows_per_thread(), parallel_read(off)).
+args rows_per_thread read_mode
+if ("`rows_per_thread'" == "default") local rows_per_thread
+if ("`read_mode'" == "") local read_mode host
+if (!inlist("`read_mode'", "off", "host")) {
+    display as error "the parallel read argument must be off or host"
+    exit 198
+}
+if ("`rows_per_thread'" != "") {
+    if (!regexm("`rows_per_thread'", "^[0-9]+$")) {
+        display as error "the rows per thread argument must be default or a positive integer"
+        exit 198
+    }
+    if (real("`rows_per_thread'") < 1 | real("`rows_per_thread'") > 2147483647) {
+        display as error "the rows per thread argument must be between 1 and 2147483647"
+        exit 198
+    }
+}
+local thread_settings
+if ("`rows_per_thread'" != "") local thread_settings "auto_rows_per_thread(`rows_per_thread')"
+if ("`read_mode'" == "off") local thread_settings "`thread_settings' parallel_read(off)"
+global XHDFE_OPTSETTINGS `"`thread_settings'"'
+display as text `"threads-contract settings: `thread_settings'"'
+
 local ROOT "/home/mangelo/Documents/GitHub/xhdfe"
 local ROOT_ENV : environment XHDFE_REPO_ROOT
 if ("`ROOT_ENV'" != "") local ROOT "`ROOT_ENV'"
@@ -81,10 +110,9 @@ if ("`TEST_CUDA'" == "1") {
 
 * Automatic team (numthreads(0)) at the row-count boundaries of
 * HdfeRegressorV11::resolve_threads, compared with one thread on the same data.
-* Rows per thread: kAutoRowsPerThreadAbsorb in the canonical core, or
-* XHDFE_AUTO_ROWS_PER_THREAD when it holds a positive integer. Run the file once
-* more in a fresh Stata with XHDFE_AUTO_ROWS_PER_THREAD=500000 to check the
-* override.
+* Rows per thread: kAutoRowsPerThreadAbsorb in the canonical core, or the first
+* argument when it is a positive integer (auto_rows_per_thread()). Run the file
+* once more in a fresh Stata with 500000 as that argument to check the override.
 local OMP_NUM_THREADS : environment OMP_NUM_THREADS
 if ("`OMP_NUM_THREADS'" != "") {
     display as error "unset OMP_NUM_THREADS: the automatic team starts from the default OpenMP team"
@@ -108,18 +136,15 @@ string scalar auto_rows_per_thread(string scalar path)
 }
 end
 
-local auto_rpt : environment XHDFE_AUTO_ROWS_PER_THREAD
-if (!regexm("`auto_rpt'", "^[0-9]+$")) local auto_rpt
-else if (real("`auto_rpt'") < 1 | real("`auto_rpt'") > 2147483647) local auto_rpt
+local auto_rpt "`rows_per_thread'"
 if ("`auto_rpt'" == "") {
     mata: st_local("auto_rpt", auto_rows_per_thread("`ROOT'/src/hdfe_regressor_v11.cpp"))
 }
 
-* With XHDFE_PARALLEL_READ=0 the plugin reads serially, e(threads_used) is the
+* With parallel_read(off) the plugin reads serially, e(threads_used) is the
 * fit's own team and the automatic checks keep the bound they had before the
 * parallel read; otherwise the sample selection may scan the whole range.
-local parallel_read : environment XHDFE_PARALLEL_READ
-local range_bound = ("`parallel_read'" != "0")
+local range_bound = ("`read_mode'" != "off")
 
 * Team resolve_threads selects for numthreads(0) before the runtime capacity;
 * capped: fixed effects absorbed without being saved.

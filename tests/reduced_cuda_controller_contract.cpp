@@ -1,4 +1,5 @@
-// Link with src/reduced_schur_joint.cpp: rp::solve() dispatches to it (S1, 30nov2026).
+// Link with src/reduced_schur_joint.cpp: rp::solve() dispatches to it (S1, 30nov2026); and with
+// src/reduced_schur_runs.cpp, which src/reduced_schur_joint.cpp reaches (package F, 15dec2026).
 #include "reduced_schur_pcg_cuda_controller.hpp"
 #include <algorithm>
 #include <atomic>

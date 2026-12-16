@@ -1,4 +1,4 @@
-*! version 2.42.0 13dec2026
+*! version 2.43.0 17dec2026
 program define _xhdfe_optsettings
     version 16.0
     args fit_settings query
@@ -15,7 +15,7 @@ program define _xhdfe_optsettings
     local rt_firststage
     local rt_keys gpu_backend sortpreserve parallel_read profile_cpu ///
         reduced_pcg reduced_pcg_cuda reduced_pcg_joint reduced_pcg_joint_cuda reduced_pcg_split ///
-        ready_resident_test original_normal_tiled cuda_slope_cg_accept slope_solver ///
+        reduced_pcg_runs ready_resident_test original_normal_tiled cuda_slope_cg_accept slope_solver ///
         reduced_pcg_apply_fine parallel_read_pretouch experiment_slope_schur ///
         experiment_slope_network experiment_slope_direct
     if ("`query'" == "firststage") {
@@ -187,6 +187,7 @@ string matrix _xhdfe_runtime_registry()
         "reduced_pcg_joint_probe_parallel", "switch" \
         "reduced_pcg_joint_values_parallel", "switch" \
         "reduced_pcg_prefetch", "integer:0 4096" \
+        "reduced_pcg_runs", "switch" \
         "reduced_pcg_split", "switch" \
         "reduced_pcg_trace", "integer:0 2" \
         "reghdfe_cg", "switch" \
@@ -235,12 +236,24 @@ string scalar _xhdfe_runtime_value(string scalar key, string scalar kind, string
 {
     real scalar number
     real rowvector limit
-    string scalar lower, clean
+    string scalar lower, clean, home, expanded
     string rowvector pair_list
     real scalar i
 
     if (kind == "path") {
         if (value == "") _xhdfe_runtime_bad(key + " requires a nonempty path")
+        // The plug-in opens the file with the C library, which does not expand ~.
+        if (value == "~" | substr(value, 1, 2) == "~/") {
+            home = st_macroexpand(char(96) + ":environment HOME" + char(39))
+            if (home != "") {
+                // The parser screened the typed value but not HOME, so screen the expanded value.
+                expanded = home + substr(value, 2, .)
+                if (strpos(expanded, char(10)) | strpos(expanded, char(13)) | strpos(expanded, char(34))) {
+                    _xhdfe_runtime_bad("unsupported character in " + key)
+                }
+                return(expanded)
+            }
+        }
         return(value)
     }
     if (kind == "pairs") {
@@ -393,8 +406,10 @@ void _xhdfe_runtime_prepare(| real scalar snapshot)
     st_local("rt_mode", mode)
     st_local("rt_payload", payload)
     if (mode == "environment" & !snapshot) {
+        // reduced_pcg_joint_cuda and reduced_pcg_runs exist only as Stata settings.
         env_keys = select(registry[.,1], (registry[.,1] :!= "compatibility") :&
-                          (registry[.,1] :!= "session") :& (registry[.,1] :!= "reduced_pcg_joint_cuda"))
+                          (registry[.,1] :!= "session") :& (registry[.,1] :!= "reduced_pcg_joint_cuda") :&
+                          (registry[.,1] :!= "reduced_pcg_runs"))
         for (i = 1; i <= rows(entries); i++) env_keys = select(env_keys, env_keys :!= entries[i,1])
         st_local("rt_environment_keys", invtokens(strupper(env_keys')))
     }
@@ -403,10 +418,19 @@ void _xhdfe_runtime_prepare(| real scalar snapshot)
 void _xhdfe_runtime_import()
 {
     string scalar key, value, payload
+    string matrix registry
+    real colvector found
     key = strupper(st_local("runtime_key"))
     value = st_local("runtime_value")
     if (strpos(value, char(10)) | strpos(value, char(13)) | strpos(value, char(34))) {
         _xhdfe_runtime_bad("unsupported character in imported XHDFE_" + key)
+    }
+    // A path imported from the environment gets the treatment of one written in the
+    // option (a leading ~ or ~/ expanded, the expanded value screened).
+    registry = _xhdfe_runtime_registry()
+    found = selectindex(registry[., 1] :== strlower(key))
+    if (length(found)) {
+        if (registry[found[1], 2] == "path") value = _xhdfe_runtime_value(strlower(key), "path", value)
     }
     payload = st_local("rt_payload") + "XHDFE_" + key + "|3|" + value + char(10)
     st_local("rt_payload", payload)

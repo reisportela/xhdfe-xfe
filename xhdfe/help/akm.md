@@ -1,6 +1,6 @@
 # Invariant AKM components and worker projection inference
 
-Package documentation version: 2.42.0.20261213.
+Package documentation version: 2.43.0.20261217.
 
 `sigma_centering="person_year"` (Stata: `sigmacentering(personyear)`) makes
 the corrected point components invariant to a common change in the outcome's

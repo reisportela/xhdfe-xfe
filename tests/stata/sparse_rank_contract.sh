@@ -3,12 +3,12 @@
 # on the team; tests/stata/sparse_rank_contract.do): every leg in its own fresh
 # stata-mp process, in a new scratch directory, with stderr kept. Synthetic data.
 #
-#   new        the new package, XHDFE_SPARSE_RANK unset
-#   off        the new package, XHDFE_SPARSE_RANK=0
-#   base       the frozen package of dea5fa00 (packages/cand_c232b/stata)
-#   control    the new package with XHDFE_PROFILE_CPU=1 (path=bitmap lines)
-#   offcontrol the new package, switch off, XHDFE_PROFILE_CPU=1 (path=serial reason=off)
-#   verify     the new package with XHDFE_SPARSE_RANK_VERIFY=1 and XHDFE_PROFILE_CPU=1:
+#   new        the new package, sparse_rank by default
+#   off        the new package, sparse_rank(off)
+#   base       a frozen package whose xhdfe has optsettings() (originally dea5fa00; 3b0a22415 in package T)
+#   control    the new package with profile_cpu(on) (path=bitmap lines)
+#   offcontrol the new package, sparse_rank(off) profile_cpu(on) (path=serial reason=off)
+#   verify     the new package with XHDFE_SPARSE_RANK_VERIFY=1 and profile_cpu(on):
 #              every site that took the index recomputes today's serial result
 #              (no ok=0 line; an ok=1 line for every site)
 # then new against base, against off and against verify, value by value.
@@ -24,13 +24,17 @@ STATA=${STATA:-stata-mp}
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
 mkdir -p "$OUT" && cp "$HERE/sparse_rank_contract.do" "$OUT/" && cd "$OUT" || exit 2
-# The frozen package predates D10, so every leg runs with D10 off
-# (XHDFE_REDUCED_PCG_CHAT_STOP=0); D10 has its own contracts. Package D (24nov2026): every leg also asks
-# for the blocks of 2.34.2 (XHDFE_REDUCED_PCG_APPLY_FINE=1), whatever the built-in value.
-clean=(env -u XHDFE_SPARSE_RANK -u XHDFE_PROFILE_CPU -u XHDFE_REDUCED_PCG -u XHDFE_REDUCED_PCG_TRACE
-       -u XHDFE_TEST_REDUCED_PCG_DECLINE -u XHDFE_ABSORPTION_CACHE -u XHDFE_ABSORPTION_CACHE_MODE
-       -u XHDFE_GPU_BACKEND -u XHDFE_SR_TEST_CUDA -u OMP_THREAD_LIMIT XHDFE_REDUCED_PCG_CHAT_STOP=0
-       XHDFE_REDUCED_PCG_APPLY_FINE=1)
+# Package T (16dec2026): xhdfe reads its switches from the fit's settings, not from the process environment
+# (outside compatibility(environment)). Each leg's settings go to the do-file in SR_SETTINGS, which puts them in the
+# session list ($XHDFE_OPTSETTINGS) of every fit; both packages must have optsettings(). The frozen package predates
+# D10, so every leg runs with D10 off (reduced_pcg_chat_stop(off)); D10 has its own contracts. Package D
+# (24nov2026): every leg also asks for the blocks of 2.34.2 (reduced_pcg_apply_fine(1)), whatever the built-in value.
+# XHDFE_SPARSE_RANK_VERIFY is a test hook outside the settings catalogue: it stays in the verify leg's environment.
+clean=(env -u XHDFE_SPARSE_RANK -u XHDFE_SPARSE_RANK_VERIFY -u XHDFE_PROFILE_CPU -u XHDFE_REDUCED_PCG
+       -u XHDFE_REDUCED_PCG_TRACE -u XHDFE_TEST_REDUCED_PCG_DECLINE -u XHDFE_ABSORPTION_CACHE
+       -u XHDFE_ABSORPTION_CACHE_MODE -u XHDFE_GPU_BACKEND -u XHDFE_SR_TEST_CUDA -u XHDFE_REDUCED_PCG_CHAT_STOP
+       -u XHDFE_REDUCED_PCG_APPLY_FINE -u SR_SETTINGS -u OMP_THREAD_LIMIT)
+every="reduced_pcg_chat_stop(off) reduced_pcg_apply_fine(1)"
 gpu=()
 [ "$CUDA" = cuda ] && gpu=(XHDFE_SR_TEST_CUDA=1)
 status=0
@@ -40,8 +44,8 @@ leg() {
   local vars=()
   while [ "$1" != "--" ]; do vars+=("$1"); shift; done
   shift
-  "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "${vars[@]}" "$STATA" -q -b do sparse_rank_contract.do "$@" \
-    2> "stderr_${name}.txt"
+  "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "SR_SETTINGS=$every" "${vars[@]}" "$STATA" -q -b do sparse_rank_contract.do \
+    "$@" 2> "stderr_${name}.txt"
   mv sparse_rank_contract.log "log_${name}.log"
   if grep -q "^SR_PASS" "log_${name}.log"; then
     echo "PASS $name"
@@ -50,12 +54,12 @@ leg() {
   fi
 }
 leg new "$NEW" "${gpu[@]}" -- fit new
-leg off "$NEW" XHDFE_SPARSE_RANK=0 "${gpu[@]}" -- fit off
+leg off "$NEW" "SR_SETTINGS=$every sparse_rank(off)" "${gpu[@]}" -- fit off
 leg base "$BASE" "${gpu[@]}" -- fit base
-leg control "$NEW" XHDFE_PROFILE_CPU=1 -- control control
-leg offcontrol "$NEW" XHDFE_PROFILE_CPU=1 XHDFE_SPARSE_RANK=0 -- control offcontrol
+leg control "$NEW" "SR_SETTINGS=$every profile_cpu(on)" -- control control
+leg offcontrol "$NEW" "SR_SETTINGS=$every profile_cpu(on) sparse_rank(off)" -- control offcontrol
 # The in-situ verifier (CPU only: profiling changes a CUDA routing condition).
-leg verify "$NEW" XHDFE_SPARSE_RANK_VERIFY=1 XHDFE_PROFILE_CPU=1 -- fit verify
+leg verify "$NEW" XHDFE_SPARSE_RANK_VERIFY=1 "SR_SETTINGS=$every profile_cpu(on)" -- fit verify
 leg new_vs_base "$NEW" -- compare new base
 leg new_vs_off "$NEW" -- compare new off
 leg new_vs_verify "$NEW" -- compare new verify
@@ -79,7 +83,7 @@ if ! grep -q "label=sparse_rank site=components path=marking base=rows" stderr_c
   echo "FAIL control: no component marking with a Rows lookup (cbig)"; status=1
 fi
 if grep "label=sparse_rank" stderr_offcontrol.txt | grep -v "site=components" | grep -q "path=bitmap"; then
-  echo "FAIL offcontrol: the index ran with XHDFE_SPARSE_RANK=0"; status=1
+  echo "FAIL offcontrol: the index ran with sparse_rank(off)"; status=1
 fi
 if ! grep -q "path=serial reason=off" stderr_offcontrol.txt; then
   echo "FAIL offcontrol: no path=serial reason=off line"; status=1

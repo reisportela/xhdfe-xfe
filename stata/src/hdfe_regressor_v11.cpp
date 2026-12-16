@@ -43,6 +43,12 @@
 #else
 #include <unistd.h>
 #endif
+// Package C: the process environment block, read once for the absorption cache key.
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#elif !defined(_WIN32)
+extern char** environ;
+#endif
 
 #include "fe_absorption.hpp"
 #include "fe_absorption_cuda.hpp"
@@ -326,6 +332,23 @@ bool cpu_profile_enabled() {
     return detail::runtime_cached([] {
         const char* raw = detail::runtime_value("XHDFE_PROFILE_CPU");
         return raw != nullptr && *raw != '\0' && *raw != '0';
+    });
+}
+
+// Package E (E2, 15dec2026): two changes of a structure-cache hit, each restored to the
+// path of the main by its switch set to 0 (read once per process; nothing recorded in the
+// optimisation log). Neither changes a transform, a route, a count, a label or a key: the
+// record's filter is read in one block, and the retained rows are copied by the team of
+// the cold path.
+bool fe_cache_contiguous_read_enabled() {
+    return detail::runtime_cached([] {
+        return detail::optimisation::leading_zero_switch("XHDFE_FE_CACHE_CONTIGUOUS_READ").value;
+    });
+}
+
+bool fe_cache_filter_team_enabled() {
+    return detail::runtime_cached([] {
+        return detail::optimisation::leading_zero_switch("XHDFE_FE_CACHE_FILTER_TEAM").value;
     });
 }
 
@@ -2448,7 +2471,10 @@ FeLookup build_lookup_compact_team(const Eigen::VectorXi& raw_ids,
                                    bool explicit_threads) {
     const int n = static_cast<int>(raw_ids.size());
     constexpr int kTeamMinRows = 1048576;
-    if ((n < kTeamMinRows && !explicit_threads) ||
+    // Package G (G0, 15dec2026): an empty effect (every row pruned) takes the
+    // serial branch, which returns the empty lookup; the team below reads the
+    // first identifier and the extremes of its blocks.
+    if (n == 0 || (n < kTeamMinRows && !explicit_threads) ||
         threads <= 1 || omp_in_parallel()) {
         return build_lookup_compact(raw_ids, expected_levels);
     }
@@ -2777,10 +2803,13 @@ constexpr const char* kMobilityProfileDefaultPath = "xhdfe_mobility_profile.txt"
 constexpr std::uint64_t kFnvOffset64 = 1469598103934665603ULL;
 constexpr std::uint64_t kFnvPrime64 = 1099511628211ULL;
 
+// path_given (package G, G4): the path came from the caller, an option or the environment; with mode write it
+// makes the write a requested one (OptionalFileWrite).
 struct MobilityProfileConfig {
     std::string path;
     std::string mode;  // off, auto, read, write
     bool allow_auto_write = false;
+    bool path_given = false;
 };
 
 struct AbsorptionCacheConfig {
@@ -2788,12 +2817,14 @@ struct AbsorptionCacheConfig {
     std::string mode;  // off, auto, read, write
     bool allow_auto_write = false;
     bool mode_set = false;
+    bool path_given = false;
 };
 
 struct FeStructureCacheConfig {
     std::string path;
     std::string mode;  // off, auto, read, write
     bool allow_auto_write = false;
+    bool path_given = false;
 };
 
 struct MobilityProfile {
@@ -2904,6 +2935,63 @@ bool require_cuda_compatible_method(const HdfeOptions& options,
             "Requested GPU backend is unavailable; CPU fallback is disabled");
     }
     return required;
+}
+
+// Package B (14dec2026, owner's decision of that day): an explicit Schwarz
+// request (schwarz, pcg, schwarz-pcg) produces a transform made by the CPU
+// Schwarz absorber or ends here with an informative error and no estimates;
+// auto keeps choosing and changing routes as before. The one statement of the
+// request's eligibility, for fit (run_fit_once) and partial_out (run_partial),
+// called after require_cuda_compatible_method's checks, once the effective
+// backend (the weighted CPU route included), the slopes, the instruments and
+// the Krylov request are resolved, and before the cache key and any
+// absorption. Its feature checks are those of the CPU Schwarz branch of
+// absorb_fixed_effects (fe_absorption.cpp), on the matrix that branch would
+// absorb; that branch stays as an internal guard, so no request passes here
+// and is refused there by eligibility, nor the reverse. absorbed_columns
+// counts the absorbed right-hand sides without the outcome (the constant and
+// the instruments when they enter the absorbed matrix).
+void require_explicit_schwarz_eligible(const HdfeOptions& request,
+                                       const HdfeOptions& tuned,
+                                       std::size_t fe_dimensions,
+                                       bool weighted,
+                                       bool has_slopes,
+                                       Eigen::Index absorbed_columns) {
+    if (request.absorption_method != AbsorptionMethod::Schwarz) {
+        return;
+    }
+    // The absorbers' reading of the backend (an explicit request, the weighted
+    // CPU route's override, else the build default), with a device to run on:
+    // an unavailable explicit request has already failed above. A CUDA build
+    // default without a device passes here, as for any method: fit then repeats
+    // on the CPU, where Schwarz runs, and partial_out ends with the GPU's
+    // unavailability.
+    if (detail::effective_gpu_backend() == detail::GpuBackend::Cuda &&
+        detail::cuda_backend_available()) {
+        throw std::runtime_error(
+            "absorptionmethod(schwarz) is CPU-only; choose CPU explicitly or "
+            "absorptionmethod(auto). No estimates returned.");
+    }
+    if (fe_dimensions < 2 || weighted || tuned.retain_fixed_effects ||
+        absorbed_columns + 1 > 16) {
+        throw std::runtime_error(
+            "absorptionmethod(schwarz) is not supported with this feature combination: "
+            "CPU Schwarz requires no weights, no FE recovery, at least two FE dimensions "
+            "and at most 16 right-hand sides; use absorptionmethod(auto). No estimates returned.");
+    }
+    if (has_slopes) {
+        throw std::runtime_error(
+            "absorptionmethod(schwarz) does not support heterogeneous slopes; "
+            "use auto, gauss-seidel, or symmetric-gauss-seidel. No estimates returned.");
+    }
+    if (tuned.use_krylov || tuned.use_sparse_solver) {
+        throw std::runtime_error(
+            std::string("absorptionmethod(schwarz) conflicts with ") +
+            (tuned.use_krylov
+                 ? "the forced Krylov-PCG route (XHDFE_USE_KRYLOV or optsettings(use_krylov(on)))"
+                 : "the forced sparse solver") +
+            "; drop one of the two requests or use absorptionmethod(auto). No estimates returned.");
+    }
 }
 
 // An explicitly opted-in fit with a weights vector (including all ones or zeros) and two
@@ -3465,6 +3553,79 @@ constexpr std::uint64_t kEffectiveBackendCacheProvenance = 0x2262484144cbULL;
 constexpr std::int32_t kAbsorptionCacheConverged = 1;
 constexpr std::int32_t kAbsorptionCachePublishedSavefe = 2;
 constexpr std::int32_t kAbsorptionCacheCpuRefined = 4;
+// Package B (14dec2026): the provenance of the stored transform, three mutually
+// exclusive states covered by the digest. 8: the Schwarz absorber produced it
+// (AbsorptionResult::schwarz_projection), beside any method code but reduced-pcg
+// (the method benchmark stores codes 1 to 3 with it). 16 and 32: method code 4
+// without a Schwarz transform (an automatic attempt abandoned, the fit completed
+// by the sweeps), the sweep selected for the fit being Gauss-Seidel (16) or
+// symmetric Gauss-Seidel (32). A code-4 record without any of them predates the
+// states and is read as a miss; other codes without them read as before. Never
+// written beside kAbsorptionCacheCpuRefined: the weighted repair never follows a
+// Schwarz attempt, which requires no weights; the strict repair starts only from
+// an LSMR or MLSMR primary (strict_cpu_projection_method, set by the MLSMR
+// absorber and by an LSMR/MLSMR hit), which a Schwarz result, explicit or from
+// the gate, never is, and its MLSMR result carries neither schwarz_used nor the
+// mark. A binary without the states rejects them (its enumeration of the flags is
+// closed): a miss.
+constexpr std::int32_t kAbsorptionCacheSchwarzProjection = 8;
+constexpr std::int32_t kAbsorptionCacheSchwarzAbandonedGs = 16;
+constexpr std::int32_t kAbsorptionCacheSchwarzAbandonedSgs = 32;
+constexpr std::int32_t kAbsorptionCacheSchwarzProvenance = kAbsorptionCacheSchwarzProjection |
+    kAbsorptionCacheSchwarzAbandonedGs | kAbsorptionCacheSchwarzAbandonedSgs;
+// Package C (14dec2026): two more states, exclusive of each other and of the three
+// above. 64 and 128: the LSMR (64) or MLSMR (128) absorber produced the stored
+// transform while the stored method is a sweep code, 1 to 3 (the method benchmark
+// adopts its candidate's code while the gate's MLSMR produced the transform). A
+// record of codes 1 to 3 without them reads as before; a binary without them
+// rejects them (its enumeration of the flags is closed): a miss.
+constexpr std::int32_t kAbsorptionCacheLsmrProjection = 64;
+constexpr std::int32_t kAbsorptionCacheMlsmrProjection = 128;
+constexpr std::int32_t kAbsorptionCacheKrylovProvenance =
+    kAbsorptionCacheLsmrProjection | kAbsorptionCacheMlsmrProjection;
+constexpr std::int32_t kAbsorptionCacheProvenance =
+    kAbsorptionCacheSchwarzProvenance | kAbsorptionCacheKrylovProvenance;
+
+// Package B: the provenance a record stores for a published transform: the
+// Schwarz mark, else for internal code 4 the sweep selected for the fit.
+std::int32_t absorption_cache_provenance(bool schwarz_projection, AbsorptionMethod stored_method,
+                                         AbsorptionMethod selected_sweep) noexcept {
+    if (schwarz_projection) return kAbsorptionCacheSchwarzProjection;
+    if (stored_method != AbsorptionMethod::Schwarz) return 0;
+    return selected_sweep == AbsorptionMethod::SymmetricGaussSeidel ? kAbsorptionCacheSchwarzAbandonedSgs
+                                                                    : kAbsorptionCacheSchwarzAbandonedGs;
+}
+
+// Package C: the state a record stores for the LSMR or MLSMR mark of a published
+// transform (mlsmr_projection_published_) when the stored method is a sweep code;
+// 0 otherwise (no mark, or a stored code that already names the route).
+std::int32_t absorption_cache_krylov_provenance(AbsorptionMethod mark, AbsorptionMethod stored_method) noexcept {
+    if (stored_method != AbsorptionMethod::GaussSeidel &&
+        stored_method != AbsorptionMethod::SymmetricGaussSeidel &&
+        stored_method != AbsorptionMethod::Jacobi) return 0;
+    return mark == AbsorptionMethod::Lsmr ? kAbsorptionCacheLsmrProjection
+         : mark == AbsorptionMethod::Mlsmr ? kAbsorptionCacheMlsmrProjection : 0;
+}
+
+// Package B: the one rule for the writer and the reader. At most one state;
+// 16 and 32 only beside code 4; 8 never beside reduced-pcg; none beside the
+// CPU refinement. A record without a state is valid here (a code-4 one is the
+// fit's miss, with its own reason); the writer always gives code 4 a state.
+// Package C: 64 and 128 only beside codes 1 to 3.
+bool absorption_cache_provenance_valid(std::int32_t flags, std::int32_t method) noexcept {
+    const std::int32_t provenance = flags & kAbsorptionCacheProvenance;
+    if (provenance == 0) return true;
+    if ((flags & kAbsorptionCacheCpuRefined) != 0) return false;
+    if (provenance == kAbsorptionCacheSchwarzProjection)
+        return method != static_cast<std::int32_t>(AbsorptionMethod::ReducedPcg);
+    if (provenance == kAbsorptionCacheLsmrProjection || provenance == kAbsorptionCacheMlsmrProjection)
+        return method == static_cast<std::int32_t>(AbsorptionMethod::GaussSeidel) ||
+               method == static_cast<std::int32_t>(AbsorptionMethod::SymmetricGaussSeidel) ||
+               method == static_cast<std::int32_t>(AbsorptionMethod::Jacobi);
+    return method == static_cast<std::int32_t>(AbsorptionMethod::Schwarz) &&
+           (provenance == kAbsorptionCacheSchwarzAbandonedGs ||
+            provenance == kAbsorptionCacheSchwarzAbandonedSgs);
+}
 // 2: early routing (status 4) and its switch in the key.
 constexpr std::uint64_t kOrdinaryAutoRoutingRetryPolicyVersion = 2ULL;
 // The verified abs_residual_rel above which a certified sweep primary is
@@ -3496,6 +3657,13 @@ constexpr std::uint64_t kReducedPcgJointCacheTag = 0x53315f4a4f494e54ULL;
 // Cache namespace for fits that request the alternative search-direction product.
 constexpr std::uint64_t kReducedPcgSplitCacheTag = 0x53504c49545f5631ULL;
 constexpr std::uint64_t kReducedPcgApplyFineAutoCacheWord = 0x4155544f5f415050ULL;
+// Package D (D4, 14dec2026): "D4STRICT", in the key of a strict-residual fit or
+// partial_out() with the absolute check. A record of an earlier version stored under a
+// sweep code without an LSMR or MLSMR state cannot show whether that check applies to
+// its transform (a partial_out() refused by the check could leave one); this binary
+// states every such provenance (package C) and writes only accepted transforms. No
+// record of an earlier version is read under strict-residual: each is rebuilt once.
+constexpr std::uint64_t kStrictAbsoluteProvenanceCacheTag = 0x4434535452494354ULL;
 
 struct AbsorptionCacheKey {
     std::uint64_t sig1 = 0;
@@ -3549,6 +3717,13 @@ struct AbsorptionCacheRecord {
     bool converged = true;
     bool savefe_projection_published = false;
     bool cpu_projection_refined = false;
+    bool schwarz_projection = false;  // package B: kAbsorptionCacheSchwarzProjection
+    // Package B: the sweep selected for a fit whose Schwarz attempt was abandoned
+    // (kAbsorptionCacheSchwarzAbandonedGs or ...Sgs); Auto when the record has neither.
+    AbsorptionMethod schwarz_abandoned_sweep = AbsorptionMethod::Auto;
+    // Package C: Lsmr or Mlsmr from kAbsorptionCacheLsmrProjection or ...Mlsmr...; Auto
+    // when the record has neither.
+    AbsorptionMethod mlsmr_projection = AbsorptionMethod::Auto;
     double krylov_internal_tolerance = 0.0;
     double krylov_max_final_backward_error = 0.0;
     double krylov_max_condition = 0.0;
@@ -3616,18 +3791,116 @@ bool reduced_pcg_partition_keyed(const HdfeOptions& options, const Eigen::Vector
            !instrumented;
 }
 
+// Package C (C3, 14dec2026): the XHDFE_ variables of the process environment that
+// a fit without RuntimeControls (Python, R, xfepout) reads directly, as (name,
+// value) pairs sorted by name; read once per process, as the solver's own cached
+// switches are. The summary is therefore the environment at the process's first
+// key (round 07): a variable changed later in the same process does not change it,
+// just as the solver keeps the value of a switch it has read once. Left out: the
+// paths and modes of the caches and of the mobility profile, the trace, debug,
+// diagnostic and timing switches, the test switches (XHDFE_TEST_), and the switches
+// the key already represents (the effective GPU backend, the audit mode, the retry
+// and early-routing fields of the options, the P8 word, the reduced tier's tag).
+// Package D (round 07): four more, each for the reason given beside it in the list;
+// package E (15dec2026) three more, likewise. Every other name enters: an extra
+// variable can only cost a miss, a missing one could serve a transform computed
+// otherwise.
+const std::vector<std::pair<std::string, std::string>>& direct_environment_summary() {
+    static const std::vector<std::pair<std::string, std::string>> summary = [] {
+        static constexpr const char* kExcluded[] = {
+            "XHDFE_ABSORPTION_CACHE", "XHDFE_ABSORPTION_CACHE_MODE", "XHDFE_FE_STRUCTURE_CACHE",
+            "XHDFE_FE_STRUCTURE_MODE", "XHDFE_MOBILITY_PROFILE", "XHDFE_MOBILITY_MODE",
+            "XHDFE_ACCEL_DEBUG", "XHDFE_AKM_PROFILE", "XHDFE_AUTO_MLSMR_TRACE", "XHDFE_AUTO_ROUTING_RETRY_DIAG",
+            "XHDFE_CUDA_ACCEL_TRACE", "XHDFE_CUDA_AUTO_COMPARABLE_ACCURACY_RETRY_DIAG", "XHDFE_CUDA_AVAIL_DIAG",
+            "XHDFE_CUDA_FORWARD_PROBE_DIAG", "XHDFE_DEBUG_ACCEL", "XHDFE_DEBUG_GPU", "XHDFE_DEBUG_SOLVER",
+            "XHDFE_EARLY_ROUTING_TRACE", "XHDFE_EXPERIMENT_SLOPE_TRACE", "XHDFE_FE_DIAG_FILE",
+            "XHDFE_GI_CERT_TRACE", "XHDFE_GI_LSMR_TRACE", "XHDFE_GPU_CG_DIAG", "XHDFE_MLSMR_COMPONENT_TRACE",
+            "XHDFE_MLSMR_COMPONENT_TRACE_THRESHOLD", "XHDFE_MLSMR_TRACE", "XHDFE_MLSMR_TRACE_EVERY",
+            "XHDFE_ORIGINAL_NORMAL_DIAG", "XHDFE_P7_REFINE_DUMP_DIR", "XHDFE_P7_REFINE_TRACE",
+            "XHDFE_PROFILE_CPU", "XHDFE_PROFILE_CUDA", "XHDFE_PROFILE_SAVEFE", "XHDFE_REDUCED_PCG_TRACE",
+            "XHDFE_SCHWARZ_DIAG", "XHDFE_SLOPE_STAGE_TRACE", "XHDFE_STRICT_ACCEPT_TRACE",
+            "XHDFE_GPU_BACKEND", "XHDFE_CERTIFY", "XHDFE_AUTO_ROUTING_RETRY", "XHDFE_AUTO_EARLY_ROUTING",
+            "XHDFE_P8_CPU_WEIGHTED_RETRY", "XHDFE_P8_CPU_RETRY_ACCOUNTING", "XHDFE_REDUCED_PCG",
+            // A trace: its only readers (fe_absorption.cpp, MLSMR) print, and only in builds
+            // with XHDFE_HARNESS_HOOKS, which no production build defines.
+            "XHDFE_MLSMR_STATE_TRACE",
+            // Already in the key: it matters only to a fit with saved effects, whose (v6)
+            // key carries the effective switch (e1_enabled); other fits never read it.
+            "XHDFE_SAVEFE_ACCURATE_PROJECTION",
+            // The D10 tag: read once per process by the tier (its only reader, CPU or CUDA),
+            // and the key carries the tag exactly where the rule applies to a CPU fit.
+            "XHDFE_REDUCED_PCG_CHAT_STOP",
+            // Read only at the CUDA tier's entry of a fit on CUDA, which a configured cache
+            // keeps out of the tier: it never changes a transform a key identifies.
+            "XHDFE_REDUCED_PCG_CUDA",
+            // Package E (15dec2026): three switches that change how a result is reached, never
+            // the result, so none changes a transform a key identifies. The structure cache's
+            // filter read in one block and its retained rows copied by a team (E2): a read and
+            // exact copies.
+            "XHDFE_FE_CACHE_CONTIGUOUS_READ", "XHDFE_FE_CACHE_FILTER_TEAM",
+            // The joint factor's transpose formed by a team (E1): the same arrays, element by
+            // element, in the same order within each level.
+            "XHDFE_REDUCED_PCG_JOINT_TRANSPOSE_PARALLEL"};
+#if defined(_WIN32)
+        char** block = _environ;
+#elif defined(__APPLE__)
+        char** block = *_NSGetEnviron();
+#else
+        char** block = environ;
+#endif
+        std::vector<std::pair<std::string, std::string>> out;
+        for (char** entry = block; entry != nullptr && *entry != nullptr; ++entry) {
+            const char* text = *entry;
+            const char* equals = std::strchr(text, '=');
+            if (equals == nullptr || equals == text) continue;
+            std::string name(text, static_cast<std::size_t>(equals - text));
+#if defined(_WIN32)
+            // Names are case-insensitive there, as getenv reads them.
+            for (char& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+#endif
+            if (name.rfind("XHDFE_", 0) != 0 || name.rfind("XHDFE_TEST_", 0) == 0) continue;
+            if (std::any_of(std::begin(kExcluded), std::end(kExcluded),
+                            [&](const char* excluded) { return name == excluded; })) {
+                continue;
+            }
+            out.emplace_back(std::move(name), std::string(equals + 1));
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    }();
+    return summary;
+}
+
+// Package C (C3): mixes the summary into a key only without RuntimeControls (the
+// Stata regime keys its controls in hash_runtime_controls) and only when it is not
+// empty, so that an environment without such variables keeps the key of before.
+template <typename Update>
+void hash_direct_environment(const Update& update) {
+    if (detail::active_runtime_controls()) return;
+    const auto& summary = direct_environment_summary();
+    if (summary.empty()) return;
+    update(UINT64_C(0x58484446454e5631));  // XHDFENV1
+    for (const auto& [name, value] : summary) {
+        update(static_cast<std::uint64_t>(name.size()));
+        for (const unsigned char ch : name) update(ch);
+        update(static_cast<std::uint64_t>(value.size()));
+        for (const unsigned char ch : value) update(ch);
+    }
+}
+
 template <typename Update>
 void hash_runtime_controls(const Update& update) {
     const auto* controls = detail::active_runtime_controls();
-    if (!controls) return;
+    if (!controls || !controls->keyed()) return;  // keyed() false: xfepout's options, whose key is the one of 1.14.10
     // Keep entries without per-fit policy provenance out of the Stata cache.
     // Keys are sorted by the immutable map. Neither source nor text order
-    // affects the signature, and cache read/write policy does not affect a solve.
+    // affects the signature, and cache read/write policy does not affect a solve;
+    // nor does the switch of the tier's runs, which no fit with a cache applies.
     update(UINT64_C(0x5848444645525431));  // XHDFERT1
     for (const auto& [name, setting] : controls->choices()) {
         if (name == "XHDFE_ABSORPTION_CACHE" || name == "XHDFE_ABSORPTION_CACHE_MODE" ||
             name == "XHDFE_FE_STRUCTURE_CACHE" || name == "XHDFE_FE_STRUCTURE_MODE" ||
-            name == "XHDFE_REDUCED_PCG_TRACE" || name == "XHDFE_GI_LSMR_TRACE" ||
+            name == "XHDFE_REDUCED_PCG_TRACE" || name == "XHDFE_REDUCED_PCG_RUNS" || name == "XHDFE_GI_LSMR_TRACE" ||
             name == "XHDFE_EXPERIMENT_SLOPE_TRACE" || name == "XHDFE_PROFILE_CUDA") {
             continue;
         }
@@ -3656,6 +3929,7 @@ AbsorptionCacheKey hash_absorption_signature(const Eigen::Ref<const Eigen::Vecto
         hash.word(value);
     };
     hash_runtime_controls(update);
+    hash_direct_environment(update);  // package C (C3)
 
     update(static_cast<std::uint64_t>(y.size()));
     update(static_cast<std::uint64_t>(X.rows()));
@@ -3755,6 +4029,9 @@ AbsorptionCacheKey hash_absorption_signature(const Eigen::Ref<const Eigen::Vecto
     update(mobility_backend_tag());
     update(static_cast<std::uint64_t>(options.max_iter));
     update(static_cast<std::uint64_t>(static_cast<int>(options.tolerance_mode)));
+    if (options.tolerance_mode == ToleranceMode::StrictResidual && options.strict_cpu_absolute_check) {
+        update(kStrictAbsoluteProvenanceCacheTag);  // package D (D4)
+    }
     update(hash_double_bits(options.tol));
 
     // Solver-selection knobs that change the absorption transform or its
@@ -4319,10 +4596,21 @@ bool write_absorption_cache(const std::string& path,
                             bool savefe_projection_published = false,
                             bool cpu_projection_refined = false,
                             const CachedSavefePublication* publication = nullptr,
-                            const Eigen::VectorXd* published_residuals = nullptr) {
+                            const Eigen::VectorXd* published_residuals = nullptr,
+                            std::int32_t provenance = 0) {
+    const std::int32_t method_out = static_cast<std::int32_t>(method);
+    // Package B: the provenance state (absorption_cache_provenance, and since
+    // package C absorption_cache_krylov_provenance) beside the flags of before; a
+    // contradictory state writes no record.
+    const std::int32_t flags = (converged ? kAbsorptionCacheConverged : 0) |
+        (savefe_projection_published ? kAbsorptionCachePublishedSavefe : 0) |
+        (cpu_projection_refined ? kAbsorptionCacheCpuRefined : 0) |
+        (provenance & kAbsorptionCacheProvenance);
     if (path.empty() || (publication != nullptr) != key.capture ||
         (publication != nullptr) != (published_residuals != nullptr) ||
-        (publication && cpu_projection_refined) || (savefe_projection_published && !publication)) {
+        (publication && cpu_projection_refined) || (savefe_projection_published && !publication) ||
+        provenance != (provenance & kAbsorptionCacheProvenance) ||
+        !absorption_cache_provenance_valid(flags, method_out)) {
         return false;
     }
     AtomicAbsorptionCacheFile out(path);
@@ -4342,11 +4630,7 @@ bool write_absorption_cache(const std::string& path,
     const std::int32_t nobs = static_cast<std::int32_t>(y_tilde.size());
     const std::int32_t cols = static_cast<std::int32_t>(X_tilde.cols());
     const std::int32_t design_cols_out = static_cast<std::int32_t>(design_cols);
-    const std::int32_t method_out = static_cast<std::int32_t>(method);
     const std::int32_t iterations_out = static_cast<std::int32_t>(iterations);
-    const std::int32_t flags = (converged ? kAbsorptionCacheConverged : 0) |
-        (savefe_projection_published ? kAbsorptionCachePublishedSavefe : 0) |
-        (cpu_projection_refined ? kAbsorptionCacheCpuRefined : 0);
     if (!write_binary(out, nobs) || !write_binary(out, cols) ||
         !write_binary(out, design_cols_out) || !write_binary(out, method_out) ||
         !write_binary(out, iterations_out) || !write_binary(out, flags) ||
@@ -4477,14 +4761,20 @@ bool read_absorption_cache(const std::string& path,
         !read_binary(in, record.auto_routing_retry_elapsed_seconds)) {
         return false;
     }
+    // Package B: the provenance state is checked by its own rule; the other flags
+    // as before, so a record without a state reads as before. The refined v5 test
+    // keeps the whole word: no state is ever written beside the CPU refinement.
+    // Package C: the same for the states 64 and 128.
+    const std::int32_t stored_flags = flags & ~kAbsorptionCacheProvenance;
     if (nobs != expected_nobs || cols != expected_cols ||
         design_cols != expected_design_cols || expected_fe_count < 0 ||
         method < static_cast<std::int32_t>(AbsorptionMethod::Auto) ||
         method > static_cast<std::int32_t>(AbsorptionMethod::ReducedPcg) ||
         iterations < 0 || (key.require_cpu_refined &&
             flags != (kAbsorptionCacheConverged | kAbsorptionCacheCpuRefined)) ||
-        (flags != kAbsorptionCacheConverged &&
-        flags != (kAbsorptionCacheConverged |
+        !absorption_cache_provenance_valid(flags, method) ||
+        (stored_flags != kAbsorptionCacheConverged &&
+        stored_flags != (kAbsorptionCacheConverged |
             (key.capture ? kAbsorptionCachePublishedSavefe : kAbsorptionCacheCpuRefined)))) {
         return false;
     }
@@ -4611,14 +4901,38 @@ bool read_absorption_cache(const std::string& path,
     record.converged = (flags & kAbsorptionCacheConverged) != 0;
     record.savefe_projection_published = (flags & kAbsorptionCachePublishedSavefe) != 0;
     record.cpu_projection_refined = (flags & kAbsorptionCacheCpuRefined) != 0;
+    record.schwarz_projection = (flags & kAbsorptionCacheSchwarzProjection) != 0;
+    record.schwarz_abandoned_sweep =
+        (flags & kAbsorptionCacheSchwarzAbandonedSgs) != 0 ? AbsorptionMethod::SymmetricGaussSeidel
+        : (flags & kAbsorptionCacheSchwarzAbandonedGs) != 0 ? AbsorptionMethod::GaussSeidel
+                                                            : AbsorptionMethod::Auto;
+    record.mlsmr_projection =
+        (flags & kAbsorptionCacheMlsmrProjection) != 0 ? AbsorptionMethod::Mlsmr
+        : (flags & kAbsorptionCacheLsmrProjection) != 0 ? AbsorptionMethod::Lsmr
+                                                        : AbsorptionMethod::Auto;
     return true;
 } catch (const std::bad_alloc&) {
     // An optional cache that does not fit in memory is an ordinary miss.
     return false;
 }
 
-constexpr const char* kFeStructureCacheMagic = "xhdfe_fe_structure_cache_v2";
+// The FE-structure cache's record. Package E (volta 2, 15dec2026): the format v3 holds the
+// signature of the inputs, the dimensions (nobs_full, nobs, nfe), the singleton flag, the
+// filter (keep_count and kept_idx) and a digest of all of them; 116 + 4 keep_count bytes. A
+// hit takes from it only the singleton filter (package D, D1: everything else is computed
+// again from the data). The v2 record (package D) also stored, per effect, the codes of the
+// retained rows and their level counts, which no fit used any more: it is still read,
+// validated whole as before, its codes kept local to the reader and freed; only v3 is
+// written. The magic is compared on its 32 bytes (the name and its zero padding).
+constexpr const char* kFeStructureCacheMagic = "xhdfe_fe_structure_cache_v3";
+constexpr const char* kFeStructureCacheMagicV2 = "xhdfe_fe_structure_cache_v2";
 constexpr std::size_t kFeStructureCacheMagicSize = 32;
+
+std::array<char, kFeStructureCacheMagicSize> fe_structure_magic(const char* name) {
+    std::array<char, kFeStructureCacheMagicSize> magic{};
+    std::strncpy(magic.data(), name, kFeStructureCacheMagicSize - 1);
+    return magic;
+}
 
 struct FeStructureCache {
     FeStructureDigest signature{};
@@ -4626,11 +4940,11 @@ struct FeStructureCache {
     int nobs = 0;
     bool drop_singletons = false;
     std::vector<int> kept_idx;
-    std::vector<int> num_groups;
-    std::vector<Eigen::VectorXi> fe_group_ids;
+    int format = 0;  // the record's format (2 or 3), for the hit's receipt
 };
 
-FeStructureDigest fe_structure_payload_digest(
+// The v2 digest, unchanged (read only).
+FeStructureDigest fe_structure_payload_digest_v2(
     const FeStructureDigest& signature, int nobs_full, bool drop_singletons,
     const std::vector<int>& kept_idx, const std::vector<int>& num_groups,
     const std::vector<Eigen::VectorXi>& fe_group_ids, int threads,
@@ -4646,67 +4960,79 @@ FeStructureDigest fe_structure_payload_digest(
     return digest.finish(threads, observer);
 }
 
+// The v3 digest: every field of the record, under a domain word of its own. Package E (volta 3): a
+// new word, so that the v3 records of the volta 2 candidate, whose writer could store a total pruning
+// as no pruning at all, are misses (computed again, and replaced in auto and write modes).
+FeStructureDigest fe_structure_payload_digest_v3(
+    const FeStructureDigest& signature, int nobs_full, int nobs, int nfe, bool drop_singletons,
+    const std::vector<int>& kept_idx, int threads, detail::ParallelWorkObserver* observer) {
+    detail::CacheDigestBuilder digest(UINT64_C(0x46455041594c3341));
+    digest.data(signature.data(), signature.size());
+    digest.word(static_cast<std::uint64_t>(static_cast<std::int64_t>(nobs_full)));
+    digest.word(static_cast<std::uint64_t>(static_cast<std::int64_t>(nobs)));
+    digest.word(static_cast<std::uint64_t>(static_cast<std::int64_t>(nfe)));
+    digest.word(drop_singletons ? 1U : 0U);
+    digest.word(kept_idx.size());
+    digest.data(kept_idx.data(), kept_idx.size() * sizeof(int));
+    return digest.finish(threads, observer);
+}
+
+// XHDFE_TEST_FE_CACHE_WRITE_FAILURE=write|commit (tests only, read here): the record's
+// writing fails after its header, or its publication fails before the rename, as a full
+// disk or an interrupted publication would; the temporary file is removed and the entry
+// already in place stays as it was.
+bool fe_structure_write_fault(const char* stage) {
+    const char* configured = std::getenv("XHDFE_TEST_FE_CACHE_WRITE_FAILURE");
+    return configured && std::strcmp(configured, stage) == 0;
+}
+
+// Writes a v3 record: the temporary file is opened first, before the digest, the only work
+// that serves the write; no code is built. Package E (volta 3, Astra's round 18): `nobs` is the
+// retained rows the caller counted (nobs_full minus the rows its singleton filter dropped), never
+// inferred from kept_idx, which is empty both when no row was dropped and when every row was; a
+// filter that does not cohere with it (the reader's rules) is not written.
 bool write_fe_structure_cache(const std::string& path,
                               const FeStructureDigest& signature,
                               int nobs_full,
+                              int nobs,
+                              int nfe,
                               bool drop_singletons,
                               const std::vector<int>& kept_idx,
-                              const std::vector<int>& num_groups,
-                              const std::vector<Eigen::VectorXi>& fe_group_ids,
                               int threads, detail::ParallelWorkObserver* observer) {
-    if (path.empty()) {
+    if (path.empty() || nobs < 0 || nobs > nobs_full ||
+        (nobs == nobs_full ? !kept_idx.empty() : kept_idx.size() != static_cast<std::size_t>(nobs))) {
         return false;
     }
     AtomicAbsorptionCacheFile out(path);
     if (!out) {
         return false;
     }
-
-    char magic[kFeStructureCacheMagicSize] = {};
-    std::strncpy(magic, kFeStructureCacheMagic, kFeStructureCacheMagicSize - 1);
-    out.write(magic, sizeof(magic));
-    if (!write_binary(out, signature)) {
+    const auto magic = fe_structure_magic(kFeStructureCacheMagic);
+    out.write(magic.data(), static_cast<std::streamsize>(magic.size()));
+    const std::int32_t header[5] = {static_cast<std::int32_t>(nobs_full), static_cast<std::int32_t>(nobs),
+                                    static_cast<std::int32_t>(nfe), drop_singletons ? 1 : 0,
+                                    static_cast<std::int32_t>(kept_idx.size())};
+    if (!write_binary(out, signature) || !write_binary(out, header)) {
         return false;
     }
-
-    const std::int32_t nobs_full_out = static_cast<std::int32_t>(nobs_full);
-    const std::int32_t nobs_out =
-        fe_group_ids.empty() ? nobs_full_out : static_cast<std::int32_t>(fe_group_ids[0].size());
-    const std::int32_t nfe_out = static_cast<std::int32_t>(fe_group_ids.size());
-    const std::int32_t drop_out = drop_singletons ? 1 : 0;
-    if (!write_binary(out, nobs_full_out) || !write_binary(out, nobs_out) ||
-        !write_binary(out, nfe_out) || !write_binary(out, drop_out)) {
-        return false;
-    }
-
-    const std::int32_t keep_count = static_cast<std::int32_t>(kept_idx.size());
-    if (!write_binary(out, keep_count)) {
-        return false;
-    }
-    for (int idx : kept_idx) {
-        const std::int32_t entry = static_cast<std::int32_t>(idx);
-        if (!write_binary(out, entry)) {
-            return false;
-        }
-    }
-
-    for (std::size_t d = 0; d < fe_group_ids.size(); ++d) {
-        const std::int32_t groups = static_cast<std::int32_t>(num_groups[d]);
-        const std::int32_t len = static_cast<std::int32_t>(fe_group_ids[d].size());
-        if (!write_binary(out, groups) || !write_binary(out, len)) {
-            return false;
-        }
-        out.write(reinterpret_cast<const char*>(fe_group_ids[d].data()),
-                  static_cast<std::streamsize>(len * sizeof(int)));
+    if (fe_structure_write_fault("write")) return false;
+    if (!kept_idx.empty()) {
+        static_assert(sizeof(int) == sizeof(std::int32_t), "kept_idx holds the int32 entries");
+        out.write(reinterpret_cast<const char*>(kept_idx.data()),
+                  static_cast<std::streamsize>(kept_idx.size() * sizeof(std::int32_t)));
         if (!out) {
             return false;
         }
     }
-    const auto digest = fe_structure_payload_digest(signature, nobs_full, drop_singletons,
-        kept_idx, num_groups, fe_group_ids, threads, observer);
-    return write_binary(out, digest) && out.commit();
+    const auto digest = fe_structure_payload_digest_v3(signature, nobs_full, nobs, nfe, drop_singletons,
+                                                       kept_idx, threads, observer);
+    if (!write_binary(out, digest)) return false;
+    if (fe_structure_write_fault("commit")) return false;
+    return out.commit();
 }
 
+// Reads a v3 or a v2 record; true only when the whole record is valid and its digest
+// matches. The dimensions are checked before any reservation.
 bool read_fe_structure_cache(const std::string& path,
                              const FeStructureDigest& expected_signature,
                              int expected_nobs_full,
@@ -4722,12 +5048,14 @@ bool read_fe_structure_cache(const std::string& path,
         return false;
     }
 
-    char magic[kFeStructureCacheMagicSize] = {};
-    in.read(magic, sizeof(magic));
+    std::array<char, kFeStructureCacheMagicSize> magic{};
+    in.read(magic.data(), static_cast<std::streamsize>(magic.size()));
     if (!in) {
         return false;
     }
-    if (std::strncmp(magic, kFeStructureCacheMagic, std::strlen(kFeStructureCacheMagic)) != 0) {
+    const bool v3 = magic == fe_structure_magic(kFeStructureCacheMagic);
+    const bool v2 = magic == fe_structure_magic(kFeStructureCacheMagicV2);
+    if (!v3 && !v2) {
         return false;
     }
 
@@ -4743,8 +5071,9 @@ bool read_fe_structure_cache(const std::string& path,
     std::int32_t nobs = 0;
     std::int32_t nfe = 0;
     std::int32_t drop_flag = 0;
+    std::int32_t keep_count = 0;
     if (!read_binary(in, nobs_full) || !read_binary(in, nobs) ||
-        !read_binary(in, nfe) || !read_binary(in, drop_flag)) {
+        !read_binary(in, nfe) || !read_binary(in, drop_flag) || !read_binary(in, keep_count)) {
         return false;
     }
     if (nobs_full < 0 || nobs < 0 || nobs > nobs_full || nfe < 0) {
@@ -4756,69 +5085,108 @@ bool read_fe_structure_cache(const std::string& path,
     if (drop_flag != static_cast<int>(drop_singletons)) {
         return false;
     }
-
-    std::int32_t keep_count = 0;
-    if (!read_binary(in, keep_count) || keep_count < 0 || keep_count > nobs) {
+    // The coherence of the dimensions, before any reservation (the checks v2 made after
+    // reading the filter; the same records pass): a record without singleton pruning keeps
+    // every row (v3), no list when every row is kept, otherwise one entry per kept row.
+    if (v3 && drop_flag == 0 && nobs != nobs_full) {
+        return false;
+    }
+    if (keep_count < 0 || keep_count > nobs) {
+        return false;
+    }
+    if ((nobs == nobs_full && keep_count != 0) || (nobs != nobs_full && keep_count != nobs)) {
         return false;
     }
     std::vector<int> kept_idx;
     kept_idx.resize(static_cast<std::size_t>(keep_count));
-    for (std::int32_t i = 0; i < keep_count; ++i) {
-        std::int32_t entry = 0;
-        if (!read_binary(in, entry)) {
-            return false;
+    if (keep_count == 0) {
+        // Nothing to read.
+    } else if (fe_cache_contiguous_read_enabled()) {
+        // Package E (E2): the entries (int32, as written) in one read, then the same checks.
+        static_assert(sizeof(int) == sizeof(std::int32_t), "kept_idx holds the int32 entries");
+        in.read(reinterpret_cast<char*>(kept_idx.data()),
+                static_cast<std::streamsize>(keep_count) * static_cast<std::streamsize>(sizeof(std::int32_t)));
+        if (!in) return false;
+        for (std::int32_t i = 0; i < keep_count; ++i) {
+            const int entry = kept_idx[static_cast<std::size_t>(i)];
+            if (entry < 0 || entry >= nobs_full ||
+                (i > 0 && entry <= kept_idx[static_cast<std::size_t>(i-1)])) return false;
         }
-        if (entry < 0 || entry >= nobs_full ||
-            (i > 0 && entry <= kept_idx[static_cast<std::size_t>(i-1)])) return false;
-        kept_idx[static_cast<std::size_t>(i)] = static_cast<int>(entry);
-    }
-
-    if (nobs == nobs_full && keep_count != 0) {
-        return false;
-    }
-    if (nobs != nobs_full && keep_count != nobs) {
-        return false;
-    }
-
-    std::vector<int> num_groups;
-    std::vector<Eigen::VectorXi> fe_group_ids;
-    num_groups.resize(static_cast<std::size_t>(nfe));
-    fe_group_ids.resize(static_cast<std::size_t>(nfe));
-    for (int d = 0; d < nfe; ++d) {
-        std::int32_t groups = 0;
-        std::int32_t len = 0;
-        if (!read_binary(in, groups) || !read_binary(in, len)) {
-            return false;
-        }
-        if (groups < 0 || groups > nobs || (nobs > 0 && groups == 0) || len != nobs) {
-            return false;
-        }
-        num_groups[static_cast<std::size_t>(d)] = static_cast<int>(groups);
-        fe_group_ids[static_cast<std::size_t>(d)].resize(len);
-        in.read(reinterpret_cast<char*>(fe_group_ids[static_cast<std::size_t>(d)].data()),
-                static_cast<std::streamsize>(len * sizeof(int)));
-        if (!in) {
-            return false;
-        }
-        for (int i = 0; i < len; ++i) {
-            const int gid = fe_group_ids[static_cast<std::size_t>(d)](i);
-            if (gid < 0 || gid >= groups) return false;
+    } else {
+        for (std::int32_t i = 0; i < keep_count; ++i) {
+            std::int32_t entry = 0;
+            if (!read_binary(in, entry)) {
+                return false;
+            }
+            if (entry < 0 || entry >= nobs_full ||
+                (i > 0 && entry <= kept_idx[static_cast<std::size_t>(i-1)])) return false;
+            kept_idx[static_cast<std::size_t>(i)] = static_cast<int>(entry);
         }
     }
 
+    FeStructureDigest expected_digest{};
+    if (v3) {
+        expected_digest = fe_structure_payload_digest_v3(signature, nobs_full, nobs, nfe, drop_singletons,
+                                                         kept_idx, threads, observer);
+    } else {
+        // v2: the codes and level counts, validated whole as before, local to the reader.
+        std::vector<int> num_groups(static_cast<std::size_t>(nfe));
+        std::vector<Eigen::VectorXi> fe_group_ids(static_cast<std::size_t>(nfe));
+        for (int d = 0; d < nfe; ++d) {
+            std::int32_t groups = 0;
+            std::int32_t len = 0;
+            if (!read_binary(in, groups) || !read_binary(in, len)) {
+                return false;
+            }
+            if (groups < 0 || groups > nobs || (nobs > 0 && groups == 0) || len != nobs) {
+                return false;
+            }
+            num_groups[static_cast<std::size_t>(d)] = static_cast<int>(groups);
+            fe_group_ids[static_cast<std::size_t>(d)].resize(len);
+            if (len > 0) {  // volta 3: no read of zero length (a record of zero retained rows)
+                in.read(reinterpret_cast<char*>(fe_group_ids[static_cast<std::size_t>(d)].data()),
+                        static_cast<std::streamsize>(len * sizeof(int)));
+            }
+            if (!in) {
+                return false;
+            }
+            for (int i = 0; i < len; ++i) {
+                const int gid = fe_group_ids[static_cast<std::size_t>(d)](i);
+                if (gid < 0 || gid >= groups) return false;
+            }
+        }
+        expected_digest = fe_structure_payload_digest_v2(signature, nobs_full, drop_singletons, kept_idx,
+                                                         num_groups, fe_group_ids, threads, observer);
+    }
     FeStructureDigest stored_digest{};
     if (!read_binary(in, stored_digest) || in.peek() != std::char_traits<char>::eof() ||
-        stored_digest != fe_structure_payload_digest(signature, nobs_full, drop_singletons,
-            kept_idx, num_groups, fe_group_ids, threads, observer)) return false;
+        stored_digest != expected_digest) return false;
 
     cache.signature = signature;
     cache.nobs_full = nobs_full;
     cache.nobs = nobs;
     cache.drop_singletons = drop_singletons;
     cache.kept_idx = std::move(kept_idx);
-    cache.num_groups = std::move(num_groups);
-    cache.fe_group_ids = std::move(fe_group_ids);
+    cache.format = v3 ? 3 : 2;
     return true;
+}
+
+// The hit's receipt in the profile (XHDFE_PROFILE_CPU): the record's format.
+void fe_structure_hit_profile(int format) {
+    if (cpu_profile_enabled()) std::cerr << "cpu_profile label=fe_cache_hit format=" << format << " ms=0\n";
+}
+
+// With frequency weights every pruned row has frequency one (a row of frequency two is never a
+// singleton), so the frequencies a record's filter excludes sum to the number of rows it excludes.
+// The sum costs one pass over the filter; a violation is a miss (package E, volta 2).
+bool fe_structure_frequencies_consistent(const FeStructureCache& cache, int nobs_full,
+                                         const std::vector<std::int64_t>& integer_frequency_weights,
+                                         std::int64_t nobs_full_frequency) {
+    if (!cache.drop_singletons || cache.nobs >= nobs_full) return true;  // the filter is not used
+    if (integer_frequency_weights.size() != static_cast<std::size_t>(nobs_full)) return false;
+    std::int64_t kept_weight = 0;
+    for (const int row : cache.kept_idx) kept_weight += integer_frequency_weights[static_cast<std::size_t>(row)];
+    return nobs_full_frequency - kept_weight == static_cast<std::int64_t>(nobs_full - cache.nobs);
 }
 
 double combined_norm_sq(const Eigen::VectorXd& y, const Eigen::MatrixXd& X) {
@@ -5964,11 +6332,12 @@ MobilityProfileConfig load_mobility_profile_config() {
     const bool have_env_path = (env_path && *env_path != '\0');
     const bool have_env_mode = (env_mode && *env_mode != '\0');
     if (have_env_path) {
-        cfg.path = env_path;
+        cfg.path = detail::expand_home_path(env_path);  // package C: a leading ~ or ~/
     } else {
         cfg.path = kMobilityProfileDefaultPath;
     }
     cfg.allow_auto_write = have_env_path || have_env_mode;
+    cfg.path_given = have_env_path;
 
     if (have_env_mode) {
         cfg.mode = to_lower_ascii(env_mode);
@@ -6007,9 +6376,10 @@ AbsorptionCacheConfig load_absorption_cache_config() {
     const bool have_env_path = (env_path && *env_path != '\0');
     const bool have_env_mode = (env_mode && *env_mode != '\0');
     if (have_env_path) {
-        cfg.path = env_path;
+        cfg.path = detail::expand_home_path(env_path);  // package C: a leading ~ or ~/
     }
     cfg.allow_auto_write = have_env_path || have_env_mode;
+    cfg.path_given = have_env_path;
     cfg.mode_set = have_env_mode;
 
     if (have_env_mode) {
@@ -6042,9 +6412,10 @@ FeStructureCacheConfig load_fe_structure_cache_config() {
     const bool have_env_path = (env_path && *env_path != '\0');
     const bool have_env_mode = (env_mode && *env_mode != '\0');
     if (have_env_path) {
-        cfg.path = env_path;
+        cfg.path = detail::expand_home_path(env_path);  // package C: a leading ~ or ~/
     }
     cfg.allow_auto_write = have_env_path || have_env_mode;
+    cfg.path_given = have_env_path;
 
     if (have_env_mode) {
         cfg.mode = to_lower_ascii(env_mode);
@@ -6244,11 +6615,22 @@ bool write_mobility_profile(const std::string& path, const MobilityProfile& prof
     if (!out) {
         return false;
     }
-    out << "xhdfe_mobility_profile_v2\n";
+    // Package G (G4, 15dec2026): the header's line is written blank, and the header itself only once the rest has
+    // reached the file. The reader refuses a file without its header, so that a write cut short (a full disk) never
+    // leaves a prefix that passes for a profile; nothing is reopened.
+    static constexpr char header[] = "xhdfe_mobility_profile_v2";
+    static constexpr char blank[] = "                         ";
+    static_assert(sizeof(blank) == sizeof(header), "the header must fit its blank line exactly");
+    out << blank << "\n";
     out << "profile_kind="
         << (profile.profile_kind.empty() ? "standard" : profile.profile_kind)
         << "\n";
     out << "signature=0x" << std::hex << profile.signature << std::dec << "\n";
+    // Tests only (package G, G4): XHDFE_TEST_MOBILITY_PROFILE_WRITE_FAILURE=1 fails the write here, as a full disk.
+    if (const char* fail = std::getenv("XHDFE_TEST_MOBILITY_PROFILE_WRITE_FAILURE"); fail && *fail == '1') {
+        out.flush();
+        out.setstate(std::ios::badbit);
+    }
     if (profile.has_signature_sample) {
         out << "signature_sample=0x" << std::hex << profile.signature_sample << std::dec << "\n";
     }
@@ -6286,7 +6668,14 @@ bool write_mobility_profile(const std::string& path, const MobilityProfile& prof
     out << "suggest_method=" << method_name(profile.suggest_method) << "\n";
     out << "suggest_sparse=" << (profile.suggest_use_sparse ? 1 : 0) << "\n";
     out << "suggest_krylov=" << (profile.suggest_use_krylov ? 1 : 0) << "\n";
-    return true;
+    out.flush();
+    if (out) {
+        out.seekp(0);
+        out << header;
+        out.flush();
+    }
+    out.close();
+    return !out.fail();
 }
 
 std::string classify_mobility(double largest_share, int num_components) {
@@ -7541,6 +7930,9 @@ FeDofInfo compute_fe_dof_reghdfe(const std::vector<Eigen::VectorXi>& fes,
             std::vector<int> region_groups(pairs.size(), 0);
             std::exception_ptr region_error;
             std::atomic<bool> region_failed{false};
+            // Every pair under the fit's settings (pre-release package H): they are thread-local, and a worker would
+            // otherwise read the process environment (XHDFE_PROFILE_CPU in the components' profile line).
+            const detail::AuditEnvironment* const fit_audit_environment = detail::active_audit_environment();
 #ifdef HDFE_USE_OPENMP
             const bool fail_second_pair = dof_pairs_fail_test();
 #pragma omp parallel for schedule(static) num_threads(use_threads)
@@ -7552,6 +7944,7 @@ FeDofInfo compute_fe_dof_reghdfe(const std::vector<Eigen::VectorXi>& fes,
                     continue;
                 }
                 try {
+                    detail::ScopedBorrowedAuditEnvironment audit_scope(fit_audit_environment);
                     const int a = pairs[idx].a;
                     const int b = pairs[idx].b;
                     if (fail_second_pair && idx == 1) {
@@ -12647,8 +13040,12 @@ void HdfeRegressorV11::clear_consumable_state() noexcept {
     reduced_pcg_fine_ = ReducedPcgFineDiagnostics{};
     reduced_pcg_fine_.request = detail::reduced_pcg_apply_fine_request(options_);
     reduced_pcg_fine_.source = detail::reduced_pcg_apply_fine_source(options_);
+    optional_file_writes_ = {};  // package G (G4)
     reduced_pcg_transient_fallback_ = false;
     krylov_pcg_published_ = false;
+    schwarz_projection_published_ = false;
+    schwarz_sweep_method_ = AbsorptionMethod::GaussSeidel;
+    mlsmr_projection_published_ = AbsorptionMethod::Auto;
     slope_solver_diagnostics_ = {};
     slope_scores_enabled_ = false;
     slope_csr_owner_enabled_ = false;
@@ -12803,8 +13200,12 @@ HdfeRegressorV11::HdfeRegressorV11(const HdfeRegressorV11& other)
       reduced_pcg_reason_(other.reduced_pcg_reason_),
       reduced_pcg_discarded_iterations_(other.reduced_pcg_discarded_iterations_),
       reduced_pcg_fine_(other.reduced_pcg_fine_),
+      optional_file_writes_(other.optional_file_writes_),
       reduced_pcg_transient_fallback_(other.reduced_pcg_transient_fallback_),
       krylov_pcg_published_(other.krylov_pcg_published_),
+      schwarz_projection_published_(other.schwarz_projection_published_),
+      schwarz_sweep_method_(other.schwarz_sweep_method_),
+      mlsmr_projection_published_(other.mlsmr_projection_published_),
       slope_solver_diagnostics_(other.slope_solver_diagnostics_),
       slope_scores_enabled_(other.slope_scores_enabled_),
       slope_csr_owner_enabled_(other.slope_csr_owner_enabled_) {
@@ -12847,8 +13248,12 @@ HdfeRegressorV11& HdfeRegressorV11::operator=(
     reduced_pcg_reason_ = other.reduced_pcg_reason_;
     reduced_pcg_discarded_iterations_ = other.reduced_pcg_discarded_iterations_;
     reduced_pcg_fine_ = other.reduced_pcg_fine_;
+    optional_file_writes_ = other.optional_file_writes_;
     reduced_pcg_transient_fallback_ = other.reduced_pcg_transient_fallback_;
     krylov_pcg_published_ = other.krylov_pcg_published_;
+    schwarz_projection_published_ = other.schwarz_projection_published_;
+    schwarz_sweep_method_ = other.schwarz_sweep_method_;
+    mlsmr_projection_published_ = other.mlsmr_projection_published_;
     slope_solver_diagnostics_ = other.slope_solver_diagnostics_;
     slope_scores_enabled_ = other.slope_scores_enabled_;
     slope_csr_owner_enabled_ = other.slope_csr_owner_enabled_;
@@ -12888,8 +13293,12 @@ HdfeRegressorV11::HdfeRegressorV11(HdfeRegressorV11&& other) noexcept
       reduced_pcg_reason_(std::move(other.reduced_pcg_reason_)),
       reduced_pcg_discarded_iterations_(other.reduced_pcg_discarded_iterations_),
       reduced_pcg_fine_(other.reduced_pcg_fine_),
+      optional_file_writes_(std::move(other.optional_file_writes_)),
       reduced_pcg_transient_fallback_(other.reduced_pcg_transient_fallback_),
       krylov_pcg_published_(other.krylov_pcg_published_),
+      schwarz_projection_published_(other.schwarz_projection_published_),
+      schwarz_sweep_method_(other.schwarz_sweep_method_),
+      mlsmr_projection_published_(other.mlsmr_projection_published_),
       slope_solver_diagnostics_(other.slope_solver_diagnostics_),
       slope_scores_enabled_(other.slope_scores_enabled_),
       slope_csr_owner_enabled_(other.slope_csr_owner_enabled_) {
@@ -12932,8 +13341,12 @@ HdfeRegressorV11& HdfeRegressorV11::operator=(HdfeRegressorV11&& other) noexcept
     reduced_pcg_reason_ = std::move(other.reduced_pcg_reason_);
     reduced_pcg_discarded_iterations_ = other.reduced_pcg_discarded_iterations_;
     reduced_pcg_fine_ = other.reduced_pcg_fine_;
+    optional_file_writes_ = std::move(other.optional_file_writes_);
     reduced_pcg_transient_fallback_ = other.reduced_pcg_transient_fallback_;
     krylov_pcg_published_ = other.krylov_pcg_published_;
+    schwarz_projection_published_ = other.schwarz_projection_published_;
+    schwarz_sweep_method_ = other.schwarz_sweep_method_;
+    mlsmr_projection_published_ = other.mlsmr_projection_published_;
     slope_solver_diagnostics_ = other.slope_solver_diagnostics_;
     slope_scores_enabled_ = other.slope_scores_enabled_;
     slope_csr_owner_enabled_ = other.slope_csr_owner_enabled_;
@@ -13491,6 +13904,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // Resolve once, including for any later projection of a savefe fit.
         tuned.reduced_pcg_split = !options_.retain_fixed_effects && detail::reduced_pcg_split_effective(options_)
                                      ? ReducedPcgRequest::On : ReducedPcgRequest::Off;
+        // Package F: the runs of the CPU tier stay out of a fit with retained effects, its later projection included.
+        if (options_.retain_fixed_effects) tuned.reduced_pcg_runs = ReducedPcgRequest::Off;
         tuned.from_auto = (options_.absorption_method == AbsorptionMethod::Auto);
         tuned.auto_intent = (options_.absorption_method == AbsorptionMethod::Auto);
         tuned.fast_intent = options_.tolerance_mode == ToleranceMode::XhdfeFast &&
@@ -13804,6 +14219,13 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 tuned.use_sparse_solver = false;
             }
         }
+        // Package B (14dec2026): an explicit Schwarz request, judged on the matrix the
+        // four design branches below absorb (the constant when it is not dropped, the
+        // retained instruments), before the cache key and any absorption.
+        require_explicit_schwarz_eligible(
+            options_, tuned, fes_use.size(), w_ptr != nullptr, has_slopes_use,
+            X_use.cols() + ((!drop_intercept && options_.fit_intercept) ? 1 : 0) +
+                (inst_use ? inst_use->cols() : 0));
 
         // Package B (strict-residual on CUDA): the candidate is today's strict
         // CUDA gate (standard_auto_precision_repair below, evaluated here with
@@ -14192,6 +14614,19 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
 #endif
         int joint_cuda_discarded = 0;
         int joint_cuda_applications = 0;
+        // Package D (D4, 14dec2026): a restart from the original data (the N1 continuation of a
+        // three-effect CUDA fit) can still replace the tier's accepted projection after the tier
+        // printed its final trace line. That line is kept until the transform is final (printed
+        // then, or replaced by the restart's), and printed as before if the fit fails meanwhile;
+        // the replacement is marked here and published with the state at the end.
+        struct TierFinalLine {
+            std::optional<detail::ReducedPcgFinalKeep> keep;
+            ~TierFinalLine() { if (keep) keep->release(); }
+        } cuda_tier_final_line;
+        bool tier_replaced_by_restart = false;
+        // Round 10 (D4): the optimisation-record rows the CUDA tier accepted (in the
+        // regressor and in its controller), withdrawn by such a restart; nothing else.
+        std::optional<opt::Phase> cuda_tier_phase;
         auto absorb_with_precision_repair_impl = [&](
             const Eigen::Ref<const Eigen::MatrixXd>& design,
             AbsorptionMethod requested_method,
@@ -14265,6 +14700,12 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                        !tuned.retain_fixed_effects && !tuned.save_groupvar &&
                        !tuned.use_sparse_solver && !tuned.use_krylov && !nested;
             };
+            // Package G (G2, 15dec2026): what the primary CPU absorption accepts in the
+            // optimisation log (the gate's Jacobi-PCG probe, for example). The cold MLSMR
+            // retry below starts from the original data: when it is published, the primary
+            // contributed nothing, and those acceptances are withdrawn with the replacement
+            // Mlsmr. Without a retry, or with a retry that fails, they stay.
+            std::optional<opt::ReplaceableAttempt> primary_attempt;
             auto finalize_backend_status = [&](detail::AbsorptionResult candidate) {
                 if (requested_backend_unavailable) {
                     candidate.gpu_used = false;
@@ -14401,6 +14842,10 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 if (eligible && candidate.abs_residual_rel >
                                     kOrdinaryAutoRoutingRetryTrigger &&
                     (!retry_accounting || retry_budget > 0)) {
+                    if (primary_attempt) primary_attempt->settle();  // the retry's own acceptances stay out
+                    // Round 21 (Astra): what the retry accepts (its preconditioner, for example) is
+                    // withdrawn in turn when it fails and the primary stands (status 3).
+                    opt::ReplaceableAttempt retry_attempt;
                     const auto retry_started = std::chrono::steady_clock::now();
                     HdfeOptions retry_options = tuned;
                     retry_options.absorption_method = AbsorptionMethod::Mlsmr;
@@ -14443,9 +14888,11 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         if (retry_accounting) retry.iterations += std::max(0, candidate.iterations);
                         retry.mlsmr_used = true;
                         method_used_ = AbsorptionMethod::Mlsmr;
+                        if (primary_attempt) primary_attempt->replace("auto_retry", opt::Mlsmr);
                         trace_final(retry);
                         return retry;
                     }
+                    retry_attempt.replace("mlsmr_certificate", opt::Baseline);
                     diagnostics(candidate, 3);
                     if (retry_accounting) {
                         // P8 (CPU-W): the trace shows the primary; the published
@@ -14646,6 +15093,15 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
                 cuda_reduced = cuda_reduced_requested && cuda_reduced_kept_out == nullptr;
 #endif
+                // Package F (hypothesis 1): the CPU tier's runs product never meets the E1 projection of a fit with
+                // saved effects, a cache or a mobility profile in effect (the modes the CUDA tier reads above):
+                // absorb_reduced_pcg's allow_runs, with the reason for the optimisation log.
+                const char* runs_kept_out =
+                    savefe_projection_tier_eligible ? "savefe"
+                    : (mobility_cfg.mode != "off" || allow_profile_write) ? "mobility_profile"
+                    : (abs_cache_cfg.mode != "off" || allow_cache_read || allow_cache_write) ? "absorption_cache"
+                    : (fe_cache_cfg.mode != "off" || fe_cache_hit) ? "fe_structure_cache"
+                    : nullptr;
                 bool nested_region = false;
 #ifdef HDFE_USE_OPENMP
                 nested_region = omp_in_parallel() != 0;
@@ -14673,6 +15129,11 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     if (cuda_reduced && ineligible == nullptr) opt::gate(F::CudaReduced, true);
                     else opt::gate(F::CudaReduced, false, cuda_reduced_kept_out ? cuda_reduced_kept_out :
                                   ineligible ? ineligible : "backend");
+                }
+                // The runs' refusals known before the attempt; the attempt records the others (record_runs).
+                if (detail::reduced_pcg_runs_effective(options_)) {
+                    const char* reason = ineligible ? ineligible : cuda_reduced ? "gpu" : runs_kept_out;
+                    if (reason) opt::gate(F::Runs, false, reason, opt::Baseline);
                 }
 #ifdef HDFE_USE_CUDA
                 bool allow_joint_cuda = false;
@@ -14795,22 +15256,30 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     // declined one keeps the chain's method and iterations.
                     detail::ReducedPcgOutcome outcome;
                     std::optional<detail::AbsorptionResult> reduced;
+                    // Package E (E5): what an attempt accepts (the bitmap ranks of its codes, its
+                    // factor's teams); withdrawn below if the attempt declines.
+                    std::optional<opt::Phase> cpu_tier_phase;
                     opt::start(F::Reduced);
 #ifdef HDFE_USE_CUDA
                     if (cuda_reduced) {
                         opt::start(F::CudaReduced);
                         outcome.joint_cuda_requested = allow_joint_cuda;
                         joint_cuda_entered = joint_cuda_entered || allow_joint_cuda;
+                        if (!cuda_tier_final_line.keep) cuda_tier_final_line.keep.emplace(true);  // D4
+                        cuda_tier_phase.emplace();  // round 10
                         reduced = detail::absorb_reduced_pcg_cuda(
                             y_use, design, fes_use, tuned, kOrdinaryAutoRoutingRetryTrigger, &outcome);
+                        // D4: a declined attempt's final line is printed at once, as before.
+                        if (!reduced) cuda_tier_final_line.keep->release();
                     } else
 #endif
                     {
                         // S1: the E1 projection of a fit with saved effects never continues with the
                         // joint factor.
+                        cpu_tier_phase.emplace();  // package E (E5)
                         reduced = detail::absorb_reduced_pcg(
                             y_use, design, fes_use, tuned, kOrdinaryAutoRoutingRetryTrigger, &outcome,
-                            !savefe_projection_tier_eligible);
+                            !savefe_projection_tier_eligible, runs_kept_out == nullptr);
                     }
                     reduced_pcg_status_ = outcome.status;
                     reduced_pcg_reason_ = outcome.reason;
@@ -14822,18 +15291,27 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     record_reduced_pcg_fine(reduced_pcg_fine_, &outcome);
                     // S1 (round 02, Astra): a transient failure of the joint factor writes no entry either.
                     if (outcome.fine_retry || outcome.fine_alloc_failed || outcome.joint_transient ||
-                        outcome.split_transient ||
+                        outcome.split_transient || outcome.runs_transient ||
                         (outcome.status == 2 && std::strcmp(outcome.reason, "memory") == 0))
                         reduced_pcg_transient_fallback_ = true;
                     if (reduced) {
                         joint_cuda_applications = outcome.joint_cuda_applications;
                         opt::accept(F::Reduced, cuda_reduced ? 2 : 1);
                         if (cuda_reduced) opt::accept(F::CudaReduced);
+                        if (cuda_reduced && cuda_tier_phase) cuda_tier_phase->close();  // round 10
                         reduced->auto_routing_retry_policy_enabled = tuned.ordinary_auto_routing_retry;
                         return std::move(*reduced);
                     }
                     opt::reject(F::Reduced, outcome.reason);
                     if (cuda_reduced) opt::reject(F::CudaReduced, outcome.reason);
+                    // Package E (E5): a declined attempt contributed nothing to the published
+                    // result; what it accepted goes with it (the chain runs instead), and nothing
+                    // accepted before or after it changes.
+                    if (auto& declined = cuda_reduced ? cuda_tier_phase : cpu_tier_phase) {
+                        declined->close();
+                        declined->withdraw(outcome.reason, opt::Baseline);
+                        declined.reset();
+                    }
                     if (outcome.joint_cuda_discarded > 0) {
                         joint_cuda_discarded = outcome.joint_cuda_discarded;
                         if (joint_cuda_discarded >= tuned.max_iter) {
@@ -14904,6 +15382,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         slope_terms, primary);
                     return finalize_backend_status(std::move(primary));
                 }
+                primary_attempt.emplace();  // package G (G2): see finalize_backend_status
                 {
                     std::optional<detail::ScopedSlopeAutoHandover> slope_auto_scope;
                     if (slope_auto) {
@@ -15843,7 +16322,17 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 tuned.absorption_method = requested_method;
             }
             savefe_projection_published = true;
-            opt::accept(F::SavefeProjection, static_cast<int>(absorption_method_used()));
+            // Package B: the diagnostic names the label of the projection accepted
+            // here, by the public precedences of absorption_method_used() read from the
+            // projection itself; the caller translates method_used_ and the fit's
+            // publication sets the published flags, and neither is touched here.
+            const AbsorptionMethod projection_label =
+                reduced_pcg_status_ == 1 ? AbsorptionMethod::ReducedPcg
+                : tuned.use_krylov && projection.krylov_pcg_used ? AbsorptionMethod::KrylovPcg
+                : projection.schwarz_projection ? AbsorptionMethod::Schwarz
+                : projection.mlsmr_used ? krylov_method_used(projection)
+                : absorption_method_used();
+            opt::accept(F::SavefeProjection, static_cast<int>(projection_label));
             // Point 13: the projection's line becomes the fit's final line (the
             // capture's, printed before, if the fit ends without estimates).
             if (final_line_keep.publish("status=ineligible reason=savefe")) {
@@ -16001,6 +16490,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         cpu_profile_log_elapsed("fit_prep", fit_t0);
         const auto absorption_t0 = std::chrono::steady_clock::now();
         bool absorption_ready = false;
+        // Package C (C2): the method benchmark adopted its first candidate because the
+        // CPU gate served it a published projection; its profile then suggests auto.
+        bool benchmark_gate_adopted = false;
         auto make_cache_key = [&](const Eigen::Ref<const Eigen::MatrixXd>& design,
                                   bool require_cpu_refined) {
             std::uint64_t generation = bound_cpu_strict_repair ? kCpuStrictRepairCacheGeneration
@@ -16082,12 +16574,26 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 opt::reject(F::Cache, "fe_count", opt::Refit);
                 return false;
             }
+            // Package B (14dec2026): a record stored under code 4 without a provenance
+            // state (written before the states existed) cannot say which route produced
+            // its transform: a miss, and the fit runs as without a cache. An explicit
+            // Schwarz request is served only by a record with the Schwarz mark, whatever
+            // its stored code (the key carries the requested method, so no ordinary
+            // writer stores another transform under it; the rule does not rely on that).
+            const bool schwarz_abandoned = cached.schwarz_abandoned_sweep != AbsorptionMethod::Auto;
+            if ((cached.method == AbsorptionMethod::Schwarz && !cached.schwarz_projection &&
+                 !schwarz_abandoned) ||
+                (options_.absorption_method == AbsorptionMethod::Schwarz && !cached.schwarz_projection)) {
+                opt::reject(F::Cache, "schwarz_provenance", opt::Refit);
+                return false;
+            }
             absorption.y_tilde = std::move(cached.y_tilde);
             absorption.X_tilde = std::move(cached.X_tilde);
             absorption.fe_levels = std::move(cached.fe_levels);
             absorption.sweep_order_used = std::move(cached.sweep_order);
             absorption.iterations = cached.iterations;
             absorption.converged = cached.converged;
+            absorption.schwarz_projection = cached.schwarz_projection;
             absorption.krylov_internal_tolerance =
                 cached.krylov_internal_tolerance;
             absorption.krylov_max_final_backward_error =
@@ -16152,10 +16658,17 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
                 tuned.absorption_method = method_used_;
             }
+            // Package D (D4, 14dec2026): the identification the strict absolute check reads, from
+            // the internal code when it is LSMR or MLSMR, otherwise from the record's LSMR or MLSMR
+            // state (package C), restored before the certificate; a hit that fails the check is a
+            // miss, and the fit estimates afresh (below).
             if (tuned.strict_cpu_absolute_check && tuned.tolerance_mode == ToleranceMode::StrictResidual &&
-                !tuned.retain_fixed_effects &&
-                (method_used_ == AbsorptionMethod::Lsmr || method_used_ == AbsorptionMethod::Mlsmr)) {
-                absorption.strict_cpu_projection_method = method_used_;
+                !tuned.retain_fixed_effects) {
+                if (method_used_ == AbsorptionMethod::Lsmr || method_used_ == AbsorptionMethod::Mlsmr) {
+                    absorption.strict_cpu_projection_method = method_used_;
+                } else if (cached.mlsmr_projection != AbsorptionMethod::Auto) {
+                    absorption.strict_cpu_projection_method = cached.mlsmr_projection;
+                }
             }
             detail::certify_absorption_result(
                 y_use, design, fes_use, w_ptr, tuned, slope_terms, absorption);
@@ -16171,6 +16684,13 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             savefe_projection_published = cached.savefe_projection_published;
             cpu_projection_refined = cached.cpu_projection_refined;
             cache_hit = true;
+            // Package B: the record's provenance, restored before the first report
+            // of the label (the trace line below): a hit publishes what the fresh fit
+            // published, the sweep selected for it after an abandoned attempt included.
+            schwarz_projection_published_ = absorption.schwarz_projection;
+            if (schwarz_abandoned) schwarz_sweep_method_ = cached.schwarz_abandoned_sweep;
+            // Package C: likewise the record's LSMR or MLSMR mark (Auto without one).
+            mlsmr_projection_published_ = cached.mlsmr_projection;
             if (cached.savefe) {
                 cached_savefe = std::move(cached.savefe);
                 return true;
@@ -16215,6 +16735,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             double best_time = std::numeric_limits<double>::infinity();
             bool have_best = false;
             for (const auto& cand : candidates) {
+                const bool first_candidate = &cand == &candidates.front();
                 HdfeOptions bench_opts = tuned;
                 bench_opts.absorption_method = cand.method;
                 bench_opts.symmetric_sweep = cand.symmetric;
@@ -16234,6 +16755,26 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
 
                 if (!res.converged || !res.precision_certified) {
                     continue;
+                }
+                // Package C (C2, 14dec2026): the first candidate (plain Gauss-Seidel,
+                // neither sparse nor Krylov) served by the CPU gate with a published
+                // projection (Schwarz's mark, the gate's MLSMR, or its Jacobi-PCG, which
+                // this candidate does not request) is adopted and the loop ends: the
+                // later candidates would, as a rule, be served the same projection, and
+                // the choice among them would follow the noise of the clocks. Not always
+                // (round 07): where the gate's probe lands exactly on its threshold, its
+                // atomic sums (4096 levels and more) can turn the comparison either way
+                // from one run to the next, as they already could before. Never on an
+                // abandoned Schwarz attempt (schwarz_used alone), never on the GPU; with
+                // the gate closed every candidate runs as before.
+                if (first_candidate && !res.gpu_used && !res.gpu_attempted &&
+                    (res.schwarz_projection || res.mlsmr_used || res.krylov_pcg_used)) {
+                    best_method = cand.method;
+                    best_use_sparse = cand.use_sparse;
+                    best_use_krylov = cand.use_krylov;
+                    best_absorption = std::move(res);
+                    benchmark_gate_adopted = true;
+                    return true;
                 }
                 if (elapsed < best_time) {
                     best_time = elapsed;
@@ -17185,7 +17726,21 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
             profile.suggest_use_sparse = tuned.use_sparse_solver;
             profile.suggest_use_krylov = tuned.use_krylov;
-            write_mobility_profile(mobility_cfg.path, profile);
+            if (benchmark_gate_adopted) {
+                // Package C (C2): no alternative was compared; the next choice stays automatic.
+                profile.suggest_method = AbsorptionMethod::Auto;
+                profile.suggest_symmetric = false;
+                profile.suggest_use_sparse = false;
+                profile.suggest_use_krylov = false;
+            }
+            // Package G (G4): the write's outcome, for the caller to report when it was requested.
+            const bool written = write_mobility_profile(mobility_cfg.path, profile);
+            note_optional_write(OptionalFile::MobilityProfile,
+                                mobility_cfg.mode == "write" || mobility_cfg.path_given, written);
+            if (!written) {
+                opt::start(F::Mobility);
+                opt::reject(F::Mobility, "write");
+            }
         }
 
         // Expand omitted regressors back to the original column layout so Python sees a stable shape.
@@ -17355,6 +17910,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     recovery_beta = results_.coefficients;
                 } catch (const std::bad_alloc&) {
                     allow_cache_write = false;
+                    note_optional_write(OptionalFile::AbsorptionCache,  // package G (G4): the write forgone
+                                        abs_cache_cfg.mode == "write" || abs_cache_cfg.path_given, false);
                 }
             }
             const bool profile_savefe = savefe_profile_enabled();
@@ -19002,16 +19559,30 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 !has_slopes_use && w_ptr == nullptr && !tuned.retain_fixed_effects &&
                 check_options.tolerance_mode == ToleranceMode::ReghdfeComparable;
             const auto n1_t0 = std::chrono::steady_clock::now();
-            const int prior_joint_iterations = joint_cuda_applications > 0 ? absorption.iterations : 0;
+            // Package D (D4, 14dec2026): the indicator is always asked for. A restart from the
+            // original data that replaces the tier's accepted projection (joint applications
+            // included) counts that projection's iterations once as discarded and withdraws
+            // the tier's rows of the optimisation record; the state itself changes only when
+            // the transform is final (below), so that this fit's next pass decides as before.
+            const bool tier_projection = reduced_pcg_status_ == 1 && !tier_replaced_by_restart;
+            const int prior_tier_iterations = tier_projection ? absorption.iterations : 0;
             bool restarted_from_input = false;
             opt::start(F::N1);
             absorption = refine_n1_absorption(y_use, original_design, fes_use, w_ptr,
                 check_options, method_used_, slope_terms, nullptr, absorption, remaining,
                 standard_gpu_moments ? &ols_result.coefficients : nullptr,
                 standard_gpu_moments ? &kept_slope_cols : nullptr,
-                joint_cuda_applications > 0 ? &restarted_from_input : nullptr);
-            if (restarted_from_input) {
-                reduced_pcg_discarded_iterations_ += prior_joint_iterations;
+                &restarted_from_input);
+            if (restarted_from_input && tier_projection) {
+                reduced_pcg_discarded_iterations_ += prior_tier_iterations;
+                tier_replaced_by_restart = true;
+                // Round 10: every row the tier's accepted attempt accepted (Reduced and
+                // CudaReduced here; ChatStop, Companion, Device and CudaReplace in its
+                // controller; SparseRank for the tier's codes), and only those: the
+                // restart above accepts rows of its own, which are the published result's.
+                if (cuda_tier_phase) cuda_tier_phase->withdraw("fit_postcondition_restart");
+            }
+            if (restarted_from_input && joint_cuda_applications > 0) {
                 joint_cuda_applications = 0;
                 opt::reject(F::JointCuda, "fit_postcondition_restart", opt::Refit);
             }
@@ -19047,6 +19618,22 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             audit.emit();
         }
         provisional_cache_hit = false;
+        // Package D (D4): the transform is final. A restart that replaced the tier's accepted
+        // projection publishes a declined attempt (the method of the route that produced the
+        // transform, its iterations, the tier's counted as discarded), and its trace line;
+        // otherwise the tier's kept final line, unchanged.
+        if (tier_replaced_by_restart) {
+            reduced_pcg_status_ = 2;
+            reduced_pcg_reason_ = "fit_postcondition_restart";
+            cuda_tier_final_line.keep.reset();
+            if (detail::reduced_pcg_effective(options_)) {
+                detail::reduced_pcg_final_line(
+                    "status=declined reason=fit_postcondition_restart iterations=" +
+                    std::to_string(reduced_pcg_discarded_iterations_) + " backend=cuda");
+            }
+        } else if (cuda_tier_final_line.keep) {
+            cuda_tier_final_line.keep->release();
+        }
         // The published transform is final after the last N1 check.
         record_absorption_backend(absorption);
         if (opt::current) {
@@ -19057,6 +19644,14 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             } else if (joint_cuda_requested && (*opt::current)[F::JointCuda].eligible < 0) {
                 opt::gate(F::JointCuda, false, cache_hit ? "absorption_cache" :
                     options_.retain_fixed_effects ? "savefe" : "tier_scope");
+            }
+            // The runs in a fit that never came to the tier: a cache hit (its entry was written without them:
+            // runs_kept_out), the tier off, or another route.
+            if (detail::reduced_pcg_runs_effective(options_) &&
+                (*opt::current)[F::Runs].reason == opt::NotEvaluated) {
+                opt::gate(F::Runs, false, cache_hit ? "absorption_cache" :
+                    !detail::reduced_pcg_effective(options_) ? "tier_off" : "tier_scope",
+                    cache_hit ? opt::Cache : opt::Baseline);
             }
             const auto& probe = absorption.cuda_forward_probe;
             if (probe.status == 1) {
@@ -19070,6 +19665,22 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
         }
         krylov_pcg_published_ = tuned.use_krylov && absorption.krylov_pcg_used;
+        // Package B (14dec2026): the Schwarz mark of the published transform, and the
+        // sweep selected for the fit, reported after an abandoned Schwarz attempt
+        // (symmetric with the fit's flag and more than one effect, as the absorber
+        // sweeps then: fe_absorption.cpp, absorb_fixed_effects); a hit keeps the sweep
+        // its record restored.
+        schwarz_projection_published_ = absorption.schwarz_projection;
+        if (!cache_hit) {
+            schwarz_sweep_method_ = tuned.symmetric_sweep && fes_use.size() > 1
+                ? AbsorptionMethod::SymmetricGaussSeidel : AbsorptionMethod::GaussSeidel;
+            // Package C (14dec2026): the Krylov absorber of a transform the LSMR or
+            // MLSMR absorber produced, read by absorption_method_used() after 8, 9
+            // and 4 (the method benchmark keeps its candidate's sweep code when the
+            // gate's MLSMR produced the transform); a hit keeps its record's mark.
+            mlsmr_projection_published_ = absorption.mlsmr_used ? krylov_method_used(absorption)
+                                                                : AbsorptionMethod::Auto;
+        }
         if (cached_savefe) {
             reduced_pcg_status_ = cached_savefe->tier_status;
             reduced_pcg_reason_ = std::move(cached_savefe->tier_reason);
@@ -19152,12 +19763,21 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
             profile.suggest_use_sparse = tuned.use_sparse_solver;
             profile.suggest_use_krylov = tuned.use_krylov;
+            if (benchmark_gate_adopted) {  // package C (C2), as in the write above
+                profile.suggest_method = AbsorptionMethod::Auto;
+                profile.suggest_symmetric = false;
+                profile.suggest_use_sparse = false;
+                profile.suggest_use_krylov = false;
+            }
             opt::start(F::Mobility);
-            if (write_mobility_profile(mobility_cfg.path, profile)) {
+            const bool written = write_mobility_profile(mobility_cfg.path, profile);
+            if (written) {
                 if (opt::current && !(*opt::current)[F::Mobility].used) {
                     opt::state(F::Mobility, opt::NotTriggered, "profile_written");
                 }
             } else opt::reject(F::Mobility, "write");
+            note_optional_write(OptionalFile::MobilityProfile,  // package G (G4)
+                                mobility_cfg.mode == "write" || mobility_cfg.path_given, written);
         }
         // Package D: no entry after a transient memory fallback of the tier (the
         // finer blocks not allocated, the repetition on the coarse blocks, a
@@ -19211,11 +19831,18 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     absorption.krylov_internal_tolerance, absorption.krylov_max_final_backward_error,
                     absorption.krylov_max_condition, absorption.krylov_max_condition_times_backward_error,
                     absorption, savefe_projection_published, cpu_projection_refined,
-                    publication ? &*publication : nullptr, publication ? &results_.residuals : nullptr);
+                    publication ? &*publication : nullptr, publication ? &results_.residuals : nullptr,
+                    absorption_cache_provenance(absorption.schwarz_projection, cached_method_used(),
+                                                schwarz_sweep_method_) |
+                    absorption_cache_krylov_provenance(mlsmr_projection_published_, cached_method_used()));
                 if (!written) opt::reject(F::Cache, "write");
                 else if (opt::current) (*opt::current)[F::Cache].effective = 2.0;
+                note_optional_write(OptionalFile::AbsorptionCache,  // package G (G4)
+                                    abs_cache_cfg.mode == "write" || abs_cache_cfg.path_given, written);
             } catch (const std::bad_alloc&) {
                 // Cache preparation is optional and the result is already final.
+                note_optional_write(OptionalFile::AbsorptionCache,
+                                    abs_cache_cfg.mode == "write" || abs_cache_cfg.path_given, false);
             }
         }
         cpu_profile_log_elapsed("post_inference", post_phase_t0);
@@ -19273,43 +19900,68 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                                         options_.drop_singletons,
                                         static_cast<int>(fes.size()), fe_cache,
                                         preprocessing_thread_resolution.effective, parallel_observer_.get());
-            if (fe_cache_hit) opt::accept(F::FeCache, 1.0);
-            else opt::reject(F::FeCache, "absent_or_signature", opt::Refit);
+            // Package E (volta 2): with frequency weights, the frequencies the filter excludes
+            // must sum to the rows it excludes; otherwise a miss (the cold path follows).
+            const bool frequencies_ok = !fe_cache_hit || !(options_.weights_are_frequencies && weights) ||
+                fe_structure_frequencies_consistent(fe_cache, nobs_full, integer_frequency_weights,
+                                                    nobs_full_frequency);
+            if (fe_cache_hit && !frequencies_ok) fe_cache_hit = false;
+            if (fe_cache_hit) {
+                opt::accept(F::FeCache, 1.0);
+                fe_structure_hit_profile(fe_cache.format);
+            } else {
+                opt::reject(F::FeCache, frequencies_ok ? "absent_or_signature" : "frequencies", opt::Refit);
+            }
         }
         cpu_profile_log_elapsed("fe_cache_read", fe_cache_read_t0);
     }
 
+    // Package D (D1, 14dec2026): a hit gives the fit the original identifiers, those
+    // of the rows the cold path keeps (the singleton filter taken from the record),
+    // so that a warm call follows the route of the cold one bit for bit. The
+    // absorber numbers the original identifiers its own way (ascending, gaps kept),
+    // and its gate reads them raw: with codes of the record the same fit could take
+    // another route. Package E (volta 2): the record holds only the filter (v3), and
+    // everything else is computed again from the data.
     if (fe_cache_hit) {
         if (options_.drop_singletons && fe_cache.nobs < nobs_full) {
             const auto filter_t0 = std::chrono::steady_clock::now();
             kept_idx = std::move(fe_cache.kept_idx);
             singletons_dropped_rows = nobs_full - fe_cache.nobs;
-            y_work = filter_vector(y, kept_idx);
-            X_work = filter_rows(X, kept_idx);
-            fes_work = std::move(fe_cache.fe_group_ids);
-
-            const Eigen::VectorXd* w_ptr = nullptr;
-            if (weights) {
-                weights_work = filter_vector(*weights, kept_idx);
-                w_ptr = &(*weights_work);
-            }
-
-            const std::vector<Eigen::VectorXi>* c_ptr = clusters;
-            if (clusters && !clusters->empty()) {
-                std::vector<Eigen::VectorXi> clusters_tmp;
-                clusters_tmp.reserve(clusters->size());
-                for (const auto& c : *clusters) {
-                    clusters_tmp.push_back(filter_vector(c, kept_idx));
+            {
+                // Package E (E2): the cold path's team for every copy (exact copies, in the order
+                // of kept_idx); XHDFE_FE_CACHE_FILTER_TEAM=0 keeps the serial copies of the main.
+                const RowFilterTeam team{preprocessing_thread_resolution.effective,
+                                         options_.num_threads > 0};
+                const RowFilterTeam serial{};
+                const RowFilterTeam& copies = fe_cache_filter_team_enabled() ? team : serial;
+                ScopedParallelRuntime filter_runtime(
+                    team.threads, preprocessing_thread_resolution.capacity);
+                y_work = filter_vector(y, kept_idx, copies);
+                X_work = filter_rows(X, kept_idx, copies);
+                // The cold path's filter of each effect (package E, volta 2: the record
+                // holds no buffers to reuse).
+                std::vector<Eigen::VectorXi> fes_tmp;
+                fes_tmp.reserve(fes.size());
+                for (const auto& fe : fes) {
+                    fes_tmp.push_back(filter_vector(fe, kept_idx, team));
                 }
-                clusters_work = std::move(clusters_tmp);
-                c_ptr = &(*clusters_work);
+                fes_work = std::move(fes_tmp);
+                if (weights) weights_work = filter_vector(*weights, kept_idx, copies);
+                if (clusters && !clusters->empty()) {
+                    std::vector<Eigen::VectorXi> clusters_tmp;
+                    clusters_tmp.reserve(clusters->size());
+                    for (const auto& c : *clusters) {
+                        clusters_tmp.push_back(filter_vector(c, kept_idx, copies));
+                    }
+                    clusters_work = std::move(clusters_tmp);
+                }
+                if (inst_ptr) instruments_work = filter_rows(*inst_ptr, kept_idx, copies);
             }
-
-            const Eigen::MatrixXd* inst_use = inst_ptr;
-            if (inst_ptr) {
-                instruments_work = filter_rows(*inst_ptr, kept_idx);
-                inst_use = &(*instruments_work);
-            }
+            const Eigen::VectorXd* w_ptr = weights ? &(*weights_work) : nullptr;
+            const std::vector<Eigen::VectorXi>* c_ptr =
+                (clusters && !clusters->empty()) ? &(*clusters_work) : clusters;
+            const Eigen::MatrixXd* inst_use = inst_ptr ? &(*instruments_work) : inst_ptr;
             const std::vector<detail::HeterogeneousSlopeTerm>* slopes_use = slopes_in;
             if (has_slopes) {
                 slopes_work = filter_slope_terms(*slopes_in, kept_idx);
@@ -19331,8 +19983,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 singletons_dropped_effective = static_cast<double>(singletons_dropped_rows);
             }
         } else {
-            fes_work = std::move(fe_cache.fe_group_ids);
-            run_fit(y, X, *fes_work, weights, clusters, inst_ptr, slopes_in);
+            run_fit(y, X, fes, weights, clusters, inst_ptr, slopes_in);
         }
     } else if (options_.drop_singletons && has_fes) {
         const auto singleton_t0 = std::chrono::steady_clock::now();
@@ -19442,30 +20093,17 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         (fe_cache_cfg.mode == "auto" && fe_cache_cfg.allow_auto_write);
     if (!has_slopes && !fe_cache_hit && allow_fe_cache_write && has_fes && !fe_cache_cfg.path.empty()) {
         ensure_fe_cache_signature();
-        const std::vector<Eigen::VectorXi>* fes_used =
-            fes_work ? &(*fes_work) : &fes;
-        if (!fes_used->empty()) {
-            std::vector<Eigen::VectorXi> fe_group_ids;
-            std::vector<int> num_groups;
-            fe_group_ids.reserve(fes_used->size());
-            num_groups.reserve(fes_used->size());
-            for (const auto& fe : *fes_used) {
-                FeIndexerLite idx = build_indexer_lite(fe);
-                Eigen::VectorXi ids(static_cast<int>(idx.group_ids.size()));
-                for (int i = 0; i < ids.size(); ++i) {
-                    ids(i) = idx.group_ids[static_cast<std::size_t>(i)];
-                }
-                fe_group_ids.push_back(std::move(ids));
-                num_groups.push_back(idx.num_groups);
-            }
-            opt::start(F::FeCache);
-            const bool written = write_fe_structure_cache(fe_cache_cfg.path, fe_cache_signature, nobs_full,
-                                     options_.drop_singletons, kept_idx, num_groups,
-                                     fe_group_ids, preprocessing_thread_resolution.effective,
-                                     parallel_observer_.get());
-            if (!written) opt::reject(F::FeCache, "write");
-            else if (opt::current) (*opt::current)[F::FeCache].effective = 2.0;
-        }
+        // Package E (volta 2): the v3 record, the filter only (no code built).
+        opt::start(F::FeCache);
+        // Volta 3: the retained rows as counted, so that a total pruning is not stored as none.
+        const bool written = write_fe_structure_cache(fe_cache_cfg.path, fe_cache_signature, nobs_full,
+                                 nobs_full - singletons_dropped_rows,
+                                 static_cast<int>(fes.size()), options_.drop_singletons, kept_idx,
+                                 preprocessing_thread_resolution.effective, parallel_observer_.get());
+        if (!written) opt::reject(F::FeCache, "write");
+        else if (opt::current) (*opt::current)[F::FeCache].effective = 2.0;
+        note_optional_write(OptionalFile::FeStructureCache,  // package G (G4)
+                            fe_cache_cfg.mode == "write" || fe_cache_cfg.path_given, written);
     }
 
     results_.nobs_full = static_cast<int>(y.size());
@@ -19794,6 +20432,7 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
         // the projections it runs without them (Astra round 01 on the GPU slope fix, 1dec2026).
         if (options_.retain_fixed_effects) tuned.cuda_slope_cg_accept = ReducedPcgRequest::Off;
         tuned.reduced_pcg_split = ReducedPcgRequest::Off;  // partial_out does not enter the CPU tier
+        tuned.reduced_pcg_runs = ReducedPcgRequest::Off;   // the same
         tuned.num_threads_explicit = options_.num_threads > 0;
         tuned.parallel_observer = parallel_observer_.get();
         tuned.num_threads = threads;
@@ -19812,6 +20451,16 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
         tuned.ordinary_auto_routing_retry = false;
         tuned.ordinary_auto_early_routing = false;
         const bool has_slopes_use = !slope_terms.empty();
+        // Package B (14dec2026): the explicit Schwarz request, as in fit(); partial_out
+        // absorbs X_use as given and has no weighted CPU route.
+        require_explicit_schwarz_eligible(options_, tuned, fes_use.size(), w_ptr != nullptr,
+                                          has_slopes_use, X_use.cols());
+        // Every row pruned: there is nothing to absorb, and the device absorber cannot converge on zero rows.
+        // The outcome is the CPU's (zero rows, gpu_used false), whichever backend was requested.
+        std::optional<detail::ScopedGpuBackendOverride> empty_sample_cpu_scope;
+        if (y_use.size() == 0) {
+            empty_sample_cpu_scope.emplace(detail::GpuBackend::Cpu);
+        }
         const bool cache_profile_enabled =
             !has_slopes_use &&
             (mobility_cfg.mode != "off" || abs_cache_cfg.mode != "off");
@@ -19884,8 +20533,22 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                 }
                 solved.iterations = refined.iterations;
             }
-            method_used_ = solved.mlsmr_used && solved.gpu_used
-                ? krylov_method_used(solved) : partial_out_primary_method;
+            // Package E (E6, 15dec2026): where the absorber dispatched a sweep, that sweep, not the
+            // prediction above: with an automatic team the absorber cuts the team by the shape of
+            // the effects (cap_threads_by_fe_shape) before it chooses, and can run Gauss-Seidel or
+            // the symmetric sweep where the uncut team predicts Jacobi. Only the label changes.
+            method_used_ = solved.mlsmr_used && solved.gpu_used ? krylov_method_used(solved)
+                         : solved.dispatched_sweep != AbsorptionMethod::Auto ? solved.dispatched_sweep
+                                                                             : partial_out_primary_method;
+            // Package C (C1(b), 14dec2026): an auto-mlsmr request reaches the absorber
+            // unresolved (fit() resolves it first): choose_absorption_method passes
+            // code 7 through and the CPU absorber runs it as its plain Gauss-Seidel
+            // sweep (the transform is bit for bit that of gauss-seidel). Declare that
+            // route, not the request; only the label changes.
+            if (!solved.gpu_used && slope_terms.empty() &&
+                method_used_ == AbsorptionMethod::AutoMlsmr) {
+                method_used_ = AbsorptionMethod::GaussSeidel;
+            }
             if (has_slopes_use && method_used_ == AbsorptionMethod::Jacobi) {
                 method_used_ = fes_use.size() > 1
                                    ? AbsorptionMethod::SymmetricGaussSeidel
@@ -20060,7 +20723,14 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                         // An inability to hash a historical candidate means a miss.
                     }
                 }
-                if (decoded && cached.converged) {
+                // Package B: as in fit(), code 4 without a provenance state is a miss,
+                // and an explicit Schwarz request is served only by a record with the mark.
+                const bool schwarz_abandoned =
+                    decoded && cached.schwarz_abandoned_sweep != AbsorptionMethod::Auto;
+                if (decoded && cached.converged &&
+                    !(cached.method == AbsorptionMethod::Schwarz && !cached.schwarz_projection &&
+                      !schwarz_abandoned) &&
+                    !(options_.absorption_method == AbsorptionMethod::Schwarz && !cached.schwarz_projection)) {
                     absorption.y_tilde = std::move(cached.y_tilde);
                     absorption.X_tilde = std::move(cached.X_tilde);
                     absorption.fe_levels = std::move(cached.fe_levels);
@@ -20068,6 +20738,7 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                         std::move(cached.sweep_order);
                     absorption.iterations = cached.iterations;
                     absorption.converged = cached.converged;
+                    absorption.schwarz_projection = cached.schwarz_projection;
                     absorption.krylov_internal_tolerance =
                         cached.krylov_internal_tolerance;
                     absorption.krylov_max_final_backward_error =
@@ -20097,11 +20768,29 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                     absorption.auto_routing_retry_elapsed_seconds =
                         cached.auto_routing_retry_elapsed_seconds;
                     method_used_ = cached.method;
+                    // Package D (D4, 14dec2026): as in fit(), the strict absolute check's
+                    // identification (the internal code, else the record's state) before the
+                    // certificate, and a hit that fails the check is a miss: before, a call
+                    // refused by that check could leave a record the next call accepted.
+                    if (tuned.strict_cpu_absolute_check &&
+                        tuned.tolerance_mode == ToleranceMode::StrictResidual &&
+                        !tuned.retain_fixed_effects) {
+                        if (method_used_ == AbsorptionMethod::Lsmr ||
+                            method_used_ == AbsorptionMethod::Mlsmr) {
+                            absorption.strict_cpu_projection_method = method_used_;
+                        } else if (cached.mlsmr_projection != AbsorptionMethod::Auto) {
+                            absorption.strict_cpu_projection_method = cached.mlsmr_projection;
+                        }
+                    }
                     detail::certify_absorption_result(
                         y_use, X_use, fes_use, w_ptr, tuned, slope_terms,
                         absorption);
-                    if (absorption.precision_certified) {
+                    if (absorption.precision_certified &&
+                        absorption.strict_cpu_max_abs_mean <= tuned.tol) {
                         cache_hit = true;
+                        // Package B: as in fit(), the record's provenance.
+                        if (schwarz_abandoned) schwarz_sweep_method_ = cached.schwarz_abandoned_sweep;
+                        mlsmr_projection_published_ = cached.mlsmr_projection;  // package C
                         reduced_pcg_fine_.cache_hit = true;  // package D
                         allow_profile_write = false;
                         // As in fit(): a transform the tier published keeps its
@@ -20126,10 +20815,15 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
 
             if (!cache_hit) {
                 absorption = solve_absorption();
+                // Package D (D4): only a transform the acceptance below takes
+                // (require_accepted_absorption) is written.
                 if (allow_cache_write && !cache_path.empty() &&
-                    absorption.converged && absorption.precision_certified) {
+                    absorption.converged && absorption.precision_certified &&
+                    absorption.cuda_projection_moments_met &&
+                    absorption.weighted_gs_moments_met &&
+                    absorption.strict_cpu_max_abs_mean <= options_.tol) {
                     ensure_cache_key();
-                    write_absorption_cache(
+                    const bool cache_written = write_absorption_cache(
                         cache_path, cache_key, absorption.y_tilde,
                         absorption.X_tilde, absorption.fe_levels,
                         absorption.sweep_order_used,
@@ -20139,10 +20833,26 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                         absorption.krylov_max_final_backward_error,
                         absorption.krylov_max_condition,
                         absorption.krylov_max_condition_times_backward_error,
-                        absorption);
+                        absorption, false, false, nullptr, nullptr,
+                        absorption_cache_provenance(
+                            absorption.schwarz_projection, method_used_,
+                            tuned.symmetric_sweep && fes_use.size() > 1
+                                ? AbsorptionMethod::SymmetricGaussSeidel
+                                : AbsorptionMethod::GaussSeidel) |
+                        absorption_cache_krylov_provenance(  // package C, as published below
+                            absorption.mlsmr_used ? krylov_method_used(absorption)
+                                                  : AbsorptionMethod::Auto,
+                            method_used_));
+                    note_optional_write(OptionalFile::AbsorptionCache,  // package G (G4)
+                                        abs_cache_cfg.mode == "write" || abs_cache_cfg.path_given, cache_written);
                 }
+                // Package E (E6): as the cache write above, only a transform the acceptance below
+                // takes (require_accepted_absorption): a call it refuses leaves no profile either.
                 if (allow_profile_write && absorption.converged &&
-                    absorption.precision_certified) {
+                    absorption.precision_certified &&
+                    absorption.cuda_projection_moments_met &&
+                    absorption.weighted_gs_moments_met &&
+                    absorption.strict_cpu_max_abs_mean <= options_.tol) {
                     MobilityProfile written = compute_mobility_profile(
                         fes_use, nobs_full, singletons_dropped_rows,
                         options_.drop_singletons,
@@ -20157,12 +20867,23 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                     }
                     written.suggest_use_sparse = tuned.use_sparse_solver;
                     written.suggest_use_krylov = tuned.use_krylov;
-                    write_mobility_profile(mobility_cfg.path, written);
+                    note_optional_write(OptionalFile::MobilityProfile,  // package G (G4)
+                                        mobility_cfg.mode == "write" || mobility_cfg.path_given,
+                                        write_mobility_profile(mobility_cfg.path, written));
                 }
             }
         }
         // Point 14: as in fit(), once the published transform is final.
         krylov_pcg_published_ = tuned.use_krylov && absorption.krylov_pcg_used;
+        // Package B: as in fit() (the write above stores the same selected sweep).
+        schwarz_projection_published_ = absorption.schwarz_projection;
+        if (!cache_hit) {
+            schwarz_sweep_method_ = tuned.symmetric_sweep && fes_use.size() > 1
+                ? AbsorptionMethod::SymmetricGaussSeidel : AbsorptionMethod::GaussSeidel;
+            // Package C: as in fit() (the write above stores the same mark).
+            mlsmr_projection_published_ = absorption.mlsmr_used ? krylov_method_used(absorption)
+                                                                : AbsorptionMethod::Auto;
+        }
 
         // Populate a minimal results_ object for Stata/Python consumers that expect e(df_a),
         // singleton counts, and convergence diagnostics.
@@ -20484,34 +21205,53 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                                         options_.drop_singletons,
                                         static_cast<int>(fes.size()), fe_cache,
                                         preprocessing_thread_resolution.effective, parallel_observer_.get());
+            // Package E (volta 2): as in fit(), the frequencies the filter excludes.
+            if (fe_cache_hit && options_.weights_are_frequencies && weights &&
+                !fe_structure_frequencies_consistent(fe_cache, nobs_full, integer_frequency_weights,
+                                                     nobs_full_frequency)) {
+                fe_cache_hit = false;
+            }
+            if (fe_cache_hit) fe_structure_hit_profile(fe_cache.format);
         }
     }
 
     detail::AbsorptionResult absorption;
+    // Package D (D1): as in fit(), a hit gives the absorption the original
+    // identifiers of the retained rows (package E, volta 2: the record holds only the filter).
     if (fe_cache_hit) {
         if (options_.drop_singletons && fe_cache.nobs < nobs_full) {
             kept_idx = std::move(fe_cache.kept_idx);
             singletons_dropped_rows = nobs_full - fe_cache.nobs;
-            y_work = filter_vector(y, kept_idx);
-            X_work = filter_rows(X, kept_idx);
-            fes_work = std::move(fe_cache.fe_group_ids);
-
-            const Eigen::VectorXd* w_ptr = nullptr;
-            if (weights) {
-                weights_work = filter_vector(*weights, kept_idx);
-                w_ptr = &(*weights_work);
-            }
-
-            const std::vector<Eigen::VectorXi>* c_ptr = clusters;
-            if (clusters && !clusters->empty()) {
-                std::vector<Eigen::VectorXi> clusters_tmp;
-                clusters_tmp.reserve(clusters->size());
-                for (const auto& c : *clusters) {
-                    clusters_tmp.push_back(filter_vector(c, kept_idx));
+            {
+                // Package E (E2): as in fit(), the cold path's team for every copy;
+                // XHDFE_FE_CACHE_FILTER_TEAM=0 keeps the serial copies of the main.
+                const RowFilterTeam team{preprocessing_thread_resolution.effective,
+                                         options_.num_threads > 0};
+                const RowFilterTeam serial{};
+                const RowFilterTeam& copies = fe_cache_filter_team_enabled() ? team : serial;
+                ScopedParallelRuntime filter_runtime(
+                    team.threads, preprocessing_thread_resolution.capacity);
+                y_work = filter_vector(y, kept_idx, copies);
+                X_work = filter_rows(X, kept_idx, copies);
+                std::vector<Eigen::VectorXi> fes_tmp;
+                fes_tmp.reserve(fes.size());
+                for (const auto& fe : fes) {
+                    fes_tmp.push_back(filter_vector(fe, kept_idx, team));
                 }
-                clusters_work = std::move(clusters_tmp);
-                c_ptr = &(*clusters_work);
+                fes_work = std::move(fes_tmp);
+                if (weights) weights_work = filter_vector(*weights, kept_idx, copies);
+                if (clusters && !clusters->empty()) {
+                    std::vector<Eigen::VectorXi> clusters_tmp;
+                    clusters_tmp.reserve(clusters->size());
+                    for (const auto& c : *clusters) {
+                        clusters_tmp.push_back(filter_vector(c, kept_idx, copies));
+                    }
+                    clusters_work = std::move(clusters_tmp);
+                }
             }
+            const Eigen::VectorXd* w_ptr = weights ? &(*weights_work) : nullptr;
+            const std::vector<Eigen::VectorXi>* c_ptr =
+                (clusters && !clusters->empty()) ? &(*clusters_work) : clusters;
 
             const std::vector<detail::HeterogeneousSlopeTerm>* slopes_use = slopes_in;
             if (has_slopes) {
@@ -20531,8 +21271,7 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                 singletons_dropped_effective = static_cast<double>(singletons_dropped_rows);
             }
         } else {
-            fes_work = std::move(fe_cache.fe_group_ids);
-            absorption = run_partial(y, X, *fes_work, weights, clusters, slopes_in);
+            absorption = run_partial(y, X, fes, weights, clusters, slopes_in);
         }
     } else if (options_.drop_singletons && has_fes) {
         std::vector<uint8_t> keep;
@@ -20606,7 +21345,8 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
         absorption = run_partial(y, X, fes, weights, clusters, slopes_in);
     }
     require_accepted_absorption(options_, absorption, "HDFE partial-out");
-    require_cuda_execution(cuda_execution_required, absorption);
+    // results_.nobs: the rows run_partial() received (0 when every row was pruned; no backend then runs).
+    require_cuda_execution(cuda_execution_required && results_.nobs > 0, absorption);
     if (preprocessing_parallel_observed) {
         if (preprocessing_thread_resolution.effective > threads_effective_) {
             // A registry-limited absorption team keeps its reason (code 6).
@@ -20633,27 +21373,15 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
         (fe_cache_cfg.mode == "auto" && fe_cache_cfg.allow_auto_write);
     if (!has_slopes && !fe_cache_hit && allow_fe_cache_write && has_fes && !fe_cache_cfg.path.empty()) {
         ensure_fe_cache_signature();
-        const std::vector<Eigen::VectorXi>* fes_used =
-            fes_work ? &(*fes_work) : &fes;
-        if (!fes_used->empty()) {
-            std::vector<Eigen::VectorXi> fe_group_ids;
-            std::vector<int> num_groups;
-            fe_group_ids.reserve(fes_used->size());
-            num_groups.reserve(fes_used->size());
-            for (const auto& fe : *fes_used) {
-                FeIndexerLite idx = build_indexer_lite(fe);
-                Eigen::VectorXi ids(static_cast<int>(idx.group_ids.size()));
-                for (int i = 0; i < ids.size(); ++i) {
-                    ids(i) = idx.group_ids[static_cast<std::size_t>(i)];
-                }
-                fe_group_ids.push_back(std::move(ids));
-                num_groups.push_back(idx.num_groups);
-            }
+        // Package E (volta 2): the v3 record, the filter only (no code built).
+        // Volta 3: the retained rows as counted; every row pruned is a record of zero retained rows.
+        const bool written =
             write_fe_structure_cache(fe_cache_cfg.path, fe_cache_signature, nobs_full,
-                                     options_.drop_singletons, kept_idx, num_groups,
-                                     fe_group_ids, preprocessing_thread_resolution.effective,
-                                     parallel_observer_.get());
-        }
+                                     nobs_full - singletons_dropped_rows, static_cast<int>(fes.size()),
+                                     options_.drop_singletons, kept_idx,
+                                     preprocessing_thread_resolution.effective, parallel_observer_.get());
+        note_optional_write(OptionalFile::FeStructureCache,  // package G (G4)
+                            fe_cache_cfg.mode == "write" || fe_cache_cfg.path_given, written);
     }
 
     results_.nobs_full = nobs_full;
@@ -21383,7 +22111,14 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
         profile.suggest_symmetric = false;
         profile.suggest_use_sparse = false;
         profile.suggest_use_krylov = false;
-        write_mobility_profile(mobility_cfg.path, profile);
+        // Package G (G4): as in fit().
+        const bool written = write_mobility_profile(mobility_cfg.path, profile);
+        note_optional_write(OptionalFile::MobilityProfile,
+                            mobility_cfg.mode == "write" || mobility_cfg.path_given, written);
+        if (!written) {
+            detail::optimisation::start(detail::optimisation::Feature::Mobility);
+            detail::optimisation::reject(detail::optimisation::Feature::Mobility, "write");
+        }
     }
 
     if ((!omitted_slope_cols.empty()) &&
@@ -22124,6 +22859,10 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
     // Point 14: as in fit(); the group/individual absorber never runs the
     // Krylov-PCG absorber, so this stays false on this path.
     krylov_pcg_published_ = tuned.use_krylov && absorption.krylov_pcg_used;
+    // Package B: as in fit(); this absorber refuses Schwarz, so the mark stays false.
+    schwarz_projection_published_ = absorption.schwarz_projection;
+    schwarz_sweep_method_ = tuned.symmetric_sweep
+        ? AbsorptionMethod::SymmetricGaussSeidel : AbsorptionMethod::GaussSeidel;
     end_parallel_observation();
     break;
     }

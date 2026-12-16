@@ -2,12 +2,15 @@
 # The Stata contract of phase 5a of the Stata-path plan (the identifier builds of
 # the route with heterogeneous slopes on the team;
 # tests/stata/slope_team_indexers_contract.do): every leg in its own fresh stata-mp
-# process, in a new scratch directory, with XHDFE_PROFILE_CPU=1 and stderr kept.
-# Synthetic data.
+# process, in a new scratch directory, with profile_cpu(on) and stderr kept.
+# Synthetic data. Package T (16dec2026): xhdfe reads its switches from the fit's
+# settings, not from the process environment (outside compatibility(environment));
+# each leg's settings go to the do-file in STI_SETTINGS, which puts them in the
+# session list of every fit (both packages must have optsettings()).
 #
-#   new   the new package, XHDFE_SLOPE_TEAM_INDEXERS unset
-#   off   the new package, XHDFE_SLOPE_TEAM_INDEXERS=0 (today's builders)
-#   base  the frozen package (the phase chain, packages/cand_sp2/stata)
+#   new   the new package, slope_team_indexers by default
+#   off   the new package, slope_team_indexers(off) (today's builders)
+#   base  the frozen package (originally the phase chain, packages/cand_sp2/stata)
 # then new against base and against off, line for line (b, the lower triangle of
 # V, every scalar, the return code of xfepout with slopes, which the ado refuses),
 # and the positive controls: in new, the lines "cpu_profile label=mixed_indexers
@@ -25,12 +28,12 @@ if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
 mkdir -p "$OUT" && cp "$HERE/slope_team_indexers_contract.do" "$OUT/" && cd "$OUT" || exit 2
 clean=(env -u XHDFE_SLOPE_TEAM_INDEXERS -u XHDFE_SPARSE_RANK -u XHDFE_SPARSE_RANK_VERIFY
        -u XHDFE_PROFILE_CPU -u XHDFE_REDUCED_PCG -u XHDFE_ABSORPTION_CACHE
-       -u XHDFE_ABSORPTION_CACHE_MODE -u XHDFE_GPU_BACKEND -u OMP_THREAD_LIMIT)
+       -u XHDFE_ABSORPTION_CACHE_MODE -u XHDFE_GPU_BACKEND -u STI_SETTINGS -u OMP_THREAD_LIMIT)
 status=0
 # leg <name> <package> <env assignment>...
 leg() {
   local name=$1 pkg=$2; shift 2
-  "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" XHDFE_PROFILE_CPU=1 "$@" "$STATA" -q -b do \
+  "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "STI_SETTINGS=profile_cpu(on)" "$@" "$STATA" -q -b do \
     slope_team_indexers_contract.do fit "$name" 2> "stderr_${name}.txt"
   mv slope_team_indexers_contract.log "log_${name}.log"
   if grep -q "^STI_PASS fit" "log_${name}.log"; then
@@ -40,7 +43,7 @@ leg() {
   fi
 }
 leg new "$NEW"
-leg off "$NEW" XHDFE_SLOPE_TEAM_INDEXERS=0
+leg off "$NEW" "STI_SETTINGS=profile_cpu(on) slope_team_indexers(off)"
 leg base "$BASE"
 for other in base off; do
   if cmp -s st_new.txt "st_${other}.txt" && [ -s st_new.txt ]; then

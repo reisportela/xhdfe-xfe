@@ -30,10 +30,9 @@ XHDFE_ENABLE_CUDA=ON XHDFE_CUDA_ARCHS="75,80,86,89,90" bash tools/build-plugin.s
 XHDFE_ENABLE_CUDA=ON XHDFE_CUDA_ARCHS="75,80,86,89,90" bash tools/build-xfepout-plugin.sh --linux --openmp
 ```
 
-To confirm Stata is actually using CUDA instead of silently falling back to CPU:
+To confirm Stata is actually using CUDA instead of silently falling back to CPU, in a new Stata session:
 
 ```stata
-discard
 which xhdfe
 which xfepout
 
@@ -52,7 +51,7 @@ Expected result: `e(gpu_used) == 1` and `e(gpu_backend) == "cuda"`.
 If `gpubackend(cuda)` was requested but CUDA is unavailable, the commands now stop with an error instead of silently
 returning CPU output.
 After rebuilding or switching plugin binaries, restart Stata to ensure the new
-native code is loaded. `discard` takes no command-name argument. Ordinary
+native code is loaded; `discard` does not unload the plugin. Ordinary
 repeated calls do not require a restart when the plugin binary is unchanged.
 
 For a more detailed local build checklist, see `BUILD_CUDA.md` in this folder.

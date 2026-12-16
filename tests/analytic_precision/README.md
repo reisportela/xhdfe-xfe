@@ -184,7 +184,8 @@ The documented controls mutate beta despite a forged convergence certificate,
 covariance, sample size and residual finiteness; request a GPU while returning
 CPU diagnostics; and replace an expected unsupported error with an unrelated
 missing-command failure. These must be rejected. Unsupported combinations
-count separately from precision PASS, including Stata Schwarz, weighted native/R CPU Schwarz, grouped
+count separately from precision PASS, including explicit Schwarz outside its domain (CUDA,
+weights, heterogeneous slopes, group/individual) in every interface, grouped
 savefe, and heterogeneous `strict-residual`. Rejection requires an informative
 error and no finite coefficient, covariance or residual arrays. Returning
 nonconverged estimates cannot satisfy an expected rejection. The grader's

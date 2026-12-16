@@ -18,17 +18,22 @@
 *                       them and 1 on the rest of the candidate sample
 *                       (contiguous selection, selection with gaps, no row
 *                       dropped), plus one group() fit for the positive control
-*   d12 <expect>        one test per validation moved before the outputs: rc 198
+*   d12 <expect> [<col>] one test per validation moved before the outputs: rc 198
 *                       and the outputs of an earlier savefe/residuals fit kept
 *                       (expect=kept) or altered (expect=altered, old package);
-*                       the declared changes and a name collision
+*                       the declared changes and a name collision, whose outputs
+*                       are kept (col=kept, since package C) or altered (col=altered,
+*                       the default: 2.42.0 and earlier)
 *   compare <a> <b>     folder a against folder b, bit for bit
-*   d12compare <a> <b>  the d12 records of a (new) and b (old)
+*   d12compare <a> <b> [marker|none [<refcol>]]  the d12 records of a (new) and b
+*                       (old); marker: b already has the marker (2.42.0 and later);
+*                       refcol: b's outputs on the name collision, kept (b has
+*                       package C) or altered (the default)
 version 16
 clear all
 set more off
 set linesize 255
-args mode leg other
+args mode leg other refkind refcol
 local adopath : env XHDFE_STATA_ADOPATH
 while (strlen(`"`adopath'"') > 1 & substr(`"`adopath'"', -1, 1) == "/") {
     local adopath = substr(`"`adopath'"', 1, strlen(`"`adopath'"') - 1)
@@ -150,6 +155,19 @@ end
 
 * --- Records -----------------------------------------------------------------
 
+* Package E (E4): the text in the global EM_TEXT, posted in pieces of 2000 characters (row field
+* i = 1, 2, ...), so that post never cuts it; an empty text is one empty piece.
+capture program drop em_post_text
+program define em_post_text
+    args tag kind name
+    mata: st_local("em_len", strofreal(strlen(st_global("EM_TEXT"))))
+    local pieces = max(1, ceil(`em_len' / 2000))
+    forvalues k = 1/`pieces' {
+        mata: st_local("em_piece", substr(st_global("EM_TEXT"), 2000 * (`k' - 1) + 1, 2000))
+        post EMPOST ("`tag'") ("`kind'") ("`name'") (`k') (0) (.) (`"`em_piece'"')
+    }
+end
+
 * rc, every e() scalar, macro and matrix (with names), e(sample) and the data.
 capture program drop em_record
 program define em_record
@@ -161,19 +179,21 @@ program define em_record
     }
     local mc : e(macros)
     foreach m of local mc {
-        * A longer text would be cut silently by post.
-        assert strlen(`"`e(`m')'"') < 2045
-        post EMPOST ("`tag'") ("macro") ("`m'") (0) (0) (.) (`"`e(`m')'"')
+        * Package E (E4): post cuts a text at 2045 characters silently, and since the optimisation
+        * diagnostics some e() macros are longer: each text goes in pieces of 2000 (i = 1, 2, ...).
+        mata: st_global("EM_TEXT", st_global("e(`m')"))
+        em_post_text `tag' macro `m'
     }
     local mt : e(matrices)
     foreach m of local mt {
         tempname M
         matrix `M' = e(`m')
-        local rn : rownames `M'
-        local cn : colnames `M'
-        assert strlen(`"`rn'"') < 2045 & strlen(`"`cn'"') < 2045
-        post EMPOST ("`tag'") ("rownames") ("`m'") (0) (0) (.) (`"`rn'"')
-        post EMPOST ("`tag'") ("colnames") ("`m'") (0) (0) (.) (`"`cn'"')
+        local em_text : rownames `M'
+        mata: st_global("EM_TEXT", st_local("em_text"))
+        em_post_text `tag' rownames `m'
+        local em_text : colnames `M'
+        mata: st_global("EM_TEXT", st_local("em_text"))
+        em_post_text `tag' colnames `m'
         forvalues i = 1/`=rowsof(`M')' {
             forvalues j = 1/`=colsof(`M')' {
                 post EMPOST ("`tag'") ("matrix") ("`m'") (`i') (`j') (`M'[`i', `j']) ("")
@@ -418,6 +438,13 @@ if ("`mode'" == "fit") {
     assert value == 2001 if tag == "err_single"
 }
 else if ("`mode'" == "write") {
+    * Package T (16dec2026), replacing package E's compatibility(environment): the leg's settings
+    * (profile_cpu(on), and parallel_read(off) in the serial legs) from the runner in EM_SETTINGS, as
+    * the session list of optsettings(); a reference without optsettings() ignores it and reads the
+    * XHDFE_* variables the runner gives it instead.
+    local settings : env EM_SETTINGS
+    global XHDFE_OPTSETTINGS `"`settings'"'
+    display as text `"EM settings: `settings'"'
     postfile EMPOST str32 tag str12 kind str48 name int i int j double value str2045 text ///
         using "em.dta", replace
     foreach spec in "contig 0 a" "gaps 1 a" "nodrop 0 b" {
@@ -450,6 +477,10 @@ else if ("`mode'" == "write") {
 else if ("`mode'" == "d12") {
     local expect "`leg'"
     assert inlist("`expect'", "kept", "altered")
+    * Package E (E4): package C (C4) made a late failure leave the data as it was, the
+    * collision of two output names included; a package before it altered those outputs.
+    local colexpect = cond("`other'" == "", "altered", "`other'")
+    assert inlist("`colexpect'", "kept", "altered")
     postfile EMD12 str24 tag int rc byte changed using "em_d12.dta", replace
     em_panel_data
     generate double r_exist = 1
@@ -474,7 +505,7 @@ else if ("`mode'" == "d12") {
     * was printed before the option error.
     em_d12 dbl "tolerancemode(bogus)" resid_exist
     em_d12 kws "keepsingletons tolerancemode(bogus)"
-    * Not moved: a collision between two output names (the same in both).
+    * Not moved: a collision between two output names (kept since package C).
     em_d12 col "" collision
     postclose EMD12
     use "em_d12.dta", clear
@@ -488,7 +519,7 @@ else if ("`mode'" == "d12") {
     }
     assert rc == cond("`expect'" == "kept", 198, 110) & changed == 0 if tag == "dbl"
     assert rc == 198 & changed == ("`expect'" == "altered") if tag == "kws"
-    assert rc == 110 & changed == 1 if tag == "col"
+    assert rc == 110 & changed == ("`colexpect'" == "altered") if tag == "col"
     quietly count
     assert r(N) == 19
 }
@@ -508,6 +539,12 @@ else if ("`mode'" == "compare") {
     quietly count if timing & !same
     display as text "timing values not compared: " r(N)
     replace same = 1 if timing
+    * The package's version and date, e(version), are its identity, not a result: present in both, not
+    * compared (package I, 2.43.0: the reference can be an earlier release). Every other record is.
+    generate byte identity = kind == "macro" & name == "version"
+    quietly count if identity & !same
+    display as text "version identity not compared: " r(N)
+    replace same = 1 if identity
     list tag kind name text text_b if !same & text != text_b, noobs abbreviate(24)
     assert same
     quietly levelsof tag, local(tags) clean
@@ -542,14 +579,26 @@ else if ("`mode'" == "d12compare") {
     use "../`leg'/em_d12.dta", clear
     merge 1:1 tag using `b', assert(match) nogenerate
     list, noobs
-    * Same rc everywhere except the declared double error (110 before, 198 now).
-    assert rc == rc_b if tag != "dbl"
-    assert rc == 198 & rc_b == 110 if tag == "dbl"
-    * The new package keeps the outputs where the old one altered them.
-    assert changed == 0 & changed_b == 1 if substr(tag, 1, 1) == "c" & tag != "col"
-    assert changed == 0 & changed_b == 1 if tag == "kws"
-    assert changed == 0 & changed_b == 0 if tag == "dbl"
-    assert changed == 1 & changed_b == 1 if tag == "col"
+    if ("`refkind'" == "marker") {
+        * Package E (E4): a reference with the marker validates as the new package does.
+        assert rc == rc_b
+        assert changed == 0 & changed_b == 0 if tag != "col"
+    }
+    else {
+        * Same rc everywhere except the declared double error (110 before, 198 now).
+        assert rc == rc_b if tag != "dbl"
+        assert rc == 198 & rc_b == 110 if tag == "dbl"
+        * The new package keeps the outputs where the old one altered them.
+        assert changed == 0 & changed_b == 1 if substr(tag, 1, 1) == "c" & tag != "col"
+        assert changed == 0 & changed_b == 1 if tag == "kws"
+        assert changed == 0 & changed_b == 0 if tag == "dbl"
+    }
+    * The collision: the same rc; the outputs kept since package C (C4), altered before it
+    * (volta 2: the reference's expectation is given by the runner, from package C's mark).
+    local refcol = cond("`refcol'" == "", "altered", "`refcol'")
+    assert inlist("`refcol'", "kept", "altered")
+    assert rc == rc_b if tag == "col"
+    assert changed == 0 & changed_b == ("`refcol'" == "altered") if tag == "col"
 }
 else {
     display as error "unknown mode `mode'"

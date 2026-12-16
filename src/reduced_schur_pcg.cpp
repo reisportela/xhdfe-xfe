@@ -26,6 +26,7 @@
 #include "hdfe/parallel_work_observer.hpp"
 #include "reduced_schur_escalation.hpp"
 #include "reduced_schur_pcg.hpp"
+#include "reduced_schur_runs.hpp"
 #include "sparse_rank.hpp"
 
 namespace hdfe {
@@ -477,6 +478,11 @@ bool reduced_pcg_split_effective(const HdfeOptions& options) noexcept {
     return enabled;
 }
 
+bool reduced_pcg_runs_effective(const HdfeOptions& options) noexcept {
+    if (options.reduced_pcg_runs == ReducedPcgRequest::Default) return kReducedPcgRunsBuiltIn;
+    return options.reduced_pcg_runs == ReducedPcgRequest::On;
+}
+
 bool reduced_pcg_joint_enabled() {
     return joint_switch();
 }
@@ -596,6 +602,23 @@ ReducedPcgFinalKeep::~ReducedPcgFinalKeep() {
     final_kept = false;
 }
 
+void ReducedPcgFinalKeep::release() noexcept {
+    if (!active_) return;
+    active_ = false;
+    final_keeping = false;
+    if (!final_kept) return;
+    final_kept = false;
+    // What reduced_pcg_final_line would have done with the line, later.
+    if (!(fit_depth > 0 && final_printed)) {
+        final_printed = true;
+        try {
+            emit_final(final_kept_fields);
+        } catch (...) {
+        }
+    }
+    final_kept_fields.clear();
+}
+
 bool ReducedPcgFinalKeep::publish(const char* fallback) noexcept {
     if (!active_) return false;
     active_ = false;
@@ -636,12 +659,95 @@ void reduced_pcg_record_cuda_observation(int team, int workers) noexcept {
 }
 #endif
 
+// Package G (G3, 15dec2026; Astra's round 21): the teams of the joint factor's probe, pattern and values in the
+// optimisation log, for the CPU adapter (record_partitions) and the CUDA controller (record_joint). `used`: the
+// attempt applied the factor; `built`: the factor existed, so a discard is `failure`'s, else the escalation's own
+// reason; `alternative`: what the caller's attempt did in its place.
+void fold_joint_teams(const hdfe::reduced_pcg::escalation::FactorEscalation& escalation, bool accepted, bool used,
+                      bool built, const char* failure, optimisation::Alternative alternative) noexcept {
+    using namespace optimisation;
+    if (!current) return;
+    const auto fold_team = [&](Feature feature, int team, int workers) {
+        if (team <= 0) return;
+        auto& row = (*current)[feature];
+        row.effective = team;
+        if (workers > 1) {
+            if (accepted && used) row.accept(team);
+            else row.reject(built ? failure : escalation.reason(), alternative);
+        } else if (row.attempts > row.rejected) {
+            row.reject("serial_team", Serial);
+        } else if (row.fallback == NoAlternative) {
+            row.fallback = Serial;
+        }
+    };
+    fold_team(Feature::JointProbe, escalation.probe_report().team, escalation.probe_report().workers);
+    fold_team(Feature::JointPattern, escalation.pattern_report().team, escalation.pattern_report().workers);
+    fold_team(Feature::JointValues, escalation.values_team(), escalation.values_workers());
+}
+
 namespace {
+
+// Package F (round 19, finding 4): the trace of an accepted attempt that applied the runs product (finish() of
+// attempt_reduced_pcg), with the output, order and keeping of finish() and reduced_pcg_final_line() but nothing
+// printed and nothing marked until everything is built: the pending lines and the final line are formed first
+// (a failed allocation then leaves no line of the attempt out and final_printed unchanged, so the repetition after
+// the discard prints its own), and final_printed turns true only once its line is out. std::cerr does not throw.
+void runs_accept_lines(std::string& pending, std::string& fields) {
+    if (reduced_pcg_trace_level() <= 0) return;
+    const bool keep = final_keeping;
+    const bool print = !keep && !(fit_depth > 0 && final_printed);
+    std::string line;
+    if (print) line = "xhdfe reduced_pcg event=final " + fields + "\n";
+    std::cerr << pending;
+    if (keep) {
+        if (!final_kept) {
+            final_kept_fields.swap(fields);
+            final_kept = true;
+        }
+        return;
+    }
+    if (!print) return;
+    std::cerr << line;
+    final_printed = true;
+}
+
+// Package F: the optimisation log's row of the runs product (HdfeOptions::reduced_pcg_runs) after an attempt that the
+// regressor let take it. Used only when the attempt's result is the one published, with its compressed products as the
+// effective value; a discarded attempt is a rejection whose alternative is the repetition from the original data
+// (Refit). Otherwise, why the runs did not act: a static condition or the geometry (ineligible), or the recurrence or
+// the joint factor's probe before the admission (not triggered); `cells` is the alternative of an accepted attempt
+// (none when the split served the products: record_partitions).
+void record_runs(const rp::RunsState& s, int probes, bool accepted, const char* failure,
+                 optimisation::Alternative cells) noexcept {
+    using namespace optimisation;
+    if (!current) return;
+    const auto is = [](const char* a, const char* b) { return std::strcmp(a, b) == 0; };
+    if (s.applied) {
+        optimisation::start(Feature::Runs);
+        if (accepted) accept(Feature::Runs, static_cast<double>(s.compressed_products));
+        else reject(Feature::Runs, failure, Refit);
+    } else if (!is(s.scope, "none")) {
+        // The trace's words, except where another row or an option already names the condition.
+        gate(Feature::Runs, false, is(s.scope, "effects") ? "fe_count" : is(s.scope, "groups") ? "columns" :
+                                   is(s.scope, "reserve") ? "maxiter" : s.scope, cells);
+    } else if (is(s.reason, "alloc")) {
+        optimisation::start(Feature::Runs);
+        reject(Feature::Runs, s.reason, cells);
+    } else if (is(s.reason, "not_reached") || is(s.reason, "probe") || is(s.reason, "inactive") ||
+               is(s.reason, "remaining") || is(s.reason, "used")) {
+        gate(Feature::Runs, true);
+        state(Feature::Runs, NotTriggered, is(s.reason, "used") ? "unused" :
+              is(s.reason, "not_reached") && probes > 0 ? "probe" : s.reason, cells);
+    } else {
+        gate(Feature::Runs, false, s.reason, cells);  // the geometry: levels, merged, segments, cost, memory, ...
+    }
+}
 
 // S1: what the joint attempt hands back to absorb_reduced_pcg (round 02, Astra).
 struct JointAttempt {
     bool retry = false;      // discarded whole: the tier runs once more without S1, from the original data
     bool transient = false;  // S1 met a failure a fresh fit might not meet (memory, exception): no cache entry
+    const char* reason = nullptr;  // package G (G3): why it was discarded, for the optimisation log
 };
 
 // The attempt itself. Whatever it throws, the setup included, reaches the
@@ -657,7 +763,9 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     int& declined_iterations,
     bool joint,
     JointAttempt* joint_info,
-    bool allow_split = true) {
+    bool allow_split = true,
+    rp::RunsState* runs = nullptr,
+    bool allow_runs = false) {
     const auto start = std::chrono::steady_clock::now();
     // S1: whether the attempt was asked to use it (`joint` turns false if its engine cannot be created).
     const bool joint_requested = joint;
@@ -697,12 +805,16 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     const double chat_stop = reduced_pcg_chat_stop_applies(options, accept_trigger) ? 0.1 * accept_trigger : 0.0;
     double compact_seconds = 0.0, certificate_seconds = 0.0;
     int eliminated = -1;
+    bool runs_judged = false;  // package F: the static admission of the runs product has been decided
     std::vector<int> levels(static_cast<std::size_t>(k), 0);
     // The solver already reports the split and joint applications. Fold this
     // attempt at its final decision, including refusals before its certificate.
     const auto record_partitions = [&](bool accepted, const char* failure) noexcept {
         using namespace optimisation;
         if (!current) return;
+        // What an accepted attempt used in place of a step that did not act: the full operator over the cells, unless
+        // the short-effect split served the search products; its own row (Split) then says so.
+        const Alternative cells = accepted && report.split_applies == 0 ? FullOperator : NoAlternative;
         if (retry.ran) {
             optimisation::start(Feature::Fine);
             reject(Feature::Fine, "memory", Coarse);
@@ -726,7 +838,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             const bool admitted = code == rp::kSplitUsed || code == rp::kSplitUnused ||
                                   code == rp::kSplitGeometry || code == rp::kSplitAlloc;
             gate(Feature::Split, admitted, why);
-            if (code == rp::kSplitUnused) state(Feature::Split, NotTriggered, "unused", FullOperator);
+            if (code == rp::kSplitUnused) state(Feature::Split, NotTriggered, "unused", cells);
             else if (admitted) {
                 optimisation::start(Feature::Split);
                 if (accepted && report.split_applies > 0) accept(Feature::Split, report.split_applies);
@@ -743,33 +855,23 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             } else if (report.escalation.built) {
                 reject(Feature::Joint, failure);
             } else if (escalation && escalation->status() != rp::escalation::Status::None) {
-                reject(Feature::Joint, escalation->reason(), accepted ? FullOperator : NoAlternative);
+                reject(Feature::Joint, escalation->reason(), cells);
             } else {
+                // Package F (round 17, Q1): an accepted attempt whose search products went through the runs did not
+                // continue on the full operator; the truth about its products is in event=runs.
+                const bool runs_applied = runs != nullptr && runs->applied;
                 state(Feature::Joint, NotTriggered, report.escalation.probe_decision,
-                      accepted ? FullOperator : NoAlternative);
+                      runs_applied ? NoAlternative : cells);
             }
         }
+        // The regressor has written why when it kept the runs out (allow_runs).
+        if (runs != nullptr && allow_runs) {
+            if (runs_judged) record_runs(*runs, report.escalation.probes, accepted, failure, cells);
+            else state(Feature::Runs, NotTriggered, "not_reached");
+        }
         if (escalation) {
-            const auto fold_team = [&](Feature feature, int team, int workers, bool ran) {
-                if (!ran) return;
-                auto& row = (*current)[feature];
-                row.effective = team;
-                if (workers > 1) {
-                    if (accepted && report.escalation.applications > 0) row.accept(team);
-                    else row.reject(report.escalation.built ? failure : escalation->reason(),
-                                    accepted ? FullOperator : NoAlternative);
-                } else if (row.attempts > row.rejected) {
-                    row.reject("serial_team", Serial);
-                } else if (row.fallback == NoAlternative) {
-                    row.fallback = Serial;
-                }
-            };
-            const auto& probe = escalation->probe_report();
-            const auto& pattern = escalation->pattern_report();
-            fold_team(Feature::JointProbe, probe.team, probe.workers, probe.team > 0);
-            fold_team(Feature::JointPattern, pattern.team, pattern.workers, pattern.team > 0);
-            fold_team(Feature::JointValues, escalation->values_team(), escalation->values_workers(),
-                      escalation->values_team() > 0);
+            fold_joint_teams(*escalation, accepted, report.escalation.applications > 0, report.escalation.built,
+                             failure, cells);
         }
         if (chat_stop > 0.0 && report.apply_parts > 0) {
             optimisation::start(Feature::ChatStop);
@@ -918,6 +1020,14 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             team_fields("probe", probe);
             lines << " probe_reserve_seconds=" << probe.reserve_seconds << " probe_loop_seconds=" << probe.loop_seconds
                   << " probe_transpose_seconds=" << probe.transpose_seconds;
+            // Package E (E1): the transpose's intervals and why (the rule, the method's du / m, the room), or why
+            // it ran in series; kept in the attempt's report (er), not in the escalation's object.
+            const auto& tr = er.transpose;
+            lines << " probe_transpose_parts=" << tr.parts << " probe_transpose_rule=" << tr.rule
+                  << " probe_transpose_method_cap=" << tr.method_cap << " probe_transpose_room_cap=" << tr.room_cap
+                  << " probe_transpose_limit=" << tr.limit << " probe_transpose_team=" << tr.team
+                  << " probe_transpose_interval_workers=" << tr.interval_workers
+                  << " probe_transpose_block_workers=" << tr.block_workers << " probe_transpose_bytes=" << tr.bytes;
             team_fields("pattern", escalation->pattern_report());
         }
         // P1: the gate at the values admission, its left side and the paid units it was set against (trace level 2
@@ -957,6 +1067,15 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         }
     };
     auto finish = [&](const std::string& fields) {
+        if (runs != nullptr && runs->applied) {
+            // Package F (round 19, finding 4): only the accepted attempt with compressed products comes here (its
+            // declines are discards, which print no final line); everything is built before anything is printed.
+            std::string pending = trace > 0 ? lines.str() : std::string();
+            std::string final_fields = fields + " seconds=" + std::to_string(since(start));
+            lines.str("");
+            runs_accept_lines(pending, final_fields);
+            return;
+        }
         if (trace > 0) {
             std::cerr << lines.str();
             lines.str("");
@@ -969,6 +1088,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     auto discard_joint = [&](const char* reason, double rel) -> std::optional<AbsorptionResult> {
         declined_iterations = report.iterations;
         joint_info->retry = true;
+        joint_info->reason = reason;  // a literal of the callers: it outlives the attempt
         if (std::strcmp(reason, "memory") == 0 || std::strcmp(reason, "exception") == 0 || s1_transient())
             joint_info->transient = true;
         if (trace > 0) {
@@ -994,8 +1114,52 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
                (report.escalation.built ||
                 (escalation && escalation->status() == rp::escalation::Status::Built));
     };
+    // Package F (hypothesis 1; round 17, finding 1): an attempt that applied the runs product and does not end
+    // accepted is discarded whole. The discard is marked without allocating; the optimisation log records the decline
+    // as for any attempt (record_partitions), the structure is released, and the trace keeps what the attempt did,
+    // with no final line. absorb_reduced_pcg then withdraws the attempt's acceptances (its inner Phase) and repeats
+    // the tier of today once, from the original data. The iterations stay in the record (round 17, finding 2).
+    auto discard_runs = [&](const char* reason, double rel) -> std::optional<AbsorptionResult> {
+        runs->discarded = true;
+        runs->discard_reason = reason;
+        runs->discarded_iterations = std::max(report.iterations, runs->last_k);
+        runs->release();
+        record_partitions(false, reason);
+        if (trace > 0) {
+            try {  // the repetition is already asked for: the trace never stops it
+                // Round 19 (finding 4): what an accepted path had begun to write and not printed goes; the attempt's
+                // lines are written once, here.
+                lines.str("");
+                plan();
+                phases();
+                column_lines(nullptr);
+                joint_lines();
+                lines << "xhdfe reduced_pcg event=runs " << rp::runs_trace_fields(*runs) << " rel=" << rel << '\n';
+                std::cerr << lines.str();
+                lines.str("");
+            } catch (...) {
+            }
+        }
+        return std::nullopt;
+    };
+    // The runs' line: where they were applied, or where the fit asked for them; any other fit keeps its trace.
+    auto runs_line = [&]() {
+        if (trace > 0 && runs != nullptr && (runs->applied || options.reduced_pcg_runs == ReducedPcgRequest::On))
+            lines << "xhdfe reduced_pcg event=runs " << rp::runs_trace_fields(*runs) << '\n';
+    };
+    // Package F (round 19, finding 2): an exception out of solve() after compressed products leaves `report` as it
+    // was before solve(); the record's copy from the admission takes its place (moved: no allocation), so that
+    // record_partitions and the trace still see the probe's history. Never once solve() has returned.
+    bool solve_returned = false;
+    auto restore_admitted_report = [&]() noexcept {
+        if (runs != nullptr && runs->applied && runs->admitted_report_saved && !solve_returned) {
+            report = std::move(runs->admitted_report);
+            runs->admitted_report_saved = false;
+        }
+    };
     // The outcome is recorded first, without allocating; the trace after it.
     auto decline = [&](const char* reason, double rel) -> std::optional<AbsorptionResult> {
+        if (runs != nullptr && runs->applied) return discard_runs(reason, rel);
         record_partitions(false, reason);
         if (joint_built()) return discard_joint(reason, rel);
         declined_iterations = report.iterations;
@@ -1009,6 +1173,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         phases();
         if (report.decline != rp::Decline::None || report.solved) column_lines(nullptr);
         joint_lines();
+        runs_line();
         std::ostringstream fields;
         fields.precision(10);
         fields << "status=declined reason=" << reason << " column=" << report.decline_column
@@ -1142,9 +1307,25 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
                 reject(Feature::Joint, "alloc", FullOperator);
             }
         }
+        // Package F (hypothesis 1): the static admission of the runs product; only then does the recurrence take
+        // run_group_runs (Config::runs), whose late admission waits for the probe's "budget".
+        if (runs != nullptr) {
+            runs->scope = rp::runs_static_scope(allow_runs, joint, chat_stop, k, cols, config.split_short,
+                                                options.max_iter, config.max_iter);
+            runs_judged = true;
+            if (std::strcmp(runs->scope, "none") == 0) {
+                const rp::RunsTestFail& hook = rp::runs_test_fail();  // tests only
+                runs->fail = hook.fail;
+                runs->fail_after = hook.after;
+                runs->fail_alloc = hook.alloc;
+                config.runs = runs;
+            }
+        }
         // S1 (round 02, Astra): no repetition on the coarse blocks once the joint factor existed; the memory decline
-        // then discards the attempt and the tier runs once more without S1, from the original data.
+        // then discards the attempt and the tier runs once more without S1, from the original data. Package F (round
+        // 17, finding 3): nor once the runs product was applied, a veto read before anything else.
         auto allow_coarse = [&](const rp::Report& first) {
+            if (runs != nullptr && runs->applied) return false;
             if (!escalation) return true;
             earlier_transient = earlier_transient || s1_transient_of(first);
             return !(first.escalation.built || escalation->status() == rp::escalation::Status::Built);
@@ -1157,6 +1338,10 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
                 outcome->fine_retry_iterations = retry.discarded_iterations;
             }
             observer.reset();
+            // Package F (round 17, finding 3): the repetition on the coarse blocks runs as today, without the runs
+            // (allow_coarse refuses it once a compressed product was applied).
+            config.runs = nullptr;
+            if (runs != nullptr) runs->release();
             // S1: the repetition on the coarse blocks (only when no factor existed) starts with an engine of its own
             // (solve_with_coarse_retry copies the config after this call). Round 03 (Astra): published first; if the
             // engine cannot be created the repetition runs without S1 and the fit writes no cache entry.
@@ -1174,6 +1359,10 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
                 }
             }
         }, allow_coarse);
+        solve_returned = true;
+        // Package F (round 19, finding 6): the record's count of completed iterations is the report's once solve()
+        // has returned (the joint factor's continuation, when S1 took over, runs outside run_group_runs' loop).
+        if (runs != nullptr) runs->last_k = std::max(runs->last_k, report.iterations);
         if (outcome != nullptr) {
             outcome->fine_used = report.apply_parts > 0 ? report.apply_fine_used : 0;
             outcome->fine_parts = report.apply_parts;
@@ -1186,6 +1375,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             outcome->fine_retry_iterations = retry.discarded_iterations;
         }
         if (escalation) escalation->free_factor();  // the factor and its workspace, before the certificate
+        if (runs != nullptr) runs->release();         // package F: the runs and their workspace, likewise
         if (!report.solved) return decline(rp::decline_name(report.decline), -1.0);
         if (stage == 3) return decline("forced", -1.0);
 
@@ -1215,6 +1405,10 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
                                hdfe::detail::ieee_finite(rel);
         if (!certified) return decline("certificate", rel);
         if (!(rel <= accept_trigger)) return decline("trigger", rel);
+        // Package F, tests only (XHDFE_TEST_REDUCED_PCG_RUNS_FAIL=certificate|trigger): the refusals after compressed
+        // products.
+        if (runs != nullptr && runs->applied && runs->fail == rp::RunsFail::Certificate) return decline("certificate", rel);
+        if (runs != nullptr && runs->applied && runs->fail == rp::RunsFail::Trigger) return decline("trigger", rel);
 
         // The attempt's team as it stands at the decision, before the
         // trace-only work below; published last, to the fit through
@@ -1242,6 +1436,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         phases();
         column_lines(trace >= 2 ? &per_column : nullptr);
         joint_lines();
+        runs_line();
         std::ostringstream fields;
         fields.precision(10);
         fields << "status=accepted reason=none iterations=" << report.iterations << " rel=" << rel;
@@ -1259,27 +1454,27 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         record_partitions(true, "none");
         return result;
     } catch (const std::bad_alloc&) {
+        restore_admitted_report();  // package F (round 19, finding 2)
         return decline("memory", -1.0);
     } catch (const std::exception&) {
+        restore_admitted_report();
         return decline("exception", -1.0);
     }
 }
 
-}  // namespace
-
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-std::optional<AbsorptionResult> absorb_reduced_pcg(
+// The tier's attempts of today: S1 where it applies, and its one repetition without S1. Package F: `runs`, when
+// given, is passed to the attempt that may take the runs product (with the static admission's inputs); with it null
+// this is the code of today.
+std::optional<AbsorptionResult> absorb_reduced_pcg_attempts(
     const Eigen::Ref<const Eigen::VectorXd>& y,
     const Eigen::Ref<const Eigen::MatrixXd>& X,
     const std::vector<Eigen::VectorXi>& fes,
     const HdfeOptions& options,
     double accept_trigger,
     ReducedPcgOutcome* outcome,
-    bool allow_joint) {
+    bool allow_joint,
+    rp::RunsState* runs,
+    bool allow_runs) {
     // Iterations of the attempt as its last decline recorded them.
     int declined_iterations = 0;
     try {
@@ -1294,16 +1489,22 @@ std::optional<AbsorptionResult> absorb_reduced_pcg(
             else gate(Feature::Joint, joint, allow_joint ? "stop_rule_or_scope" : "savefe");
         }
         if (!joint)
-            return attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations, false, nullptr);
+            return attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations, false, nullptr,
+                                       true, runs, allow_runs);
         JointAttempt info;
         std::optional<AbsorptionResult> result;
+        // Package G (G3): what the joint attempt accepts in the optimisation log (the sparse index of its codes,
+        // for example) leaves it before the repetition without S1; an attempt that stands keeps it.
+        optimisation::ReplaceableAttempt joint_attempt;
         try {
-            result = attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations, true, &info);
+            result = attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations, true, &info,
+                                         true, runs, allow_runs);
         } catch (...) {
             if (!info.retry) throw;  // the handlers below, as without S1
             info.transient = true;   // the discard was asked for: the repetition still runs
         }
         if (!info.retry) return result;
+        joint_attempt.replace(info.reason != nullptr ? info.reason : "exception", optimisation::FullOperator);
         // Round 03 (Astra): a transient fallback of the discarded attempt's partition (the finer blocks not
         // reserved, or the repetition on the coarse blocks) keeps the fit out of the cache as well.
         const bool fine_transient = outcome != nullptr && (outcome->fine_retry || outcome->fine_alloc_failed);
@@ -1323,13 +1524,87 @@ std::optional<AbsorptionResult> absorb_reduced_pcg(
         auto fallback = attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations,
                                             false, nullptr, /*allow_split=*/false);
         if (fallback && optimisation::current) {
-            (*optimisation::current)[optimisation::Feature::Joint].fallback = optimisation::FullOperator;
+            auto& log = *optimisation::current;
+            log[optimisation::Feature::Joint].fallback = optimisation::FullOperator;
+            // Package F: the runs, where the discarded attempt had not started them: the cells served the fit.
+            if (runs != nullptr && allow_runs && log[optimisation::Feature::Runs].attempts == 0)
+                log[optimisation::Feature::Runs].fallback = optimisation::FullOperator;
         }
         return fallback;
     } catch (const std::bad_alloc&) {
         return decline_last_resort(outcome, "memory", declined_iterations);
     } catch (const std::exception&) {
         return decline_last_resort(outcome, "exception", declined_iterations);
+    }
+}
+
+}  // namespace
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+std::optional<AbsorptionResult> absorb_reduced_pcg(
+    const Eigen::Ref<const Eigen::VectorXd>& y,
+    const Eigen::Ref<const Eigen::MatrixXd>& X,
+    const std::vector<Eigen::VectorXi>& fes,
+    const HdfeOptions& options,
+    double accept_trigger,
+    ReducedPcgOutcome* outcome,
+    bool allow_joint,
+    bool allow_runs) {
+    // Package F, hypothesis 1: switched off for the fit, or kept out by the regressor (which has written why in the
+    // optimisation log): the attempts without the runs, exactly.
+    if (!allow_runs || !reduced_pcg_runs_effective(options))
+        return absorb_reduced_pcg_attempts(y, X, fes, options, accept_trigger, outcome, allow_joint, nullptr, false);
+    // The record of the attempt is owned here, so that it outlives the attempt and any exception inside it. What the
+    // attempt accepts in the optimisation log leaves it if the attempt is repeated without the runs (round 17,
+    // finding 1; package G's class): the withdrawal of S1's attempt, inside, has run by then.
+    rp::RunsState runs;
+    optimisation::ReplaceableAttempt runs_attempt;
+    std::optional<AbsorptionResult> result;
+    bool escaped = false;
+    try {
+        result = absorb_reduced_pcg_attempts(y, X, fes, options, accept_trigger, outcome, allow_joint, &runs, allow_runs);
+    } catch (...) {
+        if (!runs.applied) throw;  // no compressed product: the handlers of today's callers
+        escaped = true;
+    }
+    if (!runs.applied || result) return result;
+    // The attempt applied the runs product and did not end accepted: discarded whole (marked by its own decline, or
+    // here after an exception), its acceptances withdrawn once, the outcome reset in full (keeping runs_transient
+    // to the end), and the tier of today repeated once from the original data, with S1 available and no runs.
+    if (!runs.discarded) {
+        runs.discarded = true;
+        runs.discard_reason = escaped ? "exception" : (outcome != nullptr && outcome->reason[0] != '\0' ? outcome->reason
+                                                                                                        : "declined");
+        runs.discarded_iterations = runs.last_k;
+        // the attempt's own decline did not get to it
+        record_runs(runs, 0, false, runs.discard_reason, optimisation::NoAlternative);
+    }
+    runs.release();
+    runs_attempt.replace(runs.discard_reason, optimisation::Refit);
+    if (outcome != nullptr) {
+        *outcome = ReducedPcgOutcome{};
+        outcome->runs_transient = true;
+    }
+    if (reduced_pcg_trace_level() > 0) {
+        try {
+            std::cerr << "xhdfe reduced_pcg event=runs_retry reason=" << runs.discard_reason
+                      << " discarded_iterations=" << runs.discarded_iterations << " compressed_products="
+                      << runs.compressed_products << '\n';
+        } catch (...) {
+        }
+    }
+    try {
+        auto repeated = absorb_reduced_pcg_attempts(y, X, fes, options, accept_trigger, outcome, allow_joint, nullptr,
+                                                    false);
+        if (outcome != nullptr) outcome->runs_transient = true;
+        return repeated;
+    } catch (...) {
+        if (outcome != nullptr) outcome->runs_transient = true;
+        throw;
     }
 }
 

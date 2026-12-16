@@ -55,9 +55,15 @@ Scenarios (design note section 5 and review round 17):
               writes, and each module reads each file; the two modules reading
               the same file agree byte for byte, as does one module reading
               either file; an absorption-cache read hits and gives the writer's
-              bytes; an FE-structure read hands run_fit the stored
+              bytes (across versions only when the two records carry the same key
+              words: since package C the key holds the XHDFE_ environment of a
+              fit without RuntimeControls; otherwise the two records must agree
+              outside the key words and the digest); an FE-structure read hands run_fit the stored
               first-appearance codes instead of the raw ids, so it may differ
-              from the fresh fit in rounding in both modules alike (reported)
+              from the fresh fit in rounding in both modules alike (reported);
+              since package E (volta 2) the module under test writes the v3
+              FE-structure record and reads v2 and v3, and a frozen module that
+              writes v2 misses the v3 record (its fit without the cache)
   large       (--large) a compact id with 60 M levels (above the 50 M cap)
 """
 from __future__ import annotations
@@ -107,6 +113,9 @@ DIAGNOSTICS = ("reduced_pcg_status_", "reduced_pcg_reason_", "reduced_pcg_discar
 PRECODED_SAME = ("coef_", "covariance_", "residuals_", "rss_", "df_a_", "df_a_exact_",
                  "df_resid_", "fe_num_levels_", "fe_redundant_", "num_iterations_",
                  "absorption_method_used", "sample_index_", "nobs_", "num_singletons_")
+# Package D (D1): what a structure-cache hit must leave exactly as the fresh fit.
+D1_SAME = PRECODED_SAME + ("stderr_", "fe_effects_", "converged_", "precision_certified_",
+                           "abs_residual_rel_", "num_singletons_effective_")
 INT32_MIN = -(2 ** 31)
 
 
@@ -737,6 +746,15 @@ def parent(args) -> int:
                 wn = cache_leg(args.module, "new", f"{kind}:write:{kind}_n.cache")
                 same(wn, wb, f"cache/{kind}: the two writers")
                 writer = {"b": wb, "n": wn}
+                # Package C (C3, 14dec2026): the key of a fit without RuntimeControls mixes in the XHDFE_
+                # environment it reads; a frozen module without that summary writes other key words (bytes
+                # 32-63) whenever the summary is not empty, and then neither module may hit the other's entry
+                # (package D: a hit there fails); each still hits its own, and every read gives the writer's
+                # bytes (same() below). Package D excludes XHDFE_REDUCED_PCG_CHAT_STOP (the D10 tag), the
+                # only such variable set here: the summary is empty and the key words agree.
+                written = [out / f"{kind}_{src}.cache" for src in ("b", "n")]
+                keys_agree = kind != "abs" or not all(p.exists() for p in written) or \
+                    written[0].read_bytes()[32:64] == written[1].read_bytes()[32:64]
                 reads = {}
                 for who, reader in (("new", args.module), ("base", args.frozen_module)):
                     for src in ("b", "n"):
@@ -744,22 +762,56 @@ def parent(args) -> int:
                         r = reads[who, src] = cache_leg(reader, who, f"{kind}:read:{name}")
                         if kind == "abs":
                             same(r, writer[src], f"cache/abs: {who} reads {name}")
-                            if not any("cache_hit=1" in l for l in r.get("lines", [])):
-                                fail(f"cache/abs: {who} did not hit {name}")
-                        elif lines_of(wn, "singleton_lite") and lines_of(r, "singleton_lite"):
-                            # A hit skips the singleton scan (hr:15070).
-                            fail(f"cache/fe: {who} scanned for singletons reading {name} (no hit)")
+                            own = (who == "new") == (src == "n")
+                            hit = any("cache_hit=1" in l for l in r.get("lines", []))
+                            if own or keys_agree:
+                                if not hit:
+                                    fail(f"cache/abs: {who} did not hit {name}")
+                            elif hit:
+                                # Package D (round 07, 14dec2026): different key words must give a miss.
+                                fail(f"cache/abs: {who} hit {name} although the key words differ")
+                            else:
+                                print(f"INFO cache/abs: {who} reading {name}: no hit, the key words differ "
+                                      f"(the XHDFE_ environment in the key)", flush=True)
+                        else:
+                            # A hit skips the singleton scan (hr:15070). Package E (volta 2, 15dec2026): the
+                            # module under test writes the v3 record and reads v2 and v3; a frozen module that
+                            # writes another format reads only its own, so its read of the new module's file is a
+                            # miss (its fit without the cache, which same() below compares), and must be one.
+                            readable = who == "new" or ((out / name).exists() and written[0].exists() and
+                                                        (out / name).read_bytes()[:32] == written[0].read_bytes()[:32])
+                            scanned = bool(lines_of(wn, "singleton_lite") and lines_of(r, "singleton_lite"))
+                            if readable and scanned:
+                                fail(f"cache/fe: {who} scanned for singletons reading {name} (no hit)")
+                            elif not readable and lines_of(wn, "singleton_lite") and not scanned:
+                                fail(f"cache/fe: {who} hit {name}, a record of a format it does not write")
+                            elif not readable:
+                                print(f"INFO cache/fe: {who} reading {name}: no hit, a record format it does not "
+                                      f"read ({(out / name).read_bytes()[:27].decode(errors='replace')})", flush=True)
                 # The read path itself across versions: both modules reading one file,
                 # and one module reading either (byte-identical) file.
                 for src in ("b", "n"):
-                    same(reads["new", src], reads["base", src],
-                         f"cache/{kind}: new and base read {kind}_{src}.cache")
+                    if kind == "fe":
+                        # Package D (D1, 14dec2026): an FE-structure hit hands the fit the original
+                        # identifiers, so the new module's read is its fresh fit, bit for bit, in
+                        # every result and route field (thread counts aside: the hit skips the
+                        # singleton scan's team); the frozen module's read still uses the stored
+                        # first-appearance codes and can differ from its fresh fit in rounding
+                        # (reported below), so the two modules' reads are not compared.
+                        r = reads["new", src]
+                        diff = sorted(k for k in D1_SAME if r["public"].get(k) != wn["public"].get(k))
+                        if diff or r.get("diagnostics") != wn.get("diagnostics"):
+                            fail(f"cache/fe: new reading fe_{src}.cache differs from its fresh fit in "
+                                 f"{diff or 'the tier diagnostics'}")
+                    else:
+                        same(reads["new", src], reads["base", src],
+                             f"cache/{kind}: new and base read {kind}_{src}.cache")
                 for who in ("new", "base"):
                     same(reads[who, "b"], reads[who, "n"], f"cache/{kind}: {who} reads either file")
                 if kind == "fe":
-                    # An FE-structure read hands run_fit the stored first-appearance codes
-                    # instead of the raw ids (hr:15077), so it may differ from the fresh
-                    # fit in rounding; reported, in both modules alike (checked above).
+                    # Before package D an FE-structure read handed run_fit the stored
+                    # first-appearance codes instead of the raw ids, so it could differ from
+                    # the fresh fit in rounding; the frozen module still does (reported).
                     if not lines_of(wn, "singleton_lite"):
                         fail("cache/fe: the new writer printed no singleton_lite line, "
                              "so a hit is not observable")
@@ -775,6 +827,11 @@ def parent(args) -> int:
                     print(f"INFO cache/{kind}: written files "
                           f"{'identical' if fb.read_bytes() == fn.read_bytes() else 'differ'}",
                           flush=True)
+                    # Package C (C3): when the key words differ, the records must not differ elsewhere
+                    # (outside the key words and the digest, the last 32 bytes).
+                    b, n = fb.read_bytes(), fn.read_bytes()
+                    if kind == "abs" and not keys_agree and b[:32] + b[64:-32] != n[:32] + n[64:-32]:
+                        fail("cache/abs: the written records differ outside the key words and the digest")
 
         if args.large:
             three("large")

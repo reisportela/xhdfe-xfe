@@ -1,4 +1,4 @@
-*! version 2.42.0 13dec2026
+*! version 2.43.0 17dec2026
 program define xhdfe_rgpu, eclass
     version 16.0
     quietly timer list
@@ -260,7 +260,7 @@ program define _xhdfe_rgpu_fit, eclass
     ereturn local cmd xhdfe
     if (`automatic') ereturn local cmdline `"`rgpu_cmdline'"'
     else ereturn local cmdline `"xhdfe `rgpu_cmdline'"'
-    ereturn local title "HDFE Linear regression (resident CUDA)"
+    ereturn local title "HDFE Linear regression"
     ereturn local depvar `depvar'
     ereturn local indepvars `indepvars'
     ereturn local absorb `absorb'
@@ -329,7 +329,6 @@ program define _xhdfe_rgpu_fit, eclass
     }
     if (`automatic') {
         ereturn local upload_route resident
-        ereturn local title "HDFE Linear regression"
         ereturn local predict xhdfe_p
         ereturn local estat_cmd xhdfe_estat
         ereturn local footnote xhdfe__footnote

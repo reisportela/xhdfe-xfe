@@ -246,7 +246,7 @@ program define qd_dump
     capture quietly count if e(sample)
     display "QD_ESAMPLE " _rc " " r(N)
     display "QD_END `tag'"
-    if (inlist(e(opt_diag_version), 1, 2)) mata: qd_optimisation("`tag'")
+    if (inlist(e(opt_diag_version), 1, 2, 3)) mata: qd_optimisation("`tag'")
 end
 
 program define qd_control

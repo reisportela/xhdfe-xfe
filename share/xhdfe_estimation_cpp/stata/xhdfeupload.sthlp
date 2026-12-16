@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 2.42.0 13dec2026}{...}
+{* *! version 2.43.0 17dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {title:xhdfeupload}
 
@@ -36,7 +36,10 @@ to use the new state on the GPU. With a compatible CUDA environment,
 
 {p 4 4 2}
 The resident build requires Stata 16 or later on Linux x86-64, an SM90 CUDA device, Stata's Python
-integration, NumPy, CuPy and the packaged CUDA libraries. Without this
+integration, NumPy, CuPy with its CUDA libraries, and the SM90 absorption library
+{cmd:xhdfe_rgpu_absorb_sm90_v2.so} beside {cmd:xhdfeupload.ado}. The public release supplies the source of
+that library, not the binary: build it from the source archive with
+{cmd:stata/tools/build-rgpu-absorb.sh}. Without this
 environment, {cmd:xhdfeupload} reports CPU and the same do-file continues with
 ordinary {cmd:xhdfe} fits. A capture
 failure returns an error and preserves any previous snapshot. Both snapshots
@@ -109,4 +112,4 @@ environment checks precede these measurements. The byte counts refer to the
 copied columns. An unavailable attempt reports {cmd:r(gpu_ready)=0}, zero
 captured rows and bytes, and an availability reason in {cmd:r(reason)}.
 If {cmd:r(active)=1} after that attempt, {cmd:xhdfeupload, status} shows the
-earlier snapshot.
+earlier snapshot.{p_end}

@@ -54,7 +54,9 @@ run_leg routed
 run_leg cpu
 run_leg env XHDFE_GPU_BACKEND=cuda
 run_leg boundaries
-run_leg session XHDFE_GPU_BACKEND=cuda
+# Package T (16dec2026): the session leg asks for the device in the session list (gpu_backend(cuda)); the env leg,
+# about compatibility(environment), still asks through XHDFE_GPU_BACKEND.
+run_leg session
 run_leg switch0
 run_leg reghdfe
 run_leg gelbach

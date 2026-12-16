@@ -10,7 +10,8 @@
 * xfepout on the requested backend with a numerical comparison of its partialled-out variables and two
 * expected precision refusals on each backend), env (the request by
 * XHDFE_GPU_BACKEND alone: xhdfe, xfepout, an instrumented fit with first stages), boundaries (absorb(a a) on the device, absorb(a a2) routed, one
-* effect, xhdfe-fast, group() with individual() on the device), session (the request by the environment:
+* effect, xhdfe-fast, group() with individual() on the device), session (the request by the session list,
+* gpu_backend(cuda) in $XHDFE_OPTSETTINGS, since package T; before, by the environment:
 * routed and device fits alternating, then a routed fit refused inside the CPU path by maxiter() and a device fit after
 * it), switch0 (weightedcpuroute(off): the device route), reghdfe (routed fits against reghdfe at
 * tolerance(1e-12): coefficients 1e-8 max(1,|b|), standard errors 1e-7 relative; skipped with a line when reghdfe is
@@ -194,13 +195,18 @@ if inlist("`kind'", "routed", "cpu") {
         gpubackend(`be') numthreads(8))
 }
 if "`kind'" == "env" {
+    * Package H (15dec2026): xhdfe reads XHDFE_GPU_BACKEND only in its compatibility mode, which this session list
+    * asks for in every fit; xfepout only with compatibility(environment). The request still comes from the variable
+    * alone, and each fit checks the route it took.
+    global XHDFE_OPTSETTINGS "compatibility(environment)"
     use "`D'/cov240k.dta", clear
     cwr_fit, name(env_aw3) legdir("`L'") expect(routed) cmd(xhdfe y `X' [aw=w_aw], absorb(fe1 fe2 fe3) ///
         vce(cluster fe1) numthreads(8))
     cwr_fit, name(env_none3) legdir("`L'") expect(device) cmd(xhdfe y `X', absorb(fe1 fe2 fe3) vce(cluster fe1) ///
         numthreads(8))
+    * The environment acts on xfepout only on request (15dec2026).
     cwr_fit, name(env_xfe_aw23) legdir("`L'") expect(device_env) cmd(xfepout y `X' [aw=w_aw], absorb(fe2 fe3) ///
-        numthreads(8) generate(q_))
+        numthreads(8) generate(q_) compatibility(environment))
     cwr_fit, name(env_iv) legdir("`L'") expect(routed) cmd(xhdfe y `X' [aw=w_aw], absorb(fe1 fe2 fe3) ///
         vce(cluster fe1) endogenous(x2) instruments(z) first numthreads(8))
     capture confirm matrix e(first_gpu_used)
@@ -233,6 +239,10 @@ if "`kind'" == "boundaries" {
         individual(ind) gpubackend(cuda) numthreads(8) weightedcpuroute(on))
 }
 if "`kind'" == "session" {
+    * Package T (16dec2026): the request for the device comes from the session list (gpu_backend(cuda) in
+    * $XHDFE_OPTSETTINGS, every fit of the leg), not from the process environment, which xhdfe reads only in
+    * compatibility(environment) (the env leg is about that mode).
+    global XHDFE_OPTSETTINGS "gpu_backend(cuda)"
     use "`D'/cov240k.dta", clear
     cwr_fit, name(s_default) legdir("`L'") expect(device) cmd(xhdfe y `X' [aw=w_aw], absorb(fe1 fe2 fe3) ///
         vce(cluster fe1) numthreads(8))

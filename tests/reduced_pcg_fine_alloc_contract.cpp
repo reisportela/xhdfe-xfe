@@ -52,7 +52,8 @@
 //
 // Build (one command line, from the repository root; no Eigen needed):
 //   c++ -std=gnu++17 -O2 -march=native -fopenmp -I src
-//       tests/reduced_pcg_fine_alloc_contract.cpp src/reduced_schur_joint.cpp -o reduced_pcg_fine_alloc_contract
+//       tests/reduced_pcg_fine_alloc_contract.cpp src/reduced_schur_joint.cpp src/reduced_schur_runs.cpp
+//       -o reduced_pcg_fine_alloc_contract
 // Prints FINE_ALLOC_PASS, or FINE_ALLOC_FAIL with the failed checks.
 
 #include "reduced_schur_pcg.hpp"

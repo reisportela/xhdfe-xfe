@@ -37,6 +37,7 @@
 #include "fe_absorption_cuda.hpp"
 #include "fit_optimisation_log.hpp"
 #include "network_device.hpp"
+#include "reduced_schur_pcg_entry.hpp"
 #include "xhdfe_stata_buildinfo.hpp"
 #include "xhdfe_wide_id_rank.hpp"
 
@@ -500,6 +501,11 @@ AbsorptionMethod parse_absorption_method(const std::string& raw) {
     }
     if (name == "jacobi") {
         return AbsorptionMethod::Jacobi;
+    }
+    // Package B (14dec2026): the names Python and R accept. Eligibility is the
+    // engine's (require_explicit_schwarz_eligible): a Schwarz transform or an error.
+    if (name == "schwarz" || name == "pcg" || name == "schwarz-pcg") {
+        return AbsorptionMethod::Schwarz;
     }
     if (name == "lsmr" || name == "plain-lsmr" || name == "plain_lsmr") {
         return AbsorptionMethod::Lsmr;
@@ -2144,9 +2150,11 @@ void save_optimisation_log(const std::optional<std::string>& name,
         else data << '.';
     };
     if (log.tuning_failed) throw_with_prefix("xhdfe plugin: ", "optimisation diagnostics allocation failed");
-    constexpr std::size_t legacy_rows = static_cast<std::size_t>(OptFeature::JointCuda);
-    static_assert(legacy_rows == 85 && opt::FitLog::size == legacy_rows + 1);
-    const std::size_t rows = schema == 2 ? opt::FitLog::size : legacy_rows;
+    // Each schema appends a row to the one before it (2: JointCuda, 3: Runs), so that an ado reads the rows it knows.
+    constexpr std::size_t schema_rows[] = {static_cast<std::size_t>(OptFeature::JointCuda),
+                                           static_cast<std::size_t>(OptFeature::Runs), opt::FitLog::size};
+    static_assert(schema_rows[0] == 85 && schema_rows[1] == 86 && schema_rows[2] == 87);
+    const std::size_t rows = schema_rows[schema - 1];
     data << schema << ' ' << rows;
     for (std::size_t i = 0; i < rows; ++i) {
         const auto& row = log.rows[i];
@@ -2228,6 +2236,34 @@ struct SlopeSolverOutputs {
         maybe_save_scalar(trigger_phase, static_cast<double>(result.trigger_phase));
         maybe_save_scalar(trigger_iter, static_cast<double>(result.trigger_iter));
         maybe_save_scalar(trigger_phase_iter, static_cast<double>(result.trigger_phase_iter));
+    }
+};
+
+// Package G (G4, 15dec2026): one scalar for each optional file the fit can write,
+// set to 1 when the caller asked for the file (mode write, or a path given) and it
+// could not be written; else the scalar keeps the caller's value. The fit is as it
+// would be: nothing here throws, and a scalar that cannot be saved is left as it is.
+struct OptionalWriteOutputs {
+    std::optional<std::string> structure, absorption, profile;
+
+    explicit OptionalWriteOutputs(const ParsedArgs& args)
+        : structure(args.get_optional("s_write_failed_structure")),
+          absorption(args.get_optional("s_write_failed_absorption")),
+          profile(args.get_optional("s_write_failed_profile")) {}
+
+    void save(const HdfeRegressorV11& reg) const noexcept {
+        using hdfe::v11::OptionalFile;
+        save_one(structure, reg.optional_file_write(OptionalFile::FeStructureCache));
+        save_one(absorption, reg.optional_file_write(OptionalFile::AbsorptionCache));
+        save_one(profile, reg.optional_file_write(OptionalFile::MobilityProfile));
+    }
+
+private:
+    static void save_one(const std::optional<std::string>& name,
+                         const hdfe::v11::OptionalFileWrite& write) noexcept {
+        if (name && !name->empty() && write.requested && write.failed) {
+            (void)SF_scal_save(const_cast<char*>(name->c_str()), 1.0);
+        }
     }
 };
 
@@ -3665,15 +3701,41 @@ STDLL stata_call(int argc, char* argv[]) {
                 const auto joint_rc = SF_macro_save(const_cast<char*>("_xhdfe_buildinfo_joint_cuda"),
                                                    const_cast<char*>("2"));
                 if (joint_rc != 0) return joint_rc;
+                const auto schema_rc = SF_macro_save(const_cast<char*>("_xhdfe_buildinfo_opt_schema"),
+                                                    const_cast<char*>("3"));
+                if (schema_rc != 0) return schema_rc;
+                // Package I (2.43.0): the capability xhdfeakm, xhdfeconnected and xhdfegelbach check before a call:
+                // the three tasks below read runtime_environment (their compatibility() option).
+                const auto aux_rc = SF_macro_save(const_cast<char*>("_xhdfe_buildinfo_aux_compat"),
+                                                 const_cast<char*>("1"));
+                if (aux_rc != 0) return aux_rc;
                 return xhdfe_stata::save_buildinfo("xhdfe");
             }
-            if (*task == "akm_kss") {
-                return run_akm_kss(args);
-            }
-            if (*task == "akm_leave_out_set") {
-                return run_akm_leave_out_set(args);
-            }
-            if (*task == "gelbach") {
+            if (*task == "akm_kss" || *task == "akm_leave_out_set" || *task == "gelbach") {
+                // runtime_environment=0, compatibility(stata) (the ados' default from 2.43.0): RuntimeControls of this
+                // call without choices, without the process environment and not keyed, as xfepout's default. Every
+                // setting the task reads takes its built-in value: the ten XHDFE_AKM_*/XHDFE_GELBACH_* switches of
+                // src/akm_kss.cpp and the engine's settings of the fits inside the task, whose worker teams borrow
+                // the controls. Nothing is written into the environment.
+                // runtime_environment=1, compatibility(environment), or the argument absent (an ado of an earlier
+                // version): no controls, the path of 2.42.0 unchanged: the task reads the XHDFE_* variables of the
+                // process.
+                bool runtime_environment = true;
+                if (auto val = args.get_optional("runtime_environment")) {
+                    runtime_environment = parse_bool(*val, "runtime_environment");
+                }
+                std::optional<hdfe::detail::RuntimeControls> runtime_controls;
+                std::optional<hdfe::detail::ScopedAuditEnvironment> runtime_scope;
+                if (!runtime_environment) {
+                    runtime_controls.emplace(hdfe::detail::RuntimeControls::Values{}, false, nullptr, false);
+                    runtime_scope.emplace(*runtime_controls);
+                }
+                if (*task == "akm_kss") {
+                    return run_akm_kss(args);
+                }
+                if (*task == "akm_leave_out_set") {
+                    return run_akm_leave_out_set(args);
+                }
                 return run_gelbach(args);
             }
             throw_with_prefix("xhdfe plugin: ", "unknown task: " + *task);
@@ -3695,14 +3757,14 @@ STDLL stata_call(int argc, char* argv[]) {
         if (m_optimisation && !m_optimisation->empty()) optimisation_log.emplace();
         opt::Scope optimisation_scope(optimisation_log ? &*optimisation_log : nullptr);
         const auto diagnostics_schema = args.get_optional("opt_diagnostics_schema");
-        if (diagnostics_schema && *diagnostics_schema != "2") {
+        if (diagnostics_schema && *diagnostics_schema != "2" && *diagnostics_schema != "3") {
             throw_with_prefix("xhdfe plugin: ", "unsupported optimisation diagnostics schema");
         }
-        const int report_schema = diagnostics_schema ? 2 : 1;
+        const int report_schema = !diagnostics_schema ? 1 : *diagnostics_schema == "3" ? 3 : 2;
         constexpr char joint_cuda_name[] = "XHDFE_REDUCED_PCG_JOINT_CUDA";
         const auto* joint_cuda_setting = runtime_controls ? runtime_controls->find(joint_cuda_name) : nullptr;
         if (joint_cuda_setting) {
-            if (report_schema != 2 || joint_cuda_setting->origin == hdfe::detail::RuntimeOrigin::Environment) {
+            if (report_schema < 2 || joint_cuda_setting->origin == hdfe::detail::RuntimeOrigin::Environment) {
                 throw_with_prefix("xhdfe plugin: ", "reduced_pcg_joint_cuda requires fit or session optsettings()");
             }
             if (joint_cuda_setting->value != "0" && joint_cuda_setting->value != "1") {
@@ -3710,7 +3772,7 @@ STDLL stata_call(int argc, char* argv[]) {
             }
         }
         const bool joint_cuda_requested = joint_cuda_setting && joint_cuda_setting->value == "1";
-        if (report_schema == 2) {
+        if (report_schema >= 2) {
             opt::configure(OptFeature::JointCuda, joint_cuda_requested,
                            opt::setting_source(joint_cuda_name, opt::Builtin));
             if (!joint_cuda_requested) opt::off(OptFeature::JointCuda);
@@ -3816,6 +3878,28 @@ STDLL stata_call(int argc, char* argv[]) {
                 throw_with_prefix("xhdfe plugin: ", "reduced_pcg_split must be on or off");
             }
         }
+        // The product through the runs of consecutive periods in the CPU tier for this fit
+        // (15dec2026): the ado passes reduced_pcg_runs when reducedpcgruns() or the Stata global
+        // XHDFE_REDUCED_PCG_RUNS decided; otherwise optsettings(reduced_pcg_runs()) of the fit or
+        // the session, else the built-in value (on). No environment variable takes part.
+        constexpr char runs_name[] = "XHDFE_REDUCED_PCG_RUNS";
+        const auto* runs_setting = runtime_controls ? runtime_controls->find(runs_name) : nullptr;
+        auto runs_source = opt::Builtin;
+        if (auto val = args.get_optional("reduced_pcg_runs")) {
+            if (*val == "on") {
+                opts.reduced_pcg_runs = hdfe::ReducedPcgRequest::On;
+            } else if (*val == "off") {
+                opts.reduced_pcg_runs = hdfe::ReducedPcgRequest::Off;
+            } else {
+                throw_with_prefix("xhdfe plugin: ", "reduced_pcg_runs must be on or off");
+            }
+            runs_source = opt::Option;
+        } else if (runs_setting && runs_setting->origin != hdfe::detail::RuntimeOrigin::Environment) {
+            opts.reduced_pcg_runs = runs_setting->value == "1" ? hdfe::ReducedPcgRequest::On
+                                                               : hdfe::ReducedPcgRequest::Off;
+            runs_source = opt::setting_source(runs_name, opt::Builtin);
+        }
+        const bool runs_on = hdfe::detail::reduced_pcg_runs_effective(opts);
 
         // 2.37.1: the device PCG controller of the CUDA tier and the tiled normal equations for
         // this fit; the ado passes reduced_pcg_device / tiled_normal only when reducedpcgdevice() /
@@ -3885,6 +3969,8 @@ STDLL stata_call(int argc, char* argv[]) {
         configure_fit_switch(OptFeature::CudaReduced, opts.reduced_pcg_cuda);
         configure_fit_switch(OptFeature::Joint, opts.reduced_pcg_joint);
         configure_fit_switch(OptFeature::Split, opts.reduced_pcg_split);
+        opt::configure(OptFeature::Runs, runs_on, runs_source);
+        if (!runs_on) opt::off(OptFeature::Runs);
         configure_fit_switch(OptFeature::Device, opts.reduced_pcg_device);
         configure_fit_switch(OptFeature::Tiled, opts.tiled_normal);
         configure_fit_switch(OptFeature::SlopeCg, opts.cuda_slope_cg_accept);
@@ -4719,6 +4805,7 @@ STDLL stata_call(int argc, char* argv[]) {
             args.get_optional("s_reduced_pcg_discarded_iterations");
         const FineReadResults fine_read_results(args);
         const SlopeSolverOutputs slope_outputs(args);
+        const OptionalWriteOutputs write_outputs(args);  // package G (G4)
         const std::optional<std::string> s_num_clusters = args.get_optional("s_num_clusters");
         const std::optional<std::string> s_cluster_scale = args.get_optional("s_cluster_scale");
         const std::optional<std::string> s_vcv_psd_fixed = args.get_optional("s_vcv_psd_fixed");
@@ -4843,10 +4930,17 @@ STDLL stata_call(int argc, char* argv[]) {
                 tail.effective = reg.cuda_tail_code();
                 if (reg.cuda_tail_code() == 1 && tail.rejected) tail.fallback = opt::Cuda;
             }
-            if (log[OptFeature::Reduced].rejected && !log[OptFeature::Reduced].used) {
+            // Package D (round 10): a tier attempt that an N1 restart replaced keeps the
+            // engine's replacement (Refit); only that reason, every other fit as before.
+            const auto restart_withdrawn = [](const opt::Row& row) {
+                return std::strcmp(row.detail, "fit_postcondition_restart") == 0;
+            };
+            if (log[OptFeature::Reduced].rejected && !log[OptFeature::Reduced].used &&
+                !restart_withdrawn(log[OptFeature::Reduced])) {
                 log[OptFeature::Reduced].fallback = reg.gpu_used() ? opt::Cuda : opt::Baseline;
             }
-            if (log[OptFeature::CudaReduced].rejected && !log[OptFeature::CudaReduced].used) {
+            if (log[OptFeature::CudaReduced].rejected && !log[OptFeature::CudaReduced].used &&
+                !restart_withdrawn(log[OptFeature::CudaReduced])) {
                 log[OptFeature::CudaReduced].fallback = reg.gpu_used() ? opt::Cuda : opt::Cpu;
             }
 
@@ -4882,7 +4976,10 @@ STDLL stata_call(int argc, char* argv[]) {
                           ninst > 0 ? "iv" : nslope > 0 ? "slopes" :
                           has_weight ? "weights" : opts.retain_fixed_effects ? "savefe" : "mode_or_scope");
             }
-            if (report_schema == 2) {
+            if (runs_on && log[OptFeature::Runs].reason == opt::NotEvaluated) {
+                opt::gate(OptFeature::Runs, false, group_mode ? "group" : "tier_scope", opt::Baseline);
+            }
+            if (report_schema >= 2) {
                 auto& joint = log[OptFeature::JointCuda];
                 if (joint_cuda_requested && joint.eligible < 0 && joint.attempts == 0) {
                     opt::gate(OptFeature::JointCuda, false, has_weight ? "weights" :
@@ -5115,6 +5212,7 @@ STDLL stata_call(int argc, char* argv[]) {
                                        s_reduced_pcg_discarded_iterations, reg);
                 maybe_save_fine_and_read(fine_read_results, reg, parallel_read);
                 slope_outputs.save(reg);
+                write_outputs.save(reg);
                 publish_optimisation();
                 maybe_save_scalar(s_num_clusters, static_cast<double>(r.num_clusters));
                 maybe_save_scalar(s_cluster_scale, r.cluster_scale);
@@ -5274,6 +5372,7 @@ STDLL stata_call(int argc, char* argv[]) {
                                    s_reduced_pcg_discarded_iterations, reg);
             maybe_save_fine_and_read(fine_read_results, reg, parallel_read);
             slope_outputs.save(reg);
+            write_outputs.save(reg);
             publish_optimisation();
             maybe_save_scalar(s_num_clusters, static_cast<double>(r.num_clusters));
             maybe_save_scalar(s_cluster_scale, r.cluster_scale);
@@ -5396,6 +5495,7 @@ STDLL stata_call(int argc, char* argv[]) {
                                s_reduced_pcg_discarded_iterations, reg);
         maybe_save_fine_and_read(fine_read_results, reg, parallel_read);
         slope_outputs.save(reg);
+        write_outputs.save(reg);
         publish_optimisation();
         maybe_save_scalar(s_num_clusters, static_cast<double>(r.num_clusters));
         maybe_save_scalar(s_cluster_scale, r.cluster_scale);

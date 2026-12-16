@@ -1,5 +1,34 @@
 # OpenMP release checklist
 
+## 2.43.0.20261217 gates
+
+The checks below distinguish the Linux development build from the portable
+artifacts built by the release workflow. Record the workflow runs and the
+digests of the distributed binaries when closing the release.
+
+- [ ] Local Linux Stata/MP exercised both versioned plugins with two active
+  workers on CPU and verified device use on H100. The regression and
+  partial-out results matched an analytical panel of 1,048,576 observations.
+- [ ] The local Python and R CPU and CUDA builds passed the shared
+  analytical checks. The version update retained their native libraries.
+  The updated Python package and both installed R packages report 2.43.0.20261217.
+- [ ] Both plugins compiled without OpenMP, the configuration of the macOS
+  serial controls, before the preflight tag.
+- [ ] Confirm the portable Linux CPU and CUDA pairs, Windows loading and
+  worker checks, and native macOS OpenMP worker and serial controls for
+  arm64 and x86_64 on the exact release artifacts.
+- [ ] Verify the Python and R package receipts, runtime libraries, source
+  archives, Stata descriptors and installer files against the draft.
+- [ ] Exercise the draft Linux plugins in licensed Stata/MP on CPU and H100.
+  Check numerical agreement, workers, device use and version identity.
+- [ ] After publication, compare asset digests and the installed files from
+  the public Stata site with the validated draft.
+
+Licensed Stata/MP checks on Windows and macOS remain **NOT_RUN** unless
+separately recorded. The native plugin-interface probes run independently.
+
+[Validation and scope](../docs/releases/VALIDATION_2.43.0.20261217.md)
+
 ## 2.42.0.20261213 gates
 
 The checks below distinguish the Linux development build from the portable

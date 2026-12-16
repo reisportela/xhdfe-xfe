@@ -139,6 +139,8 @@ inline const char* decline_name(Decline decline) noexcept {
 // S1 (perf/joint-factor-20261130): the joint factor of the reduced system;
 // declared below, implemented in reduced_schur_escalation.cpp (the engine of P2a).
 class Escalation;
+// Package F, hypothesis 1: the record of an attempt with the runs product (reduced_schur_runs.hpp).
+struct RunsState;
 
 // Parallel-work observer, as three callbacks.
 struct Hooks {
@@ -240,6 +242,11 @@ struct Config {
     bool test_joint_count_fail = false;
     bool split_short = false;           // experimental short-effect product for the Jacobi recurrence
     bool test_fail_split_alloc = false; // tests only: fail a reservation after building the paired geometry
+    // Package F, hypothesis 1 (reduced_schur_runs.hpp): set only by the CPU adapter, with `escalation`, where the
+    // fit's switch (HdfeOptions::reduced_pcg_runs) and the static admission allow it; then solve() takes
+    // run_group_runs, which may apply the search product through the employment runs after the joint factor's probe
+    // closed with "budget". Null is the recurrence without them. The CUDA tier never reads it.
+    RunsState* runs = nullptr;
 };
 
 struct Problem {
@@ -296,6 +303,27 @@ constexpr int kVerdictRecords = 72;  // (ceiling 8 + the hand-off) x 8 lanes
 
 // S1: what the probe and the joint factor did in one attempt (the CPU recurrence writes it;
 // inert elsewhere).
+// Package E (E1, 15dec2026): the joint factor's transpose (level -> operator segments) on the fit's team, as the
+// build of the attempt ran it. The intervals of [0, L_op) that ran (0: in series); the parts the rule gives; the two
+// limits, the method's (du / m: the counters, one per interval and level, never exceed the output) and the room's
+// (the counters' bytes the room admits); why the intervals are what they are ("rule", "method" or "room"), or why the
+// transpose ran in series ("switch", "team", "shape", "nested", "alloc", or the limit that left fewer than two
+// intervals); the largest team its regions formed; the workers that ran an interval with entries in the regions of
+// the intervals (the counts and the filling) and those that ran a block of levels in the region of the cursors; the
+// bytes reserved (counters, bounds and the workers' slots). Kept in the attempt's report (EscalationReport), never in
+// the escalation's object, whose size the CUDA controller debits at its admission. The trace (level 2) prints it.
+struct TransposeReport {
+    int parts = 0;
+    long long rule = 0;
+    long long method_cap = 0;
+    long long room_cap = 0;
+    const char* limit = "not_run";
+    int team = 0;
+    int interval_workers = 0;
+    int block_workers = 0;
+    std::size_t bytes = 0;
+};
+
 struct EscalationReport {
     // The probe (first group only; at most one decision per attempt).
     int probe_iteration = -1;            // k of the decision (-1: no probe was read)
@@ -335,6 +363,7 @@ struct EscalationReport {
     int records_dropped = 0;
     std::vector<JointColumn> columns;    // per column of the fit, once a group handed off (trace only)
     bool columns_lost = false;           // they could not be reserved (trace only)
+    TransposeReport transpose;           // package E (E1): the build's transpose (trace only)
 };
 
 enum SplitReason : int {
@@ -2563,6 +2592,7 @@ struct EscalationRequest {
     bool guard = true;                // false: the work admission is not applied (diagnostics only)
     int steps_left = 0;               // max_iter - k at the hand-off
     std::size_t recurrence_bytes = 0; // what the restarted recurrence allocates beside the factor
+    TransposeReport* transpose = nullptr;  // package E (E1): where the build reports its transpose (trace)
 };
 
 class Escalation {
@@ -3183,16 +3213,23 @@ inline Report solve(const Problem& p, const Config& cfg) {
             const int col0 = group * per_group;
             const int width = std::min(per_group, p.cols - col0);
             Decline d = Decline::None;
-            if (cfg.escalation != nullptr) {
-                if (cfg.test_joint_memory_after_build && group > 0 && rep.escalation.built) throw std::bad_alloc();
-                d = internal::run_group_joint_dispatch(lanes, p, cfg, g, team, work, col0, width, rep);
-            } else {
-                switch (lanes) {
-                    case 1: d = internal::run_group<1>(p, cfg, g, team, work, col0, width, rep); break;
-                    case 2: d = internal::run_group<2>(p, cfg, g, team, work, col0, width, rep); break;
-                    case 4: d = internal::run_group<4>(p, cfg, g, team, work, col0, width, rep); break;
-                    default: d = internal::run_group<8>(p, cfg, g, team, work, col0, width, rep); break;
+            try {
+                if (cfg.escalation != nullptr) {
+                    if (cfg.test_joint_memory_after_build && group > 0 && rep.escalation.built) throw std::bad_alloc();
+                    d = internal::run_group_joint_dispatch(lanes, p, cfg, g, team, work, col0, width, rep);
+                } else {
+                    switch (lanes) {
+                        case 1: d = internal::run_group<1>(p, cfg, g, team, work, col0, width, rep); break;
+                        case 2: d = internal::run_group<2>(p, cfg, g, team, work, col0, width, rep); break;
+                        case 4: d = internal::run_group<4>(p, cfg, g, team, work, col0, width, rep); break;
+                        default: d = internal::run_group<8>(p, cfg, g, team, work, col0, width, rep); break;
+                    }
                 }
+            } catch (const std::bad_alloc&) {
+                // The report of the memory decline below keeps the passes made, as any other decline's does (round
+                // 22 of the Astra, finding 2: the optimisation log lost the finer blocks' and the companion's attempts).
+                rep.hinted_applies = work.hinted_applies;
+                throw;
             }
             rep.hinted_applies = work.hinted_applies;
             if (d != Decline::None) {

@@ -18,6 +18,15 @@
 *                  bit-identical to the first on fit
 *
 * Each mode ends with the line SWITCH_PASS <mode>.
+*
+* Package T (16dec2026): the leg's settings come from the runner in SW_SETTINGS,
+* which this do-file makes the session list $XHDFE_OPTSETTINGS: reduced_pcg_trace(1)
+* for the trace (since 2.42.0, 5f3d632db, xhdfe ignores the process environment
+* outside optsettings(compatibility(environment))), with that mode only in envoff,
+* where XHDFE_REDUCED_PCG=0 is the request under test. Since the same version the
+* auxiliary fits keep the IV fit's recorded request: in first0, the first fit's
+* (global 0: off) print nothing, the second fit's (reducedpcg(on)) enter the tier;
+* the runner counts them.
 version 16
 clear all
 set more off
@@ -29,6 +38,12 @@ while (strlen(`"`adopath'"') > 1 & substr(`"`adopath'"', -1, 1) == "/") {
 }
 global XHDFE_STRING_GROUP_STRICT 1
 macro drop XHDFE_REDUCED_PCG
+local settings : env SW_SETTINGS
+global XHDFE_OPTSETTINGS `"`settings'"'
+display as text `"SWITCH settings: `settings'"'
+local compat = strpos(`"`settings'"', "compatibility(environment)") > 0
+if ("`mode'" == "envoff") assert `compat'
+else assert !`compat'
 
 capture program drop sw_data
 program define sw_data

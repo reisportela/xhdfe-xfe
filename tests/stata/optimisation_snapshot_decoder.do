@@ -16,13 +16,13 @@ void snapshot_decoder_payload(| real scalar schema)
     real colvector split
     if (args() == 0) schema = 1
     names = _xhdfe_optimisation_rows()
-    if (schema == 1) names = names[1..85]
+    // Schema 2 appended the CUDA joint row to the 85 of schema 1, and schema 3 the runs row.
+    names = names[1..(84 + schema)]
     payload = names :+ " 1 0 1 1 0 1 1 0 0 none"
     split = selectindex(names' :== "reduced_pcg_split")
     payload[split[1]] = "reduced_pcg_split 1 0 -1 0 0 -1 . 6 11 cached_provenance"
-    if (schema == 2) {
-        payload[length(names)] = "reduced_pcg_joint_cuda 1 1 1 2 1 1 9 5 4 accepted_continuation"
-    }
+    if (schema >= 2) payload[86] = "reduced_pcg_joint_cuda 1 1 1 2 1 1 9 5 4 accepted_continuation"
+    if (schema == 3) payload[87] = "reduced_pcg_runs 1 1 1 1 0 1 157 0 0 none"
     st_local("xhdfe_opt_data", invtokens((strofreal(schema), strofreal(length(names)), payload)))
 }
 
@@ -85,6 +85,22 @@ mata:
     stripes = st_matrixrowstripe("D")
     assert(all(extended[1..92,.] :== st_matrix("D_v1")))
     assert(all(stripes[1..92,.] :== st_matrixrowstripe("D_v1")))
+end
+matrix D_v2 = D
+local rt_origins "reduced_pcg_runs=1"
+local xhdfe_opt_config_outcomes "reduced_pcg_runs=consulted"
+mata: snapshot_decoder_payload(3)
+mata: _xhdfe_optimisation_snapshot("D", "T", 0)
+assert rowsof(D) == 94 & colsof(D) == 9 & rownumb(D,"reduced_pcg_runs") == 94
+assert "`xhdfe_opt_diag_schema'" == "3" & "`xhdfe_opt_joint_cpu_used'" == "1"
+assert "`xhdfe_opt_setting_outcomes'" == "reduced_pcg_runs=used"
+assert strpos("`xhdfe_opt_outcomes'","reduced_pcg_runs=1/1/0/0") > 0
+mata: snapshot_decoder_expect("D", "reduced_pcg_runs", (1,1,1,1,0,1,157,0,0))
+mata:
+    extended = st_matrix("D")
+    stripes = st_matrixrowstripe("D")
+    assert(all(extended[1..93,.] :== st_matrix("D_v2")))
+    assert(all(stripes[1..93,.] :== st_matrixrowstripe("D_v2")))
 end
 local rt_origins
 local xhdfe_opt_config_outcomes
@@ -160,9 +176,10 @@ local rt_reduced_pcg_joint_cuda 1
 local rt_src_reduced_pcg_joint_cuda 2
 snapshot_decoder_resident rgpu-group-projection 1 0 1 200
 mata: _xhdfe_optimisation_snapshot("D", "T", 1)
-assert rowsof(D) == 93 & colsof(D) == 9 & rownumb(D,"reduced_pcg_joint_cuda") == 93
-assert "`xhdfe_opt_diag_schema'" == "2" & "`xhdfe_opt_joint_cpu_used'" == "0"
+assert rowsof(D) == 94 & colsof(D) == 9 & rownumb(D,"reduced_pcg_joint_cuda") == 93
+assert "`xhdfe_opt_diag_schema'" == "3" & "`xhdfe_opt_joint_cpu_used'" == "0"
 mata: snapshot_decoder_expect("D", "reduced_pcg_joint_cuda", (1,2,0,0,0,0,.,3,0))
+mata: snapshot_decoder_expect("D", "reduced_pcg_runs", (.,.,0,0,0,0,.,3,0))
 assert "`xhdfe_opt_setting_outcomes'" == "reduced_pcg_joint_cuda=ineligible/resident_scope"
 mata: snapshot_decoder_expect("D", "absorption_method", (.,4,1,1,0,1,1,0,0))
 mata: snapshot_decoder_expect("D", "resident_geometry_cache", (1,4,1,1,1,0,0,5,10))
@@ -263,7 +280,14 @@ assert strpos(`"`rt_firststage'"', "reduced_pcg_joint_cuda(") == 0
 local fit_settings "compatibility(environment)"
 mata: _xhdfe_runtime_prepare()
 mata: assert(!any(tokens(st_local("rt_environment_keys")) :== "REDUCED_PCG_JOINT_CUDA"))
+* Nor can the request of the runs, which the auxiliary IV estimations keep.
+mata: assert(!any(tokens(st_local("rt_environment_keys")) :== "REDUCED_PCG_RUNS"))
+_xhdfe_optsettings "reduced_pcg_runs(on) compatibility(environment)"
+assert "`rt_reduced_pcg_runs'" == "1" & "`rt_src_reduced_pcg_runs'" == "1"
+assert strpos(`"`rt_firststage'"', "reduced_pcg_runs(") > 0
 capture _xhdfe_optsettings "reduced_pcg_joint_cuda(invalid)"
+assert _rc == 198
+capture _xhdfe_optsettings "reduced_pcg_runs(invalid)"
 assert _rc == 198
 
 * A synthetic eclass stub stands in for the two auxiliary regressions. Use

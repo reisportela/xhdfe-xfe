@@ -6,10 +6,12 @@
 #   - every coefficient and element of e(V) (xhdfe), and the signature and sums of the partialled
 #     variables (xfepout), bit for bit; e(iterations) and the reduced tier's status and reason equal;
 #   - e(absorption_method_used) (xhdfe) or e(method_used) (xfepout): 9 where the Krylov-PCG route is
-#     forced and the Krylov-PCG absorber produced the transform (XHDFE_USE_KRYLOV=1 for xhdfe; a
+#     forced and the Krylov-PCG absorber produced the transform (use_krylov(on) for xhdfe; a
 #     mobility profile that suggests the route for xhdfe and xfepout), the frozen package's code
 #     elsewhere, including xfepout under XHDFE_USE_KRYLOV=1, which the partialling-out entry does not
-#     read;
+#     read; where the route is forced, a frozen package from before point 14 declares its own code
+#     and one with point 14 (package T, 16dec2026: its request mode prints the rejection message)
+#     declares 9 as well;
 #   - krylov-pcg and krylov_pcg as absorptionmethod() rejected with the return code of reduced-pcg
 #     and a message that says the method is reported, never requested;
 #   - the profile xfepout writes identical in both packages.
@@ -24,10 +26,14 @@ PYTHON=${PYTHON:-python3}
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
 mkdir -p "$OUT" && cp "$HERE/absorption_method_declared_contract.do" "$OUT/" && cd "$OUT" || exit 2
+# Package T (16dec2026): xhdfe reads its switches from the fit's settings, not from the process environment
+# (outside compatibility(environment)): the do-file asks for use_krylov(on) in the forced modes and for
+# auto_team_coordination(off) in every mode through the session list (both packages must have optsettings()).
+# XHDFE_USE_KRYLOV=1 stays in the environment of xfepout_env, the mode that checks that xfepout does not read it.
 clean=(env -u XHDFE_REDUCED_PCG -u XHDFE_REDUCED_PCG_TRACE -u XHDFE_SAVEFE_ACCURATE_PROJECTION -u XHDFE_USE_KRYLOV
        -u XHDFE_ABSORPTION_CACHE -u XHDFE_ABSORPTION_CACHE_MODE -u XHDFE_GPU_BACKEND -u XHDFE_PROFILE_CPU
        -u XHDFE_MOBILITY_MODE -u XHDFE_MOBILITY_PROFILE -u XHDFE_REDUCED_PCG_CUDA -u XHDFE_CERTIFY
-       -u AMD_PROFILE -u OMP_THREAD_LIMIT XHDFE_AUTO_TEAM_COORDINATION=0)
+       -u XHDFE_AUTO_TEAM_COORDINATION -u AMD_PROFILE -u OMP_THREAD_LIMIT)
 status=0
 modes="forced_fast forced_comparable plain_fast plain_comparable forced_savefe plain_savefe request xfepout_env
        xfepout_plain profile_make xfepout_profile xhdfe_profile"
@@ -37,7 +43,7 @@ for arm in new frozen; do
     leg="${arm}_${mode}"
     extra=()
     case "$mode" in
-      forced_*|xfepout_env) extra=(XHDFE_USE_KRYLOV=1) ;;
+      xfepout_env) extra=(XHDFE_USE_KRYLOV=1) ;;
       xfepout_profile|xhdfe_profile) extra=("AMD_PROFILE=$OUT/amd_profile_krylov_${arm}_profile_make.txt") ;;
     esac
     mkdir -p "stata_tmp_${leg}"
@@ -83,6 +89,12 @@ def receipt(leg):
 
 
 modes = sorted({p.name[len("amd_new_"):-4] for p in out.glob("amd_new_*.txt")})
+# Package T (16dec2026): a reference package with point 14 (its request mode prints the rejection message of
+# krylov-pcg) declares 9 where the route is forced, like the new one; a reference from before point 14 must not.
+frozen_request = out / "log_frozen_request.log"
+reference_point14 = frozen_request.exists() and \
+    "krylov-pcg is reported when the Krylov-PCG route" in frozen_request.read_text(errors="replace")
+print(f"INFO reference package: point 14 {'present' if reference_point14 else 'absent'}")
 for mode in modes:
     nf, nv = receipt(f"new_{mode}")
     of, ov = receipt(f"frozen_{mode}")
@@ -105,8 +117,9 @@ for mode in modes:
         if any(a[k] != b[k] for k in ("rc", "iterations", "status", "reason")):
             fail(f"{mode}/{a['tag']}: e() differs from frozen: {a} / {b}")
         want = "9" if mode in NINE else b["method"]
-        if a["method"] != want or (mode in NINE and b["method"] == "9"):
-            fail(f"{mode}/{a['tag']}: declared {a['method']}, want {want} (frozen {b['method']})")
+        if a["method"] != want or (mode in NINE and (b["method"] == "9") != reference_point14):
+            fail(f"{mode}/{a['tag']}: declared {a['method']}, want {want} (frozen {b['method']}, reference "
+                 f"{'with' if reference_point14 else 'without'} point 14)")
         print(f"INFO {mode}: declared {a['method']} (frozen {b['method']}); iterations {a['iterations']}; "
               f"tier {a['status']}/{a['reason']}; numbers {'bit-identical' if va == vb else 'DIFFER'}")
 pn, pf = out / "amd_profile_new_profile_make.txt", out / "amd_profile_frozen_profile_make.txt"

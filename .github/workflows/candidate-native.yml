@@ -13,7 +13,7 @@ concurrency:
 env:
   XHDFE_RELEASE_BUILD: '1'
   XHDFE_CUDA_ARCHS: '75,80,86,89,90'
-  EXPECTED_VERSION: '2.42.0.20261213'
+  EXPECTED_VERSION: '2.43.0.20261217'
 
 jobs:
   # Linux CPU/CUDA Stata plugins plus Linux Python and R packages.

@@ -372,6 +372,7 @@ bool joint_probe(JointState<W>& s, bool replaced) {
     request.recurrence_bytes = static_cast<std::size_t>(s.g.m) * W * sizeof(double) + 64U;  // q_z
     request.fail_at = s.cfg.test_joint_fail;  // tests only (a build step; Restart is the continuation's)
     request.guard = !forced;                  // tests only: a forced probe is not held to the work
+    request.transpose = &er.transpose;        // package E (E1): the build's transpose, for the trace
     s.rep.iterate_seconds += seconds_since(s.t_iterate);
     const auto t_build = std::chrono::steady_clock::now();
     const bool ok = s.cfg.escalation->build(s.g, request);

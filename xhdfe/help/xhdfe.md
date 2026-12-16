@@ -1,6 +1,6 @@
 # xhdfe Python help
 
-Package documentation version: 2.42.0.20261213. Use `python -m xhdfe --version`
+Package documentation version: 2.43.0.20261217. Use `python -m xhdfe --version`
 to inspect the installed package rather than relying on this static document.
 
 Version 2.32.0 adds the reduced-system tier, on by default for eligible CPU
@@ -383,6 +383,8 @@ xhdfe.HdfeRegressor(
     reduced_pcg_device=None,
     tiled_normal=None,
     slope_cg_accept=None,
+    reduced_pcg_runs=None,
+    reduced_pcg_split=None,
 )
 ```
 
@@ -423,6 +425,22 @@ Main options:
   `jacobi`, `schwarz` (`pcg`, `schwarz-pcg`), `lsmr` (`plain-lsmr`, `plain_lsmr`),
   `mlsmr` (`modified-lsmr`, `modified_lsmr`, `within`, `within-additive`,
   `within_additive`), and `auto-mlsmr` (`auto_mlsmr`, `mlsmr-auto`, `mlsmr_auto`).
+  `schwarz` runs the additive-Schwarz preconditioned conjugate-gradient absorber,
+  on the CPU only. It requires at least two absorbed fixed effects, no weights,
+  `retain_fes=False`, no heterogeneous slopes, at most 16 absorbed columns
+  counting the outcome (the constant and the instruments count when they are
+  absorbed) and no forced Krylov route (`XHDFE_USE_KRYLOV=1`). Otherwise, or
+  when the absorber does not converge, the fit raises an error and leaves no
+  estimates; use `auto` instead. Earlier releases accepted the
+  request on CUDA, with heterogeneous slopes and without fixed effects, where
+  another route produced the transform and the fit still reported `schwarz`;
+  these requests are now errors. `absorption_method_used` is `schwarz` (code 4
+  in Stata and R) when, and only when, that absorber produced the published
+  transform; a transform read from an absorption-cache record written by 2.42.0
+  or earlier reports the method stored with it. `auto` can try it by itself;
+  when `auto` abandons the attempt, the fit reports the route that completed
+  it: its own method when it has one (`mlsmr` after an MLSMR repair, for
+  example), otherwise the sweep selected for the fit.
   The output label `reduced-pcg` (code 8 in Stata and R) identifies a fit
   published by the reduced-system tier. `krylov-pcg`
   (`xhdfe.AbsorptionMethod.krylov_pcg`, code 9 in Stata and R) identifies a fit
@@ -469,6 +487,38 @@ Main options:
   no budget is left). `True` on, `False` off (2.38.0's decision), `None` (default)
   the environment variable `XHDFE_CUDA_SLOPE_CG_ACCEPT` (`0` off), else on. Any
   other value raises `TypeError`.
+- `reduced_pcg_runs`: whether the CPU reduced-system tier may work on runs of
+  consecutive periods instead of on every observation. This can shorten the
+  iterations in panels where each unit spends many periods in a row in the same
+  group, such as monthly employment panels. `None` (default) and `True` leave it on,
+  `False` turns it off, and the process environment never sets it. A fixed rule then
+  decides whether the fit takes the runs; it measures no time, so a gain is not
+  guaranteed. The rule asks for a `reghdfe-comparable` CPU fit with three
+  additive effects. The tier eliminates the largest; one of the other two needs more
+  than 256 levels and the other 65 to 256. The fit may have up to eight columns,
+  counting the outcome, and no weights, slopes, retained effects, cache or mobility
+  profile. The probe of the joint factor must have found the factor too large for its
+  budget with many iterations still ahead, and the runs must average at least eight
+  periods. To check the last condition the tier counts the changes of group: one pass
+  over the rows and a small block of memory, also when the count rules the runs out.
+  Where the runs do not act, the results are the same either way. Where they act, the
+  order of the sums changes and with it the last digits of the results, within the
+  precision of the mode; `False` restores the earlier order.
+  `XHDFE_REDUCED_PCG_TRACE=1` prints what they did (`event=runs`) when they act or
+  when `True` asks for them. Any other value raises `TypeError`.
+- `reduced_pcg_split`: the experimental short-effect operator of the CPU
+  reduced-system tier for the fits of this regressor, as Stata's
+  `reducedpcgsplit()`. It needs a `reghdfe-comparable` CPU fit where the confirmed
+  Chat stopping rule applies, with three absorbed effects, leaving one transposed
+  effect and one of 2 to 64 levels after elimination; no weights, slopes or
+  retained effects. The split is subject to a cost and memory check, and with the
+  joint factor enabled only a definitive refusal without a factor lets it take over.
+  It applies to the Jacobi search direction; residual replacement, stopping and the
+  certificate use the original operator. Asking for it keeps the runs of
+  `reduced_pcg_runs` out of the fit, also when the split then does not apply.
+  `True` on, `False` off, `None` (default)
+  the process value: the environment variable `XHDFE_REDUCED_PCG_SPLIT` (exactly `1`
+  on, read once per process), else off. Any other value raises `TypeError`.
 - `reduced_pcg_apply_fine`: the finer blocks of the segment pass of the tier's
   operator for the fits of this regressor: an integer from 1 to 8 (1 keeps the
   blocks of 2.34.2), `"auto"` (the automatic rule of the data), or `None`

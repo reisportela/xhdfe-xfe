@@ -7,6 +7,7 @@
 *   do reduced_pcg_trace_final_contract.do <mode> <leg>
 *   modes: lowmob_savefe lowmob_plain declined_savefe declined_plain weighted_savefe
 *          below_savefe below_plain e1off_savefe krylov_savefe krylov_plain sequence
+*          lowmob_twin declined_twin (package T: the plain fit as E1 runs its projection)
 *   (declined_*: the runner sets XHDFE_TEST_REDUCED_PCG_DECLINE=iterate, so that the tier declines
 *   E1's projection and another route publishes it; the module-level contract uses the public
 *   path-like fixture for the same path)
@@ -14,12 +15,22 @@
 * Writes rpcgf_<leg>.txt: per fit, in order, one line "FIT <tag> rc status reason method iterations"
 * (e(reduced_pcg_status), e(reduced_pcg_reason), e(absorption_method_used), e(iterations)) and the
 * coefficients and the lower triangle of e(V) in hexadecimal (%21x). Ends with RPCGF_PASS <mode>.
+*
+* Package T (16dec2026): the settings come from the runner in RPCGF_SETTINGS, which this do-file
+* makes the session list $XHDFE_OPTSETTINGS (reduced_pcg_trace(1), auto_team_coordination(off) and
+* the mode's own; the variables above are no longer read since 2.42.0, 5f3d632db). After each fit
+* the log gets "RPCGF_PROJECTION <tag> used=<u>", the row savefe_projection of e(opt_diagnostics)
+* (1: E1's projection supplied the published results), in place of the line of
+* XHDFE_AUTO_ROUTING_RETRY_DIAG, which no Stata fit reads since that version.
 version 16
 clear all
 set more off
 set linesize 255
 set processors 4
 args mode leg
+local settings : env RPCGF_SETTINGS
+global XHDFE_OPTSETTINGS `"`settings'"'
+display as text `"RPCGF settings: `settings'"'
 local adopath : env XHDFE_STATA_ADOPATH
 while (strlen(`"`adopath'"') > 1 & substr(`"`adopath'"', -1, 1) == "/") {
     local adopath = substr(`"`adopath'"', 1, strlen(`"`adopath'"') - 1)
@@ -77,6 +88,14 @@ program define emit
     }
     file write receipt "FIT `tag' 0 `=e(reduced_pcg_status)' `e(reduced_pcg_reason)' " ///
         "`=e(absorption_method_used)' `=e(iterations)'" _n
+    * Package T: "." where the package has no such row.
+    local used "."
+    capture {
+        tempname D
+        matrix `D' = e(opt_diagnostics)
+        local used = `D'[rownumb(`D', "savefe_projection"), colnumb(`D', "used")]
+    }
+    display as text "RPCGF_PROJECTION `tag' used=`used'"
     tempname B V
     matrix `B' = e(b)
     matrix `V' = e(V)
@@ -116,6 +135,10 @@ if "`mode'" == "below_plain" one_fit below_plain below 0 0
 if "`mode'" == "e1off_savefe" one_fit e1off_savefe lowmob 1 0
 if "`mode'" == "krylov_savefe" one_fit krylov_savefe lowmob 1 0
 if "`mode'" == "krylov_plain" one_fit krylov_plain lowmob 0 0
+* Package T: the twins of the projections of lowmob_savefe and declined_savefe, plain fits that the runner gives
+* reduced_pcg_joint(off) reduced_pcg_runs(off), as E1 runs its projection.
+if "`mode'" == "lowmob_twin" one_fit lowmob_twin lowmob 0 0
+if "`mode'" == "declined_twin" one_fit declined_twin lowmob 0 0
 if "`mode'" == "sequence" {
     one_fit seq1_lowmob_savefe lowmob 1 0
     one_fit seq2_lowmob_plain lowmob 0 0

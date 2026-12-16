@@ -399,7 +399,9 @@ bool schwarz_impl(double* Y, double* X, int64_t n, int k,
         }
         for (int c = 0; c < NC; ++c) rz[c] = rz2[c];
     }
-    if (iters_out) *iters_out = it;
+    // Package C (14dec2026): the iterations done; a loop that ran out stops with it one
+    // past max_iter (the refusal read iterations=3/2), a converged one at its iteration.
+    if (iters_out) *iters_out = converged ? it : it - 1;
     if (!converged) {
         return false;
     }

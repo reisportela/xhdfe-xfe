@@ -32,9 +32,36 @@ To build the local plugin before running the tests:
 XHDFE_BUILD_STATA_PLUGIN=1 tests/stata/run_stata_tests.sh
 ```
 
-Logs are written under `tests/stata/output/`. The runner also executes the
-separate `xhdfegelbach_bootstrap_smoke.do` gate and requires its explicit PASS
-marker.
+Logs are written under `tests/stata/output/` (or `XHDFE_STATA_TEST_OUTPUT`). The
+runner also executes the separate `xhdfegelbach_bootstrap_smoke.do` gate and
+requires its explicit PASS marker.
+
+The runner is a list of blocks. Every block runs to its end in a subshell; a
+failure ends that block only, and the runner goes on. A block that cannot run on
+the host or without an input skips with the reason. The last lines are the
+summary, one line per block (`PASS`, `FAIL` or `SKIP` with its reason), also
+written to `summary.txt` in the output folder, and the line
+`STATA_SUITE_SUMMARY pass=<n> fail=<n> skip=<n>`; the exit code is 1 when a block
+failed. `--only <pattern>` (repeatable) runs the blocks whose names match a shell
+pattern, for instance `--only 'string_id:*'`; `--optimisation-diagnostics` runs
+the optimisation diagnostics only. Inputs of the runner:
+
+- `XHDFE_TEST_CUDA=1` runs the CUDA legs (otherwise they skip). The `resident`
+  leg of the optimisation diagnostics also needs CuPy's CUDA libraries
+  (`libnvrtc.so.12`) on `LD_LIBRARY_PATH`, and skips without them.
+- `XHDFE_TEST_REFERENCE_ADOPATH=<folder>`: an earlier package (`xhdfe.ado`,
+  `xfepout.ado` and their plugins, with `optsettings()`) for the contracts that
+  compare this package with it (`contract:*` blocks marked below); they skip
+  without it. Each states the further conditions its reference must meet.
+- `XHDFE_TEST_REGHDFE_ADOPATH=<folder>`: where `reghdfe` is, for the contracts
+  that compare with it from their own disposable home.
+
+`xhdfe` and `xfepout` read no `XHDFE_` variable of the process outside
+`compatibility(environment)`. The blocks choose the engine's settings through
+the call (`optsettings()`, the session list `$XHDFE_OPTSETTINGS`, or a dedicated
+option); the variables the runner sets are its own inputs (paths,
+`XHDFE_TEST_CUDA`) or the test hooks a leg names (`XHDFE_TEST_*`,
+`XHDFE_SPARSE_RANK_VERIFY`).
 
 `xhdfegelbach_bootstrap_cuda_smoke.do` is the opt-in H100/CUDA gate. It
 requires affirmative CUDA use for the point estimate and every valid
@@ -81,11 +108,13 @@ not part of the CPU/default runner.
 - explicit OpenMP teams of 1 to 48 threads and the automatic rows-per-thread
   rule at its row-count boundaries (`part1/threads-contract.do`), which
   `run_stata_tests.sh` runs in three fresh processes: with the built-in density
-  and with `XHDFE_AUTO_ROWS_PER_THREAD=500000`, both with `XHDFE_PARALLEL_READ=0`
-  so that `e(threads_used)` is the fit's own team, and with the built-in density
-  and the parallel read left to the host; all with `OMP_NUM_THREADS` unset; the
-  runner skips it with a message when `nproc` reports fewer than 48 logical
-  processors
+  and with 500000 rows per thread, both with the parallel read off so that
+  `e(threads_used)` is the fit's own team, and with the built-in density and the
+  parallel read left to the host; all with `OMP_NUM_THREADS` unset; the do-file
+  takes the two settings as its arguments (`default|<rows> off|host`) and gives
+  them to every fit as `auto_rows_per_thread()` and `parallel_read(off)` in
+  `$XHDFE_OPTSETTINGS`; the runner skips it with a message when `nproc` reports
+  fewer than 48 logical processors
 
 `openmp_host_contract.do` is not part of the runner: `tools/run_stata_openmp_host.py`
 runs it for each thread request with `XHDFE_PARALLEL_READ=0` (the fit's own
@@ -117,12 +146,13 @@ options, continuous components in interaction terms).
 identifiers in `absorb()`, `cluster()` and `group()` by sorting only the
 identifier columns in a temporary frame (`_xhdfe_string_group`). It runs as five
 fresh processes in one scratch directory, because the last step reads the files
-of the two battery arms. `XHDFE_PROFILE_CPU=1` is set for the `profile` step
-only; every other step must run without it:
+of the two battery arms. No step needs a variable other than the package's
+path: the `profile` step asks for the profile through the helper's `profile`
+option and `optsettings(profile_cpu(on))`:
 
 ```bash
 XHDFE_STATA_ADOPATH=/path/to/xhdfe/stata stata-mp -b do /path/to/xhdfe/tests/stata/string_id_encoding_contract.do codes
-XHDFE_STATA_ADOPATH=/path/to/xhdfe/stata XHDFE_PROFILE_CPU=1 stata-mp -b do /path/to/xhdfe/tests/stata/string_id_encoding_contract.do profile
+XHDFE_STATA_ADOPATH=/path/to/xhdfe/stata stata-mp -b do /path/to/xhdfe/tests/stata/string_id_encoding_contract.do profile
 XHDFE_STATA_ADOPATH=/path/to/xhdfe/stata stata-mp -b do /path/to/xhdfe/tests/stata/string_id_encoding_contract.do battery patched
 XHDFE_STATA_ADOPATH=/path/to/xhdfe/stata stata-mp -b do /path/to/xhdfe/tests/stata/string_id_encoding_contract.do battery native
 stata-mp -b do /path/to/xhdfe/tests/stata/string_id_encoding_contract.do compare
@@ -145,7 +175,10 @@ The markers are `STRING_ID_ENCODING_CODES_PASS`,
   Without strict mode the call falls back to `egen` and gives its codes and
   estimates; with `$XHDFE_STRING_GROUP_STRICT` set to 1 it stops; a Break
   (rc 1) always stops; nothing is left behind.
-- `profile` checks the one `ado_profile label=string_group_fallback` line.
+- `profile` checks the one `ado_profile label=string_group_fallback` line of
+  the fallback, with the helper's `profile` option and with
+  `optsettings(profile_cpu(on))` on the command, and that the same calls
+  without them print none.
 - `battery <arm>` runs the same fits in each arm, each with the return code it
   must give and, after a successful fit, `e(converged)` 1 and `e(gpu_used)` 0.
   It writes in `%21x` the estimates, the sample, residuals and saved effects,
@@ -171,8 +204,10 @@ deliberately does not run, with the reason.
 ## Input-read contract
 
 The plugin reads its numeric inputs in one pass by observation and falls back
-to the column readers on any anomaly; `XHDFE_FUSED_READ=0` keeps the column
-readers. On a host qualified for it (Linux x86-64, Stata 19 MP) a pass of at
+to the column readers on any anomaly; `fused_read(off)` keeps the column
+readers. The switches of this section are settings of the fit
+(`optsettings()` or `$XHDFE_OPTSETTINGS`); the `XHDFE_` variables of the same
+names act only under `compatibility(environment)`. On a host qualified for it (Linux x86-64, Stata 19 MP) a pass of at
 least 2,000,000 values (rows times the variables the fused pass reads) with
 more than one thread goes through the parallel reader: the sample is selected
 from the marker variable the ado appends, and several threads read blocks of
@@ -182,11 +217,11 @@ in automatic mode); `e(threads_used)` and `e(parallel_workers_active)` count
 the read's team and workers. Any anomaly discards the parallel pass and the
 serial pass reads everything again, so errors and messages are those of the
 serial readers; calls that receive an alias variable (`fralias`) keep the
-serial readers. `XHDFE_PARALLEL_READ=0`
-keeps the serial readers on every host; `XHDFE_PARALLEL_READ=1` forces the
+serial readers. `parallel_read(off)`
+keeps the serial readers on every host; `parallel_read(on)` forces the
 parallel reader on any host and exists only for qualification runs;
-`XHDFE_PARALLEL_READ_MIN_VALUES=<n>` replaces the size threshold and is a test
-hook; `XHDFE_PARALLEL_READ_PRETOUCH=0` lets the worker threads touch the
+`parallel_read_min_values(<n>)` replaces the size threshold and is a test
+hook; `parallel_read_pretouch(off)` lets the worker threads touch the
 destination pages first instead of the calling thread, for timing comparisons.
 
 `fused_read_contract.do` runs 47 fits, 49 on Stata 18 and later (identifiers
@@ -199,14 +234,16 @@ fit on `in 1/5000` whose `e(threads_used)` must be the selection's team of 3 in
 the parallel run and 1 elsewhere, with `e(threads_effective)` 1, saved outputs,
 `group()`/`individual()`, alias variables), four invalid individual
 identifiers and an empty sample, and writes every result in hexadecimal; its
-second argument sets `numthreads()` (default 1; the automatic fits use 0).
-`run_stata_tests.sh` runs it in four fresh processes: the column and the fused
-reader with one thread, then the serial fused reader (`XHDFE_PARALLEL_READ=0`)
-and the forced parallel reader (`XHDFE_PARALLEL_READ=1`,
-`XHDFE_PARALLEL_READ_MIN_VALUES=1`) with four threads and `OMP_NUM_THREADS`
-unset. Each pair must give identical result files and all four runs identical
-input fingerprints (`plugin_profile label=input_digest` under
-`XHDFE_PROFILE_CPU=1`); the `plugin_profile label=read_parallel_mode` lines
+second argument sets `numthreads()` (default 1; the automatic fits use 0); its
+first argument names the reader, which the do-file selects for every fit
+through `$XHDFE_OPTSETTINGS`, always with `profile_cpu(on)`.
+`run_stata_tests.sh` runs it in four fresh processes: the column
+(`fused_read(off)`) and the fused reader with one thread, then the serial fused
+reader (`parallel_read(off)`) and the forced parallel reader
+(`parallel_read(on) parallel_read_min_values(1)`) with four threads and
+`OMP_NUM_THREADS` unset. Each pair must give identical result files and all
+four runs identical input fingerprints (`plugin_profile label=input_digest`);
+the `plugin_profile label=read_parallel_mode` lines
 must show the parallel reader with teams of three and four, at least one
 anomaly sent back to the serial reader, the automatic read following
 `targetrowsperthread()` and `maxthreads()` (three threads, two threads, serial),
@@ -278,6 +315,64 @@ flag, and exercises both tolerance modes and genuine negative-eigenvalue cases.
 Generate its input directory with `iv_covariance_psd_stata_fixtures.py`; pass
 `cpu` or `cuda` and that directory to the do-file. See the analytic battery's
 README for the commands and accuracy limits.
+
+## Contracts of the packages
+
+The `contract:*` blocks of `run_stata_tests.sh` run the standalone contracts
+`tests/stata/*_contract.sh` (and `reduced_pcg_session_switch.sh`), each in a
+new scratch folder under `<output>/contracts/`, with its output in
+`contracts/<name>.out`; the contract's exit code and closing marker decide.
+Each can also be run alone (see its header for the arguments).
+
+- Without a reference package: `optional_write_failure`, `runs_trace_geometry`,
+  `empty_sample_team` (its CUDA cases with `XHDFE_TEST_CUDA=1`),
+  `xfepout_profile_method`, `cuda_weighted_cpu_route` (CUDA only; its
+  `reghdfe` leg with `XHDFE_TEST_REGHDFE_ADOPATH`), `reduced_pcg` (its CUDA fit
+  with `XHDFE_TEST_CUDA=1`), `reduced_pcg_session_switch`,
+  `reduced_pcg_fine_request` (its CUDA session with `XHDFE_TEST_CUDA=1`) and
+  `reduced_cuda_request` (CUDA only).
+- Against the package of `XHDFE_TEST_REFERENCE_ADOPATH`: `xfepout_environment`
+  (a reference from before package H's `compatibility()` of `xfepout`; it
+  skips otherwise), `mlsmr_batch_controls`, `sparse_rank` (its CUDA fit with
+  `XHDFE_TEST_CUDA=1`), `slope_team_indexers`, `cluster_shared_passes`,
+  `shared_fe_coding` and `wide_id_read` (a reference with phase 2 or 3 runs the
+  legs that switch a path off with the same settings, and every leg is compared
+  with its twin on everything), `absorption_method_declared`, `dof_team` (a
+  reference with another plugin; it skips otherwise), `reduced_pcg_trace_final`
+  (a reference whose `optsettings()` has `reduced_pcg_runs()`; it skips
+  otherwise) and `esample_marker` (a reference without `optsettings()` gets the
+  write legs' settings as variables; with one from before package H the
+  empty-sample message of the case `err_single` is required in the package,
+  absent from the reference and left out of the output comparison, as its
+  summary line says).
+
+The `standalone:*` blocks run do-files that stand alone (each from a new folder
+under `<output>/standalone/`, its closing marker required at the start of a line
+and no `r()` error): `runtime_options_parser.do`,
+`xhdfegelbach_remediation_20260725.do`, `issue18_large_controls.do`,
+`xfepout_option_spelling_contract.do`, `akm_bounded_nonconvergence_notes_smoke.do`,
+`akm_small_sample_contract.do`, `gelbach_bootstrap_sample_contract.do`,
+`gelbach_exact_labels_contract.do`, `../stata_factor_custody_contract.do` and
+`../stata_negative_iweight_contract.do`, and with `XHDFE_TEST_CUDA=1`
+`xhdfegelbach_absorbed_target_cpu_gpu_smoke.do`, `savefe-cuda.do` and
+`xfepout-cache-cuda.do`. The `python:*` blocks run the Python drivers of Stata
+tests (`../test_failure_cleanup_stata.py`, `../test_tilde_path_options_stata.py`,
+and `../auto_team_coordination_check.py --surface stata`) on the source tree
+whose `stata/` folder is the package; a driver whose tests all skip is a SKIP.
+
+These contracts select the engine's settings through `optsettings()` or the
+session list, never through the process environment (package T, 16dec2026);
+`xfepout`, which has no `optsettings()`, reads them with
+`compatibility(environment)` where a contract needs a setting it has no option
+for (`cluster_shared_passes`), and the legs about that mode
+(`xfepout_environment`, the `env` leg of `cuda_weighted_cpu_route`, `envon` and
+`envoff` of `reduced_cuda_request`, `envoff` of `reduced_pcg_session_switch`,
+`precfine_env` and `prectouch_env` of `reduced_pcg_fine_request`) use it on
+purpose. The test hooks `XHDFE_TEST_*` stay in the environment (the plugin reads
+them directly). `XHDFE_AUTO_ROUTING_RETRY_DIAG`, outside the settings catalogue,
+reaches no Stata fit even in that mode (the ado sends only catalogue settings):
+the contracts read a published saved-effects projection from the row
+`savefe_projection` of `e(opt_diagnostics)` instead.
 
 ## Upstream notice
 

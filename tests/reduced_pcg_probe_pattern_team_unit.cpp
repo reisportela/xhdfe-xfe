@@ -27,6 +27,16 @@
 //      with at least two units (probe) or with counts that the reversal changes (pattern);
 //  10. XHDFE_REDUCED_PCG_JOINT_PROBE_PARALLEL=0 and XHDFE_REDUCED_PCG_JOINT_PATTERN_PARALLEL=0, read once per process
 //      (a child process each): that pass in series at every team size, the other on the team, the same vectors.
+//  11. package E (E1, 15dec2026): the probe's transpose on the team (transpose_on_team): its report at every design
+//      and team (in series below two threads or without two segments; otherwise P = min(the rule's parts, du / m,
+//      the room's) with the limit that set it, P >= 2 or the serial path), the room one byte below and at what two
+//      and three intervals need, by an independent reckoning of the bytes (the slots of the machine's capacity, the
+//      bounds, the counters: never read off the result), the same P and limit for teams of 2, 8, 16, 24 and 48 at
+//      each of those rooms (volta 2), both sides of the method's limit across the designs (repeated levels,
+//      multiplicities, unequal segments, inactive levels among them), the same vectors throughout; inside an active
+//      region, in series with the limit "nested"; the negative control (the intervals' cursors in decreasing order)
+//      detected on every design where a level crosses intervals and harmless elsewhere;
+//      XHDFE_REDUCED_PCG_JOINT_TRANSPOSE_PARALLEL=0 (a child process): in series at every team.
 // POSIX only (the children are spawned). Prints PROBE_PATTERN_TEAM_UNIT PASS <checks> checks, 0 failures.
 
 #include "reduced_pcg_escalation_designs.hpp"
@@ -752,12 +762,22 @@ void check_team_pass(const Case& c, const re::TeamReport& p, const char* pass, c
 bool probe_eligible(const Case& c) { return c.s->g.L_op >= 2; }
 bool pattern_eligible(const Case& c) { return c.s->g.m >= 2 && c.ref.a.n >= 2; }
 
-// The observer sees both regions: its team and workers are the larger of the two passes'.
+// The observer sees every region: its team is the largest of the passes', and so are its workers while the
+// transpose runs in series. Package E (volta 2): the transpose's counters are the workers with useful units (an
+// interval with entries, a block of levels), a lower bound of those the observer counts in its regions.
 void check_observer(const Case& c, const Run& b, const char* what, int t) {
-    const int team = std::max(b.r.probe.team, b.r.pattern.team);
+    const rp::TransposeReport& tr = b.r.transpose;
+    const int team = std::max({b.r.probe.team, b.r.pattern.team, tr.team});
     const int workers = std::max(b.r.probe.workers, b.r.pattern.workers);
-    CHECK(b.observer_team == team && b.observer_workers == workers, "%s %s t=%d: observer %d/%d, counters %d/%d",
-          c.d.name.c_str(), what, t, b.observer_team, b.observer_workers, team, workers);
+    if (tr.parts == 0) {
+        CHECK(b.observer_team == team && b.observer_workers == workers, "%s %s t=%d: observer %d/%d, counters %d/%d",
+              c.d.name.c_str(), what, t, b.observer_team, b.observer_workers, team, workers);
+    } else {
+        const int lower = std::max({workers, tr.interval_workers, tr.block_workers});
+        CHECK(b.observer_team == team && b.observer_workers >= lower && b.observer_workers <= b.observer_team,
+              "%s %s t=%d: observer %d/%d, counters team %d, workers at least %d", c.d.name.c_str(), what, t,
+              b.observer_team, b.observer_workers, team, lower);
+    }
 }
 
 void line(const char* section, const Case& c, int t, const Run& b) {
@@ -982,6 +1002,10 @@ void section_nested(const std::vector<Case>& cases) {
         check_same(c, b, "nested", 8);
         check_serial_pass(c, b.r.probe, "probe", "nested", 8);
         check_serial_pass(c, b.r.pattern, "pattern", "nested", 8);
+        // Package E (volta 2): the transpose too, with its reason (where the shape would let it run).
+        const bool shaped = c.s->g.L_op >= 2 && c.s->g.m >= 1 && c.ref.sizes.sum_d >= 2;
+        CHECK(b.r.transpose.parts == 0 && std::strcmp(b.r.transpose.limit, shaped ? "nested" : "shape") == 0,
+              "%s nested: transpose parts %d limit %s", c.d.name.c_str(), b.r.transpose.parts, b.r.transpose.limit);
         line("NESTED", c, 8, b);
     }
 #else
@@ -1195,6 +1219,179 @@ bool uniform_segments(const Reference& f) {
     return true;
 }
 
+// 11. Package E (E1): the transpose on the team. The rule of the engine (transpose_rule_parts): the machine's
+// capacity, the deterministic chunk target, at most L_op.
+long long transpose_rule(const Case& c) {
+    return std::min<long long>(c.s->g.L_op, hdfe::detail::deterministic_chunk_target());
+}
+
+// The bytes of the transpose for P intervals, reckoned here from the engine's layout (not from its result): the
+// workers' slots of the machine's capacity (4 x 3 marks + a team + 128 bytes of padding each) and an allocator
+// header, the last bound and the counters' alignment, then per interval its row of m counters and its bound.
+std::uint64_t transpose_bytes(int m, long long P) {
+    const std::uint64_t capacity = static_cast<std::uint64_t>(hdfe::detail::deterministic_chunk_target());
+    const std::uint64_t fixed = capacity * (4 * 3 + 4 + 128) + 64 + 4 + 4 * 64;
+    return fixed + static_cast<std::uint64_t>(P) * (4ULL * static_cast<std::uint64_t>(m) + 4ULL);
+}
+
+// The report of the transpose of one run, against what the engine must have decided.
+void check_transpose(const Case& c, const rp::TransposeReport& r, int t, const char* what, bool switched_off = false) {
+    const long long du = c.ref.sizes.sum_d;
+    const int L = c.s->g.L_op, m = c.s->g.m;
+    const char* expect_limit = nullptr;
+    long long expect = 0;
+    if (switched_off) {
+        expect_limit = "switch";
+    } else if (t < 2) {
+        expect_limit = "team";
+    } else if (L < 2 || m < 1 || du < 2) {
+        expect_limit = "shape";
+    } else {
+        const long long rule = transpose_rule(c), method = du / m;
+        CHECK(r.rule == rule && r.method_cap == method, "%s %s t=%d transpose: rule %lld method %lld, expected %lld %lld",
+              c.d.name.c_str(), what, t, r.rule, r.method_cap, rule, method);
+        expect = rule;
+        expect_limit = "rule";
+        if (method < expect) {
+            expect = method;
+            expect_limit = "method";
+        }
+        if (r.room_cap < expect) {
+            expect = r.room_cap;
+            expect_limit = "room";
+        }
+    }
+    CHECK(std::strcmp(r.limit, expect_limit) == 0, "%s %s t=%d transpose: limit %s, expected %s", c.d.name.c_str(), what,
+          t, r.limit, expect_limit);
+    if (expect >= 2) {
+        CHECK(r.parts == expect && r.team >= 1 && r.team <= t && r.interval_workers >= 1 &&
+                  r.interval_workers <= std::min(r.team, r.parts) && r.block_workers >= 1 && r.block_workers <= r.team &&
+                  r.bytes == transpose_bytes(c.s->g.m, expect),
+              "%s %s t=%d transpose: parts %d (expected %lld) team %d workers %d/%d bytes %zu (expected %llu)",
+              c.d.name.c_str(), what, t, r.parts, expect, r.team, r.interval_workers, r.block_workers, r.bytes,
+              static_cast<unsigned long long>(transpose_bytes(c.s->g.m, expect)));
+        CHECK(r.team == expected_team(t, r.parts), "%s %s t=%d transpose: team %d, expected %d", c.d.name.c_str(), what,
+              t, r.team, expected_team(t, r.parts));
+    } else {
+        CHECK(r.parts == 0 && r.team == 0 && r.interval_workers == 0 && r.block_workers == 0 && r.bytes == 0,
+              "%s %s t=%d transpose: in series, but parts %d team %d workers %d/%d bytes %zu", c.d.name.c_str(), what,
+              t, r.parts, r.team, r.interval_workers, r.block_workers, r.bytes);
+    }
+}
+
+// The intervals the engine forms for P parts (as transpose_on_team), and whether some level's segments fall in two
+// of them (then the reversed cursors must change tr_seg; otherwise nothing).
+bool level_crosses_intervals(const Case& c, int P) {
+    const auto& ptr = c.ref.d.u_ptr;
+    const int L = c.s->g.L_op;
+    const long long du = c.ref.sizes.sum_d;
+    std::vector<int> bounds(static_cast<std::size_t>(P) + 1U, L);
+    bounds[0] = 0;
+    for (int q = 1; q < P; ++q) {
+        const long long target = rp::internal::part_begin(du, q, P);
+        const auto it = std::lower_bound(ptr.begin(), ptr.begin() + L + 1, static_cast<long long>(target));
+        bounds[static_cast<std::size_t>(q)] =
+            std::max(bounds[static_cast<std::size_t>(q) - 1U], std::min(L, static_cast<int>(it - ptr.begin())));
+    }
+    const auto interval = [&](int t) {
+        return static_cast<int>(std::upper_bound(bounds.begin(), bounds.end(), t) - bounds.begin()) - 1;
+    };
+    const auto& tp = c.ref.d.tr_ptr;
+    const auto& ts = c.ref.d.tr_seg;
+    for (int l = 0; l < c.s->g.m; ++l) {
+        const long long b = tp[static_cast<std::size_t>(l)], e = tp[static_cast<std::size_t>(l) + 1U];
+        if (e - b >= 2 && interval(ts[static_cast<std::size_t>(b)]) != interval(ts[static_cast<std::size_t>(e - 1)]))
+            return true;
+    }
+    return false;
+}
+
+void section_transpose(const std::vector<Case>& cases) {
+    int by_rule = 0, by_method = 0, method_serial = 0;
+    for (const Case& c : cases) {
+        if (!c.s->ok) continue;
+        for (const int t : kTeams) {
+            const Run b = run(c.s->g, t);
+            check_same(c, b, "transpose", t);
+            check_transpose(c, b.r.transpose, t, "transpose");
+            const rp::TransposeReport& r = b.r.transpose;
+            if (t == 8) {
+                by_rule += r.parts >= 2 && std::strcmp(r.limit, "rule") == 0 ? 1 : 0;
+                by_method += r.parts >= 2 && std::strcmp(r.limit, "method") == 0 ? 1 : 0;
+                method_serial += r.parts == 0 && std::strcmp(r.limit, "method") == 0 ? 1 : 0;
+            }
+            std::printf("TRANSPOSE %-16s t=%-2d parts=%d rule=%lld method=%lld limit=%s team=%d workers=%d/%d "
+                        "bytes=%zu same=%d\n",
+                        c.d.name.c_str(), t, r.parts, r.rule, r.method_cap, r.limit, r.team, r.interval_workers,
+                        r.block_workers, r.bytes, differs(c.ref, b.r).empty() ? 1 : 0);
+        }
+    }
+    // Both sides of the method's limit (du / m), and the rule's, across the designs.
+    CHECK(by_rule >= 1 && by_method >= 1 && method_serial >= 1,
+          "transpose: designs by the rule %d, by the method %d, in series by the method %d (each at least one)",
+          by_rule, by_method, method_serial);
+    // The room, by the independent reckoning of the bytes: one byte below and at what two intervals need, and at
+    // what three need, for teams of 2, 8, 16, 24 and 48: the same P and limit at each room (volta 2).
+    int room_checked = 0;
+    for (const Case& c : cases) {
+        if (!c.s->ok) continue;
+        if (c.d.name != "medium_merged" && c.d.name != "pf_like" && c.d.name != "wide_segment") continue;
+        const Run full = run(c.s->g, 8, false);
+        CHECK(full.r.transpose.parts >= 3, "%s transpose room: %d parts in an unlimited room (need 3)",
+              c.d.name.c_str(), full.r.transpose.parts);
+        if (full.r.transpose.parts < 3) continue;
+        const int m = c.s->g.m;
+        const std::uint64_t rooms[] = {transpose_bytes(m, 2) - 1, transpose_bytes(m, 2), transpose_bytes(m, 3)};
+        const int wants[] = {0, 2, 3};
+        for (int k = 0; k < 3; ++k) {
+            for (const int t : {2, 8, 16, 24, 48}) {
+                const Run b = run(c.s->g, t, true, rooms[k], kUnlimited);
+                check_same(c, b, "transpose_room", t);
+                check_transpose(c, b.r.transpose, t, "transpose_room");
+                const rp::TransposeReport& r = b.r.transpose;
+                CHECK(r.parts == wants[k] && std::strcmp(r.limit, "room") == 0 && (wants[k] == 0 || r.bytes <= rooms[k]),
+                      "%s transpose room=%llu t=%d: parts %d limit %s bytes %zu, expected %d by the room",
+                      c.d.name.c_str(), static_cast<unsigned long long>(rooms[k]), t, r.parts, r.limit, r.bytes,
+                      wants[k]);
+                std::printf("TRANSPOSE_ROOM %-16s room=%llu t=%-2d parts=%d limit=%s same=%d\n", c.d.name.c_str(),
+                            static_cast<unsigned long long>(rooms[k]), t, r.parts, r.limit,
+                            differs(c.ref, b.r).empty() ? 1 : 0);
+                ++room_checked;
+            }
+        }
+    }
+    CHECK(room_checked == 45, "transpose room: %d points checked, expected 45", room_checked);
+    // The negative control: the intervals' cursors in decreasing order.
+    re::test_hooks::JointTeam& hooks = re::test_hooks::joint_team();
+    int tried = 0, detected = 0, harmless = 0;
+    for (const Case& c : cases) {
+        if (!c.s->ok) continue;
+        hooks.reverse_transpose = true;
+        const Run b = run(c.s->g, 8, false);
+        hooks.reverse_transpose = false;
+        const int P = b.r.transpose.parts;
+        if (P < 2) continue;
+        const std::string field = differs(c.ref, b.r);
+        if (level_crosses_intervals(c, P)) {
+            ++tried;
+            detected += field == "tr_seg" ? 1 : 0;
+            CHECK(field == "tr_seg", "%s negative transpose: the reversed cursors gave '%s', expected tr_seg",
+                  c.d.name.c_str(), field.c_str());
+        } else {
+            ++harmless;
+            CHECK(field.empty(), "%s negative transpose: no level crosses intervals, yet '%s' differs", c.d.name.c_str(),
+                  field.c_str());
+        }
+        std::printf("NEGATIVE transpose %-16s parts=%d detected=%d first=%s\n", c.d.name.c_str(), P,
+                    field.empty() ? 0 : 1, field.c_str());
+        const Run back = run(c.s->g, 8, false);
+        check_same(c, back, "after_negative_transpose", 8);
+    }
+    CHECK(tried >= 8 && detected == tried, "negative transpose: %d of %d detected (%d harmless)", detected, tried,
+          harmless);
+    std::printf("NEGATIVE transpose summary %d/%d harmless=%d\n", detected, tried, harmless);
+}
+
 void section_negative(const std::vector<Case>& cases) {
     int probe_tried = 0, probe_flagged = 0, pattern_tried = 0, pattern_flagged = 0, uniform = 0;
     re::test_hooks::JointTeam& hooks = re::test_hooks::joint_team();
@@ -1254,7 +1451,18 @@ void section_negative(const std::vector<Case>& cases) {
 
 int child(const std::string& mode) {
     const std::vector<Case> cases = prepare();
-    if (mode == "probe-off" || mode == "pattern-off") {
+    if (mode == "transpose-off") {
+        const char* e = std::getenv("XHDFE_REDUCED_PCG_JOINT_TRANSPOSE_PARALLEL");
+        CHECK(e != nullptr && std::strcmp(e, "0") == 0, "transpose-off: the switch is not 0 in the child");
+        for (const Case& c : cases) {
+            if (!c.s->ok) continue;
+            for (const int t : kTeams) {
+                const Run b = run(c.s->g, t);
+                check_same(c, b, "transpose_off", t);
+                check_transpose(c, b.r.transpose, t, "transpose_off", true);
+            }
+        }
+    } else if (mode == "probe-off" || mode == "pattern-off") {
         const char* name = mode == "probe-off" ? "XHDFE_REDUCED_PCG_JOINT_PROBE_PARALLEL"
                                                : "XHDFE_REDUCED_PCG_JOINT_PATTERN_PARALLEL";
         const char* e = std::getenv(name);
@@ -1290,8 +1498,8 @@ int child(const std::string& mode) {
 
 int spawn(const char* self, const std::string& mode, const std::vector<std::string>& set) {
     const char* drop[] = {"XHDFE_REDUCED_PCG_JOINT_PROBE_PARALLEL=", "XHDFE_REDUCED_PCG_JOINT_PATTERN_PARALLEL=",
-                          "XHDFE_REDUCED_PCG_JOINT_VALUES_PARALLEL=", "OMP_THREAD_LIMIT=", "OMP_DYNAMIC=",
-                          "OMP_MAX_ACTIVE_LEVELS="};
+                          "XHDFE_REDUCED_PCG_JOINT_VALUES_PARALLEL=", "XHDFE_REDUCED_PCG_JOINT_TRANSPOSE_PARALLEL=",
+                          "OMP_THREAD_LIMIT=", "OMP_DYNAMIC=", "OMP_MAX_ACTIVE_LEVELS="};
     std::vector<std::string> env;
     for (char** e = environ; *e != nullptr; ++e) {
         const std::string entry(*e);
@@ -1316,7 +1524,8 @@ int spawn(const char* self, const std::string& mode, const std::vector<std::stri
 }
 
 int parent(const char* argv0) {
-    for (const char* name : {"XHDFE_REDUCED_PCG_JOINT_PROBE_PARALLEL", "XHDFE_REDUCED_PCG_JOINT_PATTERN_PARALLEL"}) {
+    for (const char* name : {"XHDFE_REDUCED_PCG_JOINT_PROBE_PARALLEL", "XHDFE_REDUCED_PCG_JOINT_PATTERN_PARALLEL",
+                             "XHDFE_REDUCED_PCG_JOINT_TRANSPOSE_PARALLEL"}) {
         const char* sw = std::getenv(name);
         if (sw != nullptr && std::strcmp(sw, "0") == 0) {
             std::printf("PROBE_PATTERN_TEAM_UNIT FAIL: run without %s=0 (a child sets it)\n", name);
@@ -1337,6 +1546,7 @@ int parent(const char* argv0) {
     section_capacity(cases);
     section_decisions(cases);
     section_negative(cases);
+    section_transpose(cases);
 #if defined(__linux__)
     const char* self = "/proc/self/exe";
 #else
@@ -1347,6 +1557,9 @@ int parent(const char* argv0) {
     CHECK(probe_off == 0, "the child with XHDFE_REDUCED_PCG_JOINT_PROBE_PARALLEL=0 ended with %d", probe_off);
     const int pattern_off = spawn(self, "pattern-off", {"XHDFE_REDUCED_PCG_JOINT_PATTERN_PARALLEL=0"});
     CHECK(pattern_off == 0, "the child with XHDFE_REDUCED_PCG_JOINT_PATTERN_PARALLEL=0 ended with %d", pattern_off);
+    const int transpose_off = spawn(self, "transpose-off", {"XHDFE_REDUCED_PCG_JOINT_TRANSPOSE_PARALLEL=0"});
+    CHECK(transpose_off == 0, "the child with XHDFE_REDUCED_PCG_JOINT_TRANSPOSE_PARALLEL=0 ended with %d",
+          transpose_off);
 #if defined(_OPENMP)
     const int limit = spawn(self, "thread-limit", {"OMP_THREAD_LIMIT=3", "OMP_DYNAMIC=FALSE"});
     CHECK(limit == 0, "the child with OMP_THREAD_LIMIT=3 ended with %d", limit);

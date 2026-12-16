@@ -1,4 +1,4 @@
-*! version 1.3.0  13dec2026
+*! version 1.4.0  17dec2026
 *! Leave-one-out connected set (KSS / LeaveOutTwoWay semantics) as a
 *! standalone sample-preparation utility on the xhdfe backend: largest
 *! connected component (firm count), iterative removal of articulation
@@ -8,7 +8,16 @@
 program define xhdfeconnected, rclass sortpreserve
     version 14.0
     syntax varlist(min=2 max=2 numeric) [if] [in] [fweight], ///
-        GENerate(name) [REPLACE THREADS(integer 0) GPU VERBose]
+        GENerate(name) [REPLACE THREADS(integer 0) GPU VERBose COMPATibility(string)]
+
+    // The XHDFE_* variables of the process act only on request (package I, 2.43.0), as in xfepout.
+    local compatibility = lower(strtrim("`compatibility'"))
+    if ("`compatibility'" == "") local compatibility "stata"
+    if (!inlist("`compatibility'", "stata", "environment")) {
+        di as err "option compatibility() must be stata or environment"
+        exit 198
+    }
+    local runtime_environment = "`compatibility'" == "environment"
 
     tokenize `varlist'
     local worker `1'
@@ -64,15 +73,9 @@ program define xhdfeconnected, rclass sortpreserve
         di as err "variable `generate' already exists (use replace)"
         exit 110
     }
-    capture drop `generate'
 
-    tempvar keepvar
-    quietly gen double `keepvar' = . if `touse'
-
-    local cfg "cfg=task=akm_leave_out_set;has_fweight=`has_fweight';"
-    local cfg "`cfg'num_threads=`threads';use_gpu=`=("`gpu'"!="")';verbose=`=("`verbose'"!="")';"
-
-    // Bind the plugin next to the active xhdfe.ado (same guards as xhdfeakm).
+    // Bind the plugin next to the active xhdfe.ado (same guards as xhdfeakm), before replace drops the target: a
+    // refused plugin leaves the data as they were (package I, 2.43.0).
     quietly findfile xhdfe.ado
     local plugin_path "`r(fn)'"
     local plugin_path : subinstr local plugin_path "xhdfe.ado" "xhdfe.plugin", all
@@ -94,15 +97,36 @@ program define xhdfeconnected, rclass sortpreserve
     local plugin_prog "__xhdfe_plugin_dispatch"
     if ("$XHDFE_PLUGIN_PATH_INTERNAL" != "" & "$XHDFE_PLUGIN_PATH_INTERNAL" != "`plugin_path'") {
         di as err "xhdfeconnected: the active session is still bound to an older xhdfe.plugin path"
-        di as err "xhdfeconnected: run discard (with no arguments) and rerun the command"
+        di as err "xhdfeconnected: restart Stata to use the current one (discard does not unload the plugin)"
         exit 498
     }
     capture program `plugin_prog', plugin using("`plugin_path'")
-    if (_rc & _rc != 110) {
+    local plugin_bind_rc = _rc
+    if (`plugin_bind_rc' & `plugin_bind_rc' != 110) {
         di as err "xhdfe.plugin could not be loaded from `plugin_path'"
-        exit _rc
+        exit `plugin_bind_rc'
     }
     global XHDFE_PLUGIN_PATH_INTERNAL "`plugin_path'"
+    // A plugin of an earlier version ignores compatibility() and reads the process environment in every call.
+    // A session keeps the plugin it loaded first, even after the file is replaced and discard.
+    if (!`plugin_bind_rc' | `"$XHDFE_AUX_COMPAT_PLUGIN_INTERNAL"' != `"`plugin_path'"') {
+        local xhdfe_buildinfo_aux_compat
+        capture plugin call `plugin_prog', "task=buildinfo"
+        if (_rc | "`xhdfe_buildinfo_aux_compat'" != "1") {
+            di as err "xhdfeconnected: the plugin loaded in this session does not support compatibility()"
+            di as err "xhdfeconnected: restart Stata to load the plugin installed with this ado (discard does not unload the plugin)"
+            exit 498
+        }
+        global XHDFE_AUX_COMPAT_PLUGIN_INTERNAL `"`plugin_path'"'
+    }
+    capture drop `generate'
+
+    tempvar keepvar
+    quietly gen double `keepvar' = . if `touse'
+
+    local cfg "cfg=task=akm_leave_out_set;has_fweight=`has_fweight';"
+    local cfg "`cfg'num_threads=`threads';use_gpu=`=("`gpu'"!="")';verbose=`=("`verbose'"!="")';"
+    local cfg "`cfg'runtime_environment=`runtime_environment';"
 
     local fw_var ""
     if (`has_fweight') {
@@ -134,6 +158,7 @@ program define xhdfeconnected, rclass sortpreserve
     local gpu_backend = cond(return(gpu_used) == 1, "cuda", "cpu")
     return local gpu_backend "`gpu_backend'"
     return local gpu_status "`gpu_status'"
+    return local compatibility "`compatibility'"
     return local cmd "xhdfeconnected"
 
     quietly gen byte `generate' = (`keepvar' == 1) if `touse'

@@ -6,7 +6,10 @@
 *   do absorption_method_declared_contract.do <mode> <leg>
 *   modes: forced_fast forced_comparable plain_fast plain_comparable forced_savefe plain_savefe
 *          request xfepout_env xfepout_plain profile_make xfepout_profile xhdfe_profile
-*   (forced_*: the runner sets XHDFE_USE_KRYLOV=1; xfepout_env as well, which xfepout does not read)
+*   (forced_*: xhdfe gets use_krylov(on) through the session list; xfepout_env: the runner sets
+*   XHDFE_USE_KRYLOV=1, which xfepout does not read)
+* Package T (16dec2026): xhdfe reads no XHDFE_ variable of the process outside compatibility(environment), so the
+* forced route and auto_team_coordination(off) (every mode) reach its fits through $XHDFE_OPTSETTINGS, set below.
 *
 * Writes amd_<leg>.txt: per fit one line "FIT <tag> rc method iterations status reason", then the
 * coefficients and the lower triangle of e(V) (xhdfe) or the signature and the sums of the
@@ -27,6 +30,10 @@ quietly findfile xhdfe.plugin
 assert `"`r(fn)'"' == `"`adopath'/xhdfe.plugin"'
 quietly findfile xfepout.plugin
 assert `"`r(fn)'"' == `"`adopath'/xfepout.plugin"'
+local amd_settings "auto_team_coordination(off)"
+if (substr("`mode'", 1, 7) == "forced_") local amd_settings "`amd_settings' use_krylov(on)"
+global XHDFE_OPTSETTINGS "`amd_settings'"
+display as text "absorption_method_declared_contract settings: $XHDFE_OPTSETTINGS"
 
 * Ten rows per worker, firms at random (well connected).
 capture program drop panel_data

@@ -1,4 +1,4 @@
-*! version 1.6.2  13dec2026
+*! version 1.7.0  17dec2026
 *! Gelbach (2016) conditional decomposition, HDFE-aware (xhdfe backend).
 *! Same compiled implementation as Python xhdfe.gelbach and R xhdfe_gelbach;
 *! inference matches Gelbach's b1x2 (unadjusted/robust/cluster, gamma0/cov0).
@@ -13,7 +13,16 @@ program define xhdfegelbach, rclass sortpreserve
           SHARES(string) SHARETOL(real 1e-12) SHARETMIN(real 3.0) ///
           FEVARMIN(real 0.35) Level(cilevel) ///
           CONNected(string) CONNectivityfes(varlist numeric min=2 max=2) ///
-          SAMPLEAudit GENerate(name) WEIGHTEDCPUROUTE(string) ]
+          SAMPLEAudit GENerate(name) WEIGHTEDCPUROUTE(string) COMPATibility(string) ]
+
+    // The XHDFE_* variables of the process act only on request (package I, 2.43.0), as in xfepout.
+    local compatibility = lower(strtrim("`compatibility'"))
+    if ("`compatibility'" == "") local compatibility "stata"
+    if (!inlist("`compatibility'", "stata", "environment")) {
+        di as err "option compatibility() must be stata or environment"
+        exit 198
+    }
+    local runtime_environment = "`compatibility'" == "environment"
 
     local weightedcpuroute = lower(strtrim(`"`weightedcpuroute'"'))
     if ("`weightedcpuroute'" != "" & !inlist("`weightedcpuroute'", "on", "off")) {
@@ -340,6 +349,7 @@ program define xhdfegelbach, rclass sortpreserve
         local cfg "`cfg'connectivity_fe_pair=`connectivity_pair_csv';"
     local cfg "`cfg'require_connected=`=("`connected'"=="require")';"
     local cfg "`cfg'use_gpu=`=("`gpu'"!="")';verbose=`=("`verbose'"!="")';"
+    local cfg "`cfg'runtime_environment=`runtime_environment';"
     if ("`weightedcpuroute'" == "on") local cfg "`cfg'weighted_cpu_route=1;"
     local cfg "`cfg'capture_sample_provenance=`sample_requested';"
     local cfg "`cfg'has_sample_output=`=("`generate'"!="")';"
@@ -377,15 +387,28 @@ program define xhdfegelbach, rclass sortpreserve
     local plugin_prog "__xhdfe_plugin_dispatch"
     if ("$XHDFE_PLUGIN_PATH_INTERNAL" != "" & "$XHDFE_PLUGIN_PATH_INTERNAL" != "`plugin_path'") {
         di as err "xhdfegelbach: the active session is still bound to an older xhdfe.plugin path"
-        di as err "xhdfegelbach: run discard (with no arguments) and rerun the command"
+        di as err "xhdfegelbach: restart Stata to use the current one (discard does not unload the plugin)"
         exit 498
     }
     capture program `plugin_prog', plugin using("`plugin_path'")
-    if (_rc & _rc != 110) {
+    local plugin_bind_rc = _rc
+    if (`plugin_bind_rc' & `plugin_bind_rc' != 110) {
         di as err "xhdfe.plugin could not be loaded from `plugin_path'"
-        exit _rc
+        exit `plugin_bind_rc'
     }
     global XHDFE_PLUGIN_PATH_INTERNAL "`plugin_path'"
+    // A plugin of an earlier version ignores compatibility() and reads the process environment in every call.
+    // A session keeps the plugin it loaded first, even after the file is replaced and discard.
+    if (!`plugin_bind_rc' | `"$XHDFE_AUX_COMPAT_PLUGIN_INTERNAL"' != `"`plugin_path'"') {
+        local xhdfe_buildinfo_aux_compat
+        capture plugin call `plugin_prog', "task=buildinfo"
+        if (_rc | "`xhdfe_buildinfo_aux_compat'" != "1") {
+            di as err "xhdfegelbach: the plugin loaded in this session does not support compatibility()"
+            di as err "xhdfegelbach: restart Stata to load the plugin installed with this ado (discard does not unload the plugin)"
+            exit 498
+        }
+        global XHDFE_AUX_COMPAT_PLUGIN_INTERNAL `"`plugin_path'"'
+    }
 
     local wpass ""
     if (`has_weight') local wpass "`wvar'"
@@ -1025,6 +1048,7 @@ program define xhdfegelbach, rclass sortpreserve
         __xgel_fewG_threshold __xgel_gpu_requested ///
         __xgel_abs_inf_valid __xgel_abs_fe_index ///
         __xgel_regular_all_valid __xgel_regularity_alpha __xgel_converged
+    return local compatibility "`compatibility'"
     return local vce "`vce'"
     return local groups "`gnames'"
     return local common_fes "`commonfes'"

@@ -11,8 +11,8 @@
 // test, g.minv == 0 exactly on the null ones), A = D^-1/2 S D^-1/2 the normalised reduced
 // matrix, D = diag(S) the tier's g.diag, delta = 2^-30 (a declared experimental constant with
 // no guarantee attached). Built in a fixed order (on the fit's team the probe's segment loop by ranges of segments,
-// the pattern's counts by rows and the values pass by columns; the probe's transpose and the other steps in series;
-// the bits do not depend on the team), in steps, each admitted in memory
+// the pattern's counts by rows, the values pass by columns and, package E, the probe's transpose by intervals of
+// segments; the other steps in series; the bits do not depend on the team), in steps, each admitted in memory
 // (peak, before it allocates, checked 64-bit counts) and in work (the construction against the
 // Jacobi work paid, no serial premium) before it runs; before the numeric factor, the whole
 // route (step 3b, briefs/P2A_STEP3B_ENERGY_STOP.md item 5: construction, the restart's
@@ -176,7 +176,8 @@ struct StepRecord {
 // the hooks' observer, never from these. The team's areas replace the step's serial transient and come out of what
 // the budget left after the step's admission, so peak_admitted() does not count them (as the G1's). The probe also
 // reports the seconds of its three phases: the reservation of its outputs (zero filled, in series), the segment loop
-// (on the team: the region, the pointers and the moves) and the transpose (in series).
+// (on the team: the region, the pointers and the moves) and the transpose (on the team since package E, in series when
+// it declines; its own report, TransposeReport, lives in the attempt's report, never in this one).
 struct TeamReport {
     int team = 0;
     int workers = 0;
@@ -336,6 +337,7 @@ struct ProbePattern {
     long long max_t = 0;
     std::uint64_t sort_units = 0;
     TeamReport probe, pattern;
+    TransposeReport transpose;  // package E (E1): the probe's transpose
 };
 ProbePattern probe_and_pattern(const internal::Geometry& g, int threads, const Hooks& hooks, std::uint64_t probe_room,
                                std::uint64_t pattern_room);
@@ -343,11 +345,15 @@ ProbePattern probe_and_pattern(const internal::Geometry& g, int threads, const H
 #if defined(XHDFE_JOINT_TEAM_TEST_HOOKS)
 // G2, tests only (defined by the build of tests/reduced_pcg_probe_pattern_team_unit.cpp, by no production build): the
 // negative controls. On the team, the probe's ranges placed in the opposite order of the parts (the pointers as the
-// serial loop's), and the pattern's counts taken in the opposite order of the rows in the prefix.
+// serial loop's), the pattern's counts taken in the opposite order of the rows in the prefix, and (package E) the
+// transpose's cursors given to its intervals in decreasing order.
 namespace test_hooks {
 struct JointTeam {
     bool reverse_blocks = false;
     bool reverse_prefix = false;
+    // Package E (E1): the transpose's cursors given to the intervals in decreasing order (each level's segments then
+    // come out of order wherever the level crosses intervals).
+    bool reverse_transpose = false;
 };
 JointTeam& joint_team() noexcept;
 }  // namespace test_hooks

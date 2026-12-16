@@ -154,8 +154,11 @@ def main(args):
         if cache=='abs':
             # Legacy CUDA deliberately does not load absorption transforms.
             # Its record keys and stored method must still be unchanged.
+            # Package C (C3, 14dec2026): the key words (bytes 32-63) now carry the XHDFE_ environment of a fit
+            # without RuntimeControls (here XHDFE_REDUCED_PCG_CUDA and the 2.38.0 levers), so a module without that
+            # summary writes other key words; the rest of the header must not change.
             headers=[p.read_bytes()[:80] for p in paths]
-            assert headers[0][:64]==headers[1][:64]
+            assert headers[0][:32]==headers[1][:32] and headers[0][64:]==headers[1][64:]
             assert all(struct.unpack_from('=i',h,76)[0]!=8 for h in headers)
         hashes=[hashlib.sha256(p.read_bytes()).hexdigest() for p in paths]
         for i,module in enumerate([args.module,args.base_cuda]):

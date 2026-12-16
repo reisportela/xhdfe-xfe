@@ -3,8 +3,11 @@
 * their ascending compact ranks (design note Verifications/perf_stata_path_20261114/
 * fase2/DESENHO_FASE2.md, section 6). Old package against new on synthetic data
 * only. tests/stata/shared_fe_coding_contract.sh runs each mode in a fresh Stata
-* process, in its own folder, with the package on XHDFE_STATA_ADOPATH and
-* XHDFE_PROFILE_CPU=1 (the positive controls read stderr):
+* process, in its own folder, with the package on XHDFE_STATA_ADOPATH and the
+* leg's settings in SF_SETTINGS (profile_cpu(on), whose lines on stderr the positive
+* controls read, among them), which reach every fit through the session list:
+* xhdfe reads no XHDFE_ variable of the process outside compatibility(environment)
+* (package T, 16dec2026):
 *
 *   fit               every case below; e() (each scalar, macro and matrix, with
 *                     names) and e(sample) (count and a signature) go to sf.dta
@@ -20,12 +23,15 @@ version 16
 clear all
 set more off
 set linesize 255
-args mode leg other
+args mode leg other scope
 local adopath : env XHDFE_STATA_ADOPATH
 while (strlen(`"`adopath'"') > 1 & substr(`"`adopath'"', -1, 1) == "/") {
     local adopath = substr(`"`adopath'"', 1, strlen(`"`adopath'"') - 1)
 }
 macro drop XHDFE_REDUCED_PCG
+local leg_settings : environment SF_SETTINGS
+global XHDFE_OPTSETTINGS `"`leg_settings'"'
+display as text `"shared_fe_coding_contract settings: $XHDFE_OPTSETTINGS"'
 
 * One effect: its levels u = 0..levels-1 on equal shares of the rows, in a fresh
 * random order, mapped to values by `expr' (a function of u).
@@ -76,6 +82,20 @@ program define sf_boundary_data
     generate double y = .5 * x1 - .25 * x2 + mod(e2n, 11) / 11 + f90 / 120 - f91 / 700 + rnormal()
 end
 
+* A text of any length posted in pieces of at most 2000 characters, i = 1, 2, ... (j = the number of pieces), so
+* that the str2045 column keeps every character (package T, 16dec2026: e() macros of today's xhdfe, among them the
+* settings and diagnostics it records, can exceed 2045 characters, which the earlier assert refused).
+capture program drop sf_post_text
+program define sf_post_text
+    args tag kind name text
+    local length = strlen(`"`macval(text)'"')
+    local pieces = max(1, ceil(`length' / 2000))
+    forvalues p = 1/`pieces' {
+        local piece = substr(`"`macval(text)'"', 2000 * (`p' - 1) + 1, 2000)
+        post SFPOST ("`tag'") ("`kind'") ("`name'") (`p') (`pieces') (`length') (`"`macval(piece)'"')
+    }
+end
+
 * rc, every e() scalar, macro and matrix (with names) and e(sample).
 capture program drop sf_record
 program define sf_record
@@ -87,8 +107,7 @@ program define sf_record
     }
     local mc : e(macros)
     foreach m of local mc {
-        assert strlen(`"`e(`m')'"') < 2045
-        post SFPOST ("`tag'") ("macro") ("`m'") (0) (0) (.) (`"`e(`m')'"')
+        sf_post_text "`tag'" macro "`m'" `"`e(`m')'"'
     }
     local mt : e(matrices)
     foreach m of local mt {
@@ -96,9 +115,8 @@ program define sf_record
         matrix `M' = e(`m')
         local rn : rownames `M'
         local cn : colnames `M'
-        assert strlen(`"`rn'"') < 2045 & strlen(`"`cn'"') < 2045
-        post SFPOST ("`tag'") ("rownames") ("`m'") (0) (0) (.) (`"`rn'"')
-        post SFPOST ("`tag'") ("colnames") ("`m'") (0) (0) (.) (`"`cn'"')
+        sf_post_text "`tag'" rownames "`m'" `"`rn'"'
+        sf_post_text "`tag'" colnames "`m'" `"`cn'"'
         forvalues i = 1/`=rowsof(`M')' {
             forvalues j = 1/`=colsof(`M')' {
                 post SFPOST ("`tag'") ("matrix") ("`m'") (`i') (`j') (`M'[`i', `j']) ("")
@@ -161,11 +179,24 @@ if ("`mode'" == "fit" | "`mode'" == "decline") {
     assert _N == cond("`mode'" == "decline", 1, 11)
 }
 else if ("`mode'" == "compare") {
+    * scope "results" (package T, 16dec2026): the e(opt_*) results, which record the leg's own settings and the
+    * routes and attempts they produce (the switch of the off leg, the verifier's index builds), are left out of
+    * both sides; every other result is compared. Without it, everything is.
+    if (!inlist("`scope'", "", "all", "results")) {
+        display as error "unknown compare scope `scope'"
+        exit 198
+    }
     use "../`other'/sf.dta", clear
+    if ("`scope'" == "results") quietly drop if substr(name, 1, 4) == "opt_" & kind != "scalar"
     rename (value text) (value_b text_b)
     tempfile b
     quietly save `b'
     use "../`leg'/sf.dta", clear
+    if ("`scope'" == "results") {
+        quietly count if substr(name, 1, 4) == "opt_" & kind != "scalar"
+        display as text "e(opt_*) macros and matrices left out (scope results): " r(N) " records"
+        quietly drop if substr(name, 1, 4) == "opt_" & kind != "scalar"
+    }
     merge 1:1 tag kind name i j using `b'
     list tag kind name i j if _merge != 3, noobs abbreviate(24)
     assert _merge == 3
@@ -175,6 +206,12 @@ else if ("`mode'" == "compare") {
     quietly count if timing & !same
     display as text "timing values not compared: " r(N)
     replace same = 1 if timing
+    * The package's version and date, e(version), are its identity, not a result: present in both, not
+    * compared (package I, 2.43.0: the reference can be an earlier release). Every other record is.
+    generate byte identity = kind == "macro" & name == "version"
+    quietly count if identity & !same
+    display as text "version identity not compared: " r(N)
+    replace same = 1 if identity
     list tag kind name i j value value_b if !same, noobs abbreviate(24)
     list tag kind name text text_b if !same & text != text_b, noobs abbreviate(24)
     assert same

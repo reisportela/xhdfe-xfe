@@ -12,7 +12,10 @@
 // (each row counted whole by one worker with the serial path's kernel; the column pointers, max_t and
 // sort_units then in series, by the serial pass's operations and order);
 // XHDFE_REDUCED_PCG_JOINT_PROBE_PARALLEL=0 and XHDFE_REDUCED_PCG_JOINT_PATTERN_PARALLEL=0 run them in
-// series. The probe's transpose and the other steps are serial. Leo Liu's fixreg assembles the rows of
+// series. Package E (E1, 15dec2026) runs the probe's transpose on the same team (contiguous intervals
+// of operator segments, the counts and cursors per interval and level, the same arrays as the serial
+// transpose; XHDFE_REDUCED_PCG_JOINT_TRANSPOSE_PARALLEL=0 runs it in series). The other steps are
+// serial. Leo Liu's fixreg assembles the rows of
 // the same matrix in parallel with a workspace per thread (assemble_joint,
 // crates/fixreg-core/src/operator.rs).
 // Non-finite values are detected on the IEEE bits (internal::finite), because the library is
@@ -182,6 +185,15 @@ bool pattern_parallel_switch() {
     return request;
 }
 
+// Package E (E1, 15dec2026): XHDFE_REDUCED_PCG_JOINT_TRANSPOSE_PARALLEL, exactly "0" keeps the probe's transpose in
+// series (the same arrays); anything else, or nothing, lets the fit's team form it. Read once per process; the
+// optimisation record has no row of its own for it (the trace's level 2 reports it).
+bool transpose_parallel_switch() {
+    return detail::runtime_cached([] {
+        return hdfe::detail::optimisation::exact_switch("XHDFE_REDUCED_PCG_JOINT_TRANSPOSE_PARALLEL", true).value;
+    });
+}
+
 // One function for the serial path and the team, never inlined into either caller (as values_columns).
 #if defined(__GNUC__) || defined(__clang__)
 #define RPCG_STEP_KERNEL __attribute__((noinline))
@@ -286,6 +298,7 @@ struct StepTeam {
     Hooks hooks;      // its observer (threads_used)
     u64 room = 0;     // bytes for the team: what the budget left after the step, the step's transient included
     TeamReport report;
+    TransposeReport transpose;  // package E (E1): the probe's transpose, reported to the attempt, never kept here
 };
 
 // One worker's areas: for the probe, the kernel's two vectors, reserved before the region for the widest segment and
@@ -587,10 +600,205 @@ bool probe_on_team(const internal::Geometry& g, const Shape& shape, ProbeData& d
     return true;
 }
 
+// The transpose level -> operator segments, in series: each level's segments in increasing order.
+void transpose_serial(const internal::Geometry& g, ProbeData& d, i64 du) {
+    d.tr_ptr.assign(static_cast<std::size_t>(g.m) + 1U, 0);
+    for (i64 pos = 0; pos < du; ++pos) ++d.tr_ptr[static_cast<std::size_t>(d.u_idx[static_cast<std::size_t>(pos)]) + 1U];
+    for (int i = 0; i < g.m; ++i) d.tr_ptr[static_cast<std::size_t>(i) + 1U] += d.tr_ptr[static_cast<std::size_t>(i)];
+    d.tr_seg.resize(static_cast<std::size_t>(du));
+    std::vector<i64> cursor(d.tr_ptr.begin(), d.tr_ptr.end() - 1);
+    for (int t = 0; t < g.L_op; ++t)
+        for (i64 pos = d.u_ptr[static_cast<std::size_t>(t)]; pos < d.u_ptr[static_cast<std::size_t>(t) + 1U]; ++pos)
+            d.tr_seg[static_cast<std::size_t>(cursor[static_cast<std::size_t>(d.u_idx[static_cast<std::size_t>(pos)])]++)] = t;
+}
+
+// A worker's marks in the transpose's three regions, 128 bytes from its neighbours' (as ProbeArea's): in the regions
+// of the intervals (the counts, the filling) a worker is marked once it ran an interval with entries; in the region
+// of the blocks of levels, once it ran a block.
+struct TransposeSlot {
+    int ready[3] = {0, 0, 0};
+    int team = 0;
+    char pad[128];
+};
+
+// The parts of the transpose before its limits: the machine's capacity (the deterministic chunk target, max(48, the
+// runtime-visible processors)), at most L_op; fixed by the data and the machine, never by the team. Chosen by
+// measurement (package E, 15dec2026) over step_parts(L_op), eight times as many: on pf_difficult_10m_3fe at 10
+// threads the transpose took 90 ms against 108 ms, with 8 MB of counters against 67 MB.
+long long transpose_rule_parts(int L) {
+    return std::min<long long>(L, hdfe::detail::deterministic_chunk_target());
+}
+
+// Package E (E1, 15dec2026): the transpose on the fit's team, the same two arrays as transpose_serial, element by
+// element. P contiguous intervals of [0, L_op), balanced by the entries (u_ptr, internal::part_begin of du): each
+// interval counts its entries per level into its own row of P x m counters (32 bits, du checked); the levels'
+// totals are summed in 64 bits into tr_ptr and each interval's counts become its cursors within each level, in
+// increasing order of the intervals (by blocks of levels, so each row is read contiguously);
+// tr_ptr's prefix in series; then each interval fills its segments in increasing order. Within a level the segments
+// therefore come out increasing, as transpose_serial leaves them (the values pass sums in that order). No atomics;
+// every area is reserved before the regions, out of `team.room`. P = min(the rule's parts, du / m, what the room
+// admits): the counters never exceed the output. The room's share is reckoned with the workers' slots of the
+// machine's capacity (the deterministic chunk target, as the rule), never with the team asked for, so the same data
+// and room give the same P for every team (volta 2, Astra's round 14, finding 4). Below two intervals, the switch
+// off, a team of one or above that capacity, a nested region or a failed reservation: false, the serial path (tr_ptr
+// and tr_seg untouched).
+bool transpose_on_team(const internal::Geometry& g, ProbeData& d, i64 du, StepTeam& team) {
+    TransposeReport& r = team.transpose;
+    r = TransposeReport();
+    const int capacity = hdfe::detail::deterministic_chunk_target();
+    const int L = g.L_op;
+    const int m = g.m;
+    if (!transpose_parallel_switch()) {
+        r.limit = "switch";
+        return false;
+    }
+    if (team.threads < 2 || team.threads > capacity) {
+        r.limit = "team";
+        return false;
+    }
+    if (L < 2 || m < 1 || du < 2) {
+        r.limit = "shape";
+        return false;
+    }
+    if (step_in_region()) {
+        r.limit = "nested";
+        return false;
+    }
+    r.rule = transpose_rule_parts(L);
+    r.method_cap = du / m;  // m >= 1 above
+    // The bytes: the workers' slots of the machine's capacity (and an allocator header), the last bound and the
+    // counters' alignment, then per interval its row of counters and its bound. The counters are 32 bits: every
+    // count and cursor is at most du, checked here.
+    if (static_cast<u64>(du) > static_cast<u64>(std::numeric_limits<std::uint32_t>::max())) {
+        r.limit = "shape";
+        return false;
+    }
+    const u64 fixed = sadd(sadd(smul(uv(capacity), sizeof(TransposeSlot)), 64), 4 + 4 * 64);
+    const u64 per = sadd(smul(4, uv(m)), 4);
+    const u64 int_max = static_cast<u64>(std::numeric_limits<int>::max());
+    r.room_cap = team.room > fixed ? static_cast<long long>(std::min<u64>((team.room - fixed) / per, int_max)) : 0;
+    long long parts = r.rule;
+    r.limit = "rule";
+    if (r.method_cap < parts) {
+        parts = r.method_cap;
+        r.limit = "method";
+    }
+    if (r.room_cap < parts) {
+        parts = r.room_cap;
+        r.limit = "room";
+    }
+    if (parts < 2) return false;
+    const int P = static_cast<int>(parts);
+    internal::Buffer<std::uint32_t> counts;
+    std::vector<int> bounds;
+    std::vector<TransposeSlot> slot;
+    try {
+        counts.allocate(static_cast<std::size_t>(uv(P) * uv(m)));
+        bounds.resize(static_cast<std::size_t>(P) + 1U);
+        slot.resize(static_cast<std::size_t>(capacity));
+        d.tr_ptr.assign(static_cast<std::size_t>(m) + 1U, 0);
+        d.tr_seg.resize(static_cast<std::size_t>(du));
+    } catch (const std::exception&) {  // std::bad_alloc, or std::length_error above max_size()
+        r.limit = "alloc";
+        std::vector<i64>().swap(d.tr_ptr);
+        std::vector<int>().swap(d.tr_seg);
+        return false;
+    }
+    // The intervals: interval p starts at the first segment whose entries before it reach its share.
+    bounds[0] = 0;
+    for (int p = 1; p < P; ++p) {
+        const i64 target = internal::part_begin(du, p, P);
+        const auto it = std::lower_bound(d.u_ptr.begin(), d.u_ptr.begin() + L + 1, target);
+        bounds[static_cast<std::size_t>(p)] =
+            std::max(bounds[static_cast<std::size_t>(p) - 1U], std::min(L, static_cast<int>(it - d.u_ptr.begin())));
+    }
+    bounds[static_cast<std::size_t>(P)] = L;
+    const std::size_t um = static_cast<std::size_t>(m);
+    std::uint32_t* const c = counts.data();
+    const int* const idx = d.u_idx.data();
+    const i64* const ptr = d.u_ptr.data();
+    TransposeSlot* const own_slot = slot.data();
+    const auto mark = [own_slot](int region) {
+        TransposeSlot& own = own_slot[internal::thread_slot()];
+        own.team = std::max(own.team, step_region_team());
+        own.ready[region] = 1;
+    };
+    // 1. Each interval's counts, in its own row.
+    {
+        const internal::Team crew(team.threads, team.hooks, P);
+        crew.run(P, [&](int p) {
+            std::uint32_t* row = c + static_cast<std::size_t>(p) * um;
+            std::fill(row, row + um, 0U);
+            const i64 first = ptr[bounds[static_cast<std::size_t>(p)]];
+            const i64 last = ptr[bounds[static_cast<std::size_t>(p) + 1U]];
+            if (first < last) mark(0);
+            for (i64 pos = first; pos < last; ++pos) ++row[static_cast<std::size_t>(idx[pos])];
+        });
+    }
+    // 2. Per block of levels: the totals into tr_ptr[l + 1] (64 bits) and each interval's cursor within the level,
+    // in increasing order of the intervals.
+    const int blocks = step_parts(m);
+    bool reverse = false;
+#if defined(XHDFE_JOINT_TEAM_TEST_HOOKS)
+    reverse = test_hooks::joint_team().reverse_transpose;
+#endif
+    {
+        i64* const total = d.tr_ptr.data() + 1;
+        const internal::Team crew(team.threads, team.hooks, blocks);
+        crew.run(blocks, [&](int b) {
+            mark(1);
+            const std::size_t l0 = static_cast<std::size_t>(internal::part_begin(m, b, blocks));
+            const std::size_t l1 = static_cast<std::size_t>(internal::part_begin(m, b + 1, blocks));
+            for (int q = 0; q < P; ++q) {
+                const int p = reverse ? P - 1 - q : q;
+                std::uint32_t* row = c + static_cast<std::size_t>(p) * um;
+                for (std::size_t l = l0; l < l1; ++l) {
+                    const std::uint32_t n = row[l];
+                    row[l] = static_cast<std::uint32_t>(total[l]);
+                    total[l] += n;
+                }
+            }
+        });
+    }
+    for (int i = 0; i < m; ++i) d.tr_ptr[static_cast<std::size_t>(i) + 1U] += d.tr_ptr[static_cast<std::size_t>(i)];
+    // 3. Each interval fills its segments, in increasing order, from its cursors.
+    {
+        const i64* const start = d.tr_ptr.data();
+        int* const seg = d.tr_seg.data();
+        const internal::Team crew(team.threads, team.hooks, P);
+        crew.run(P, [&](int p) {
+            if (ptr[bounds[static_cast<std::size_t>(p)]] < ptr[bounds[static_cast<std::size_t>(p) + 1U]]) mark(2);
+            std::uint32_t* row = c + static_cast<std::size_t>(p) * um;
+            for (int t = bounds[static_cast<std::size_t>(p)]; t < bounds[static_cast<std::size_t>(p) + 1U]; ++t)
+                for (i64 pos = ptr[t]; pos < ptr[t + 1]; ++pos) {
+                    const std::size_t l = static_cast<std::size_t>(idx[pos]);
+                    seg[static_cast<std::size_t>(start[l] + row[l]++)] = t;
+                }
+        });
+    }
+    // The largest team formed; the most workers with an interval of entries in one region of the intervals, and the
+    // workers of the region of the blocks.
+    int in_counts = 0, in_blocks = 0, in_filling = 0, formed = 1;
+    for (const TransposeSlot& w : slot) {
+        in_counts += w.ready[0];
+        in_blocks += w.ready[1];
+        in_filling += w.ready[2];
+        formed = std::max(formed, w.team);
+    }
+    r.parts = P;
+    r.team = formed;
+    r.interval_workers = std::max(1, std::max(in_counts, in_filling));
+    r.block_workers = std::max(1, in_blocks);
+    r.bytes = static_cast<std::size_t>(
+        std::min<u64>(sadd(fixed, smul(uv(P), per)), std::numeric_limits<std::size_t>::max()));
+    return true;
+}
+
 // The probe (note, section 1, step 0; correction 2): the segment loop on the fit's team when `team` allows it
-// (probe_on_team), otherwise in series, both with probe_segments; then the transpose, in series. With a team, its
-// report receives what the loop did and the seconds of the three phases (the outputs' reservation, the loop with its
-// pointers and moves, the transpose).
+// (probe_on_team), otherwise in series, both with probe_segments; then the transpose, on the team when `team` allows
+// it (transpose_on_team, package E), otherwise in series. With a team, its report receives what the loop and the
+// transpose did and the seconds of the three phases (the outputs' reservation, the loop with its pointers and moves,
+// the transpose).
 void run_probe(const internal::Geometry& g, const Shape& shape, ProbeData& d, Sizes& sizes, StepTeam* team = nullptr) {
     const auto reserve_start = std::chrono::steady_clock::now();
     const int nb = g.nb;
@@ -616,14 +824,7 @@ void run_probe(const internal::Geometry& g, const Shape& shape, ProbeData& d, Si
     sizes.pairs = pairs + dx;
     const auto transpose_start = std::chrono::steady_clock::now();
     // The transpose level -> operator segments, increasing.
-    d.tr_ptr.assign(static_cast<std::size_t>(g.m) + 1U, 0);
-    for (i64 pos = 0; pos < du; ++pos) ++d.tr_ptr[static_cast<std::size_t>(d.u_idx[static_cast<std::size_t>(pos)]) + 1U];
-    for (int i = 0; i < g.m; ++i) d.tr_ptr[static_cast<std::size_t>(i) + 1U] += d.tr_ptr[static_cast<std::size_t>(i)];
-    d.tr_seg.resize(static_cast<std::size_t>(du));
-    std::vector<i64> cursor(d.tr_ptr.begin(), d.tr_ptr.end() - 1);
-    for (int t = 0; t < L_op; ++t)
-        for (i64 pos = d.u_ptr[static_cast<std::size_t>(t)]; pos < d.u_ptr[static_cast<std::size_t>(t) + 1U]; ++pos)
-            d.tr_seg[static_cast<std::size_t>(cursor[static_cast<std::size_t>(d.u_idx[static_cast<std::size_t>(pos)])]++)] = t;
+    if (team == nullptr || !transpose_on_team(g, d, du, *team)) transpose_serial(g, d, du);
     if (team != nullptr) {
         team->report.reserve_seconds = std::chrono::duration<double>(loop_start - reserve_start).count();
         team->report.loop_seconds = std::chrono::duration<double>(transpose_start - loop_start).count();
@@ -1492,6 +1693,7 @@ ProbePattern probe_and_pattern(const internal::Geometry& g, int threads, const H
     probe.room = probe_room;
     run_probe(g, shape, d, out.sizes, &probe);
     out.probe = probe.report;
+    out.transpose = probe.transpose;
     StepTeam pattern;
     pattern.threads = probe.threads;
     pattern.hooks = hooks;
@@ -1774,6 +1976,7 @@ struct BuildContext {
         probe_crew.room = room_after(EscalationStep::Probe, probe_transient);
         run_probe(g, shape, d, sz, &probe_crew);
         e.probe_report_ = probe_crew.report;
+        if (req.transpose != nullptr) *req.transpose = probe_crew.transpose;  // package E (E1): to the attempt
         un.probe = sadd(smul(uv(g.C_op), sort_log), sadd(uv(sz.sum_d), uv(sz.sum_x)));
         un.construction = un.probe;  // the first step: charged exactly once it ran (at most its bound)
         for (StepRecord& r : e.steps_)

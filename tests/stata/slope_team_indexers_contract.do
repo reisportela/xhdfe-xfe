@@ -1,7 +1,7 @@
 * Phase 5a of the Stata-path plan: the identifier builds of the route with
 * heterogeneous slopes on the team, through the plugin. Synthetic data only, made
 * here from fixed seeds. tests/stata/slope_team_indexers_contract.sh runs the legs
-* (the new package, the new package with XHDFE_SLOPE_TEAM_INDEXERS=0, the frozen
+* (the new package, the new package with slope_team_indexers(off), the frozen
 * package), each in a fresh Stata process, and compares their text files line for
 * line.
 *
@@ -43,6 +43,12 @@ quietly findfile xhdfe.plugin
 assert `"`r(fn)'"' == `"`adopath'/xhdfe.plugin"'
 quietly findfile xfepout.plugin
 assert `"`r(fn)'"' == `"`adopath'/xfepout.plugin"'
+* Package T (16dec2026): xhdfe reads no XHDFE_ variable of the process outside compatibility(environment). The
+* runner gives each leg its settings in STI_SETTINGS (profile_cpu(on), and slope_team_indexers(off) in the off leg),
+* which reach every fit through this session list; the controls on stderr show the route.
+local leg_settings : environment STI_SETTINGS
+global XHDFE_OPTSETTINGS `"`leg_settings'"'
+display as text `"slope_team_indexers_contract settings: $XHDFE_OPTSETTINGS"'
 
 capture program drop sti_data
 program define sti_data

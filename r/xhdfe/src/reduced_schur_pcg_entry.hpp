@@ -122,11 +122,21 @@ struct ReducedPcgOutcome {
     bool joint_cuda_requested = false;  // input: the Stata fit admitted this route
     int joint_cuda_discarded = 0;        // begun search steps of a declined hybrid attempt
     int joint_cuda_applications = 0;     // factor applications in the certified CUDA transform
+    // Package F, hypothesis 1 (HdfeOptions::reduced_pcg_runs): an attempt that applied the runs product was discarded
+    // and repeated on the cells; the fit writes no absorption-cache entry.
+    bool runs_transient = false;
 };
 
 // Explicit per-fit options override the default, which reads the process
 // environment once and is off unless XHDFE_REDUCED_PCG_SPLIT is exactly "1".
 bool reduced_pcg_split_effective(const HdfeOptions& options) noexcept;
+
+// Package F, hypothesis 1: the runs product of the CPU tier. The built-in value
+// (on) is that of a fit with no request of its own, in every interface, and the
+// next line is its only switch. Off (HdfeOptions::reduced_pcg_runs) gives the
+// order of the sums without the runs, bit for bit. No environment variable is read.
+constexpr bool kReducedPcgRunsBuiltIn = true;
+bool reduced_pcg_runs_effective(const HdfeOptions& options) noexcept;
 
 // XHDFE_REDUCED_PCG_TRACE (stderr): 1 prints plan, phase, column and final
 // lines at constant cost; 2 adds the verified rel of each column. Read once,
@@ -177,6 +187,11 @@ public:
     // True when a line was kept and is now the fit's final line; false when
     // nothing was kept (the caller then prints its own line).
     bool publish(const char* fallback) noexcept;
+    // Package D (D4, 14dec2026): prints the kept line now, as if it had never been
+    // kept, and disarms the keep (the regressor holds the final line of an accepted
+    // CUDA attempt until a normal-equation restart can no longer replace it). Does
+    // nothing when nothing was kept.
+    void release() noexcept;
 
 private:
     bool active_ = false;
@@ -225,6 +240,10 @@ std::optional<AbsorptionResult> absorb_reduced_pcg_cuda(
 // The outcome, when given, receives the status, reason and iterations.
 // allow_joint false keeps the attempt out of S1 whatever the switch (the
 // regressor passes false for the E1 projection of a fit with saved effects).
+// allow_runs (package F, hypothesis 1) is true only when the fit has no
+// absorption cache, structure cache or mobility profile in effect and is not
+// that projection; the runs product still needs the fit's effective switch
+// (reduced_pcg_runs_effective) and its own admission.
 std::optional<AbsorptionResult> absorb_reduced_pcg(
     const Eigen::Ref<const Eigen::VectorXd>& y,
     const Eigen::Ref<const Eigen::MatrixXd>& X,
@@ -232,7 +251,8 @@ std::optional<AbsorptionResult> absorb_reduced_pcg(
     const HdfeOptions& options,
     double accept_trigger,
     ReducedPcgOutcome* outcome = nullptr,
-    bool allow_joint = true);
+    bool allow_joint = true,
+    bool allow_runs = false);
 
 }  // namespace detail
 }  // namespace hdfe

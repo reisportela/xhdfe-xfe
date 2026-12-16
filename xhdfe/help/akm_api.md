@@ -1,6 +1,6 @@
 # AKM/KSS and the leave-out connected sample
 
-Package documentation version: 2.42.0.20261213.
+Package documentation version: 2.43.0.20261217.
 
 `xhdfe.akm.leave_out_set()` corresponds to Stata's `xhdfeconnected` and R's
 `xhdfe_akm_leave_out_set()`. `xhdfe.akm.akm_kss()` corresponds to

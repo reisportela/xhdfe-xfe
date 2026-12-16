@@ -20,6 +20,7 @@
 #include <omp.h>
 #endif
 
+#include "hdfe/audit_environment.hpp"
 #include "hdfe/hdfe_regressor_v11.hpp"
 #include "fe_absorption_cuda.hpp"
 #include "xhdfe_stata_buildinfo.hpp"
@@ -463,6 +464,16 @@ void maybe_save_gpu_diagnostics(const std::optional<std::string>& s_gpu_status_c
     maybe_save_scalar(s_gpu_absorption_iterations, gpu_absorption_iterations);
 }
 
+// Package G (G4, 15dec2026): sets the scalar to 1 when the caller asked for an optional file (mode write, or a path
+// given) and the call could not write it; else it keeps the caller's value. The result is as it would be: nothing
+// here throws, and a scalar that cannot be saved is left as it is.
+void maybe_save_failed_write(const std::optional<std::string>& name,
+                             const hdfe::v11::OptionalFileWrite& write) noexcept {
+    if (name && !name->empty() && write.requested && write.failed) {
+        (void)SF_scal_save(const_cast<char*>(name->c_str()), 1.0);
+    }
+}
+
 void maybe_store_dof_table(const std::optional<std::string>& name,
                            const hdfe::HdfeResults& res) {
     if (!name || name->empty()) {
@@ -546,7 +557,43 @@ STDLL stata_call(int argc, char* argv[]) {
         ParsedArgs args(argc, argv);
 
         if (auto task = args.get_optional("task"); task && *task == "buildinfo") {
+            // The capability the ado checks before a call: this plugin reads runtime_environment (compatibility()).
+            const auto rc = SF_macro_save(const_cast<char*>("_xfepout_buildinfo_compat"), const_cast<char*>("1"));
+            if (rc != 0) return rc;
             return xhdfe_stata::save_buildinfo("xfepout");
+        }
+
+        // runtime_environment=0, compatibility(stata) (the ado's default): the engine takes its settings from the
+        // command's options alone, as xhdfe's do under optsettings(). The six settings of the dedicated options are
+        // RuntimeControls of this call, without the process environment, and nothing is written into it.
+        // runtime_environment=1, compatibility(environment), or the argument absent (an ado of an earlier version):
+        // the path of version 1.14.10, unchanged: the engine reads the XHDFE_* variables of the process, and the
+        // dedicated options are set there for the call (ScopedEnvVar, below).
+        bool runtime_environment = true;
+        if (auto val = args.get_optional("runtime_environment")) {
+            runtime_environment = parse_bool(*val, "runtime_environment");
+        }
+        std::optional<hdfe::detail::RuntimeControls> runtime_controls;
+        std::optional<hdfe::detail::ScopedAuditEnvironment> runtime_scope;
+        if (!runtime_environment) {
+            constexpr std::pair<const char*, const char*> dedicated[] = {
+                {"mobility_profile", "XHDFE_MOBILITY_PROFILE"},
+                {"mobility_profile_mode", "XHDFE_MOBILITY_MODE"},
+                {"absorption_cache", "XHDFE_ABSORPTION_CACHE"},
+                {"absorption_cache_mode", "XHDFE_ABSORPTION_CACHE_MODE"},
+                {"fe_structure_cache", "XHDFE_FE_STRUCTURE_CACHE"},
+                {"fe_structure_cache_mode", "XHDFE_FE_STRUCTURE_MODE"}};
+            hdfe::detail::RuntimeControls::Values choices;
+            for (const auto& [argument, setting] : dedicated) {
+                if (auto value = args.get_optional(argument); value && !value->empty()) {
+                    choices.insert_or_assign(
+                        setting, hdfe::detail::RuntimeSetting{std::move(*value), hdfe::detail::RuntimeOrigin::Option});
+                }
+            }
+            // Not keyed: the six names head kExcluded of the cache key's environment summary, so version 1.14.10 never
+            // put them in a key, and the key of this mode stays that one (hash_runtime_controls adds nothing).
+            runtime_controls.emplace(std::move(choices), false, nullptr, false);
+            runtime_scope.emplace(*runtime_controls);
         }
 
         const int k = parse_int(args.get_required("k"), "k");
@@ -609,39 +656,40 @@ STDLL stata_call(int argc, char* argv[]) {
             const std::string backend = normalize_gpu_backend(*val);
             gpu_backend_scope.emplace(parse_gpu_backend_override(backend));
         }
+        // The path of 1.14.10 only (runtime_environment=1 or absent); otherwise these are RuntimeControls (above).
         std::optional<ScopedEnvVar> mobility_profile_env;
         if (auto val = args.get_optional("mobility_profile")) {
-            if (!val->empty()) {
+            if (runtime_environment && !val->empty()) {
                 mobility_profile_env.emplace("XHDFE_MOBILITY_PROFILE", *val);
             }
         }
         std::optional<ScopedEnvVar> mobility_mode_env;
         if (auto val = args.get_optional("mobility_profile_mode")) {
-            if (!val->empty()) {
+            if (runtime_environment && !val->empty()) {
                 mobility_mode_env.emplace("XHDFE_MOBILITY_MODE", *val);
             }
         }
         std::optional<ScopedEnvVar> absorption_cache_env;
         if (auto val = args.get_optional("absorption_cache")) {
-            if (!val->empty()) {
+            if (runtime_environment && !val->empty()) {
                 absorption_cache_env.emplace("XHDFE_ABSORPTION_CACHE", *val);
             }
         }
         std::optional<ScopedEnvVar> absorption_cache_mode_env;
         if (auto val = args.get_optional("absorption_cache_mode")) {
-            if (!val->empty()) {
+            if (runtime_environment && !val->empty()) {
                 absorption_cache_mode_env.emplace("XHDFE_ABSORPTION_CACHE_MODE", *val);
             }
         }
         std::optional<ScopedEnvVar> fe_structure_cache_env;
         if (auto val = args.get_optional("fe_structure_cache")) {
-            if (!val->empty()) {
+            if (runtime_environment && !val->empty()) {
                 fe_structure_cache_env.emplace("XHDFE_FE_STRUCTURE_CACHE", *val);
             }
         }
         std::optional<ScopedEnvVar> fe_structure_cache_mode_env;
         if (auto val = args.get_optional("fe_structure_cache_mode")) {
-            if (!val->empty()) {
+            if (runtime_environment && !val->empty()) {
                 fe_structure_cache_mode_env.emplace("XHDFE_FE_STRUCTURE_MODE", *val);
             }
         }
@@ -850,6 +898,12 @@ STDLL stata_call(int argc, char* argv[]) {
         const std::optional<std::string> s_cuda_tail_code =
             args.get_optional("s_cuda_tail_code");
         const std::optional<std::string> s_method_used = args.get_optional("s_method_used");
+        const std::optional<std::string> s_write_failed_structure =
+            args.get_optional("s_write_failed_structure");
+        const std::optional<std::string> s_write_failed_absorption =
+            args.get_optional("s_write_failed_absorption");
+        const std::optional<std::string> s_write_failed_profile =
+            args.get_optional("s_write_failed_profile");
         const std::optional<std::string> dof_table = args.get_optional("dof_table");
 
         HdfeRegressorV11 reg(opts, threading);
@@ -883,6 +937,10 @@ STDLL stata_call(int argc, char* argv[]) {
                                    s_gpu_absorption_iterations, reg);
         maybe_save_scalar(s_cuda_tail_code, static_cast<double>(reg.cuda_tail_code()));
         maybe_save_scalar(s_method_used, static_cast<double>(static_cast<int>(reg.absorption_method_used())));
+        using hdfe::v11::OptionalFile;
+        maybe_save_failed_write(s_write_failed_structure, reg.optional_file_write(OptionalFile::FeStructureCache));
+        maybe_save_failed_write(s_write_failed_absorption, reg.optional_file_write(OptionalFile::AbsorptionCache));
+        maybe_save_failed_write(s_write_failed_profile, reg.optional_file_write(OptionalFile::MobilityProfile));
         maybe_store_dof_table(dof_table, r);
 
         if (r.sample_index.size() != r.nobs) {

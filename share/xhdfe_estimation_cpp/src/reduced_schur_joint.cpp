@@ -7,8 +7,13 @@ namespace hdfe {
 namespace reduced_pcg {
 namespace internal {
 
+// Package F, hypothesis 1 (src/reduced_schur_runs.cpp): the recurrence with the runs product.
+Decline run_group_runs_dispatch(int lanes, const Problem& p, const Config& cfg, const Geometry& g, const Team& team,
+                                Work& work, int col0, int width, Report& rep);
+
 Decline run_group_joint_dispatch(int lanes, const Problem& p, const Config& cfg, const Geometry& g, const Team& team,
                                  Work& work, int col0, int width, Report& rep) {
+    if (cfg.runs != nullptr) return run_group_runs_dispatch(lanes, p, cfg, g, team, work, col0, width, rep);
     switch (lanes) {
         case 1: return run_group_joint<1>(p, cfg, g, team, work, col0, width, rep);
         case 2: return run_group_joint<2>(p, cfg, g, team, work, col0, width, rep);

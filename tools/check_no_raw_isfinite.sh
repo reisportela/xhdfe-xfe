@@ -15,6 +15,8 @@ sources=(
   src/reduced_schur_escalation.hpp
   src/reduced_schur_joint.cpp
   src/reduced_schur_joint.hpp
+  src/reduced_schur_runs.cpp
+  src/reduced_schur_runs.hpp
   src/sparse_rank.hpp
 )
 

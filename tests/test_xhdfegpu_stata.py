@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATA = shutil.which(os.environ.get("XHDFE_TEST_STATA", "stata-mp"))
 CC = shutil.which("cc")
 HELPERS = ("xhdfegpu-install.sh", "xhdfegpu-smoke.do")
-DEMOS = ("xhdfe_example_cluster.do", "xhdfe_example_partial_out.do")
+DEMOS = ("xhdfe_example_cluster.do", "xhdfe_example_partial_out.do", "xhdfe_example_upload.do")
 MARKER = "XHDFEGPU_STATA_TEST_COMPLETE"
 ARTIFACTS = os.environ.get("XHDFE_TEST_PLUGIN_PAIR")
 

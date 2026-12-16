@@ -12,6 +12,18 @@ and after the signature adaptations. The CPU reference is authenticated by the S
 its run_group text, so that editing both copies at once cannot erase the evidence of a
 change. Negative controls (an omitted, duplicated or misdirected call; a change in the fresh
 sums, in a mask or in the refresh condition) must each fail the same check.
+
+Re-authenticated on 15dec2026 (pre-release corrections, package H; Astra's round 25, A5, read
+the two recurrences in full): the CUDA run_group of the joint factor (S1 on the device) adds,
+and only these, to the CPU text:
+  - the signature: the template parameters Hybrid and IterativeOperator, and the arguments
+    iterative_operator, joint_bytes, joint_steps and joint_probed;
+  - the debit of a begun step, max(k + 1), right before the iterative product;
+  - the Hybrid block right before `still`: the Search context, the product handed to
+    joint_step, the call (with false where the CPU passes refresh: a full CPU replacement at
+    the hand-over to the factor) and its two exits, Failed and Done.
+Each is matched as a whole, in its place, exactly once; removing, moving or altering one fails
+(the negative controls below).
 """
 import hashlib
 from pathlib import Path
@@ -26,6 +38,44 @@ SPLIT_SEARCH = '        apply_search_direction<W>(cfg, g, team, pv, q, T, work, 
 FULL_SEARCH = '        apply_operator<W>(g, team, pv, q, T, work);'
 ITERATIVE = 'iterative_operator.template apply<W>(g, team, pv, q, T, work);'
 REPLACEMENT = 'iterative_operator.template apply_replacement<W>(g, team, x, q, T, work);'
+CUDA_HEAD = 'template <int W, bool Hybrid, class IterativeOperator>\ninline Decline run_group('
+SOLVE = '\ntemplate<bool Hybrid = false, class IterativeOperator>\ninline Report solve('
+SIGNATURE_CUDA = (
+    'template <int W, bool Hybrid, class IterativeOperator>\n'
+    'inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g, const Team& team,\n'
+    '                         Work& work, int col0, int width, Report& rep, IterativeOperator& iterative_operator,\n'
+    '                         std::size_t joint_bytes, int* joint_steps, bool* joint_probed) {\n')
+SIGNATURE_CPU = (
+    'template <int W>\n'
+    'inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g, const Team& team,\n'
+    '                         Work& work, int col0, int width, Report& rep) {\n')
+DEBIT = ('        // Debit a begun step even if the device or a later check declines it.\n'
+         '        if constexpr (Hybrid) *joint_steps = std::max(*joint_steps, k + 1);\n')
+STILL = '        bool still[W];\n'
+HYBRID = '''        if constexpr (Hybrid) {
+            if (joint_slot(k) >= 0) {
+                struct Search {
+                    IterativeOperator& op;
+                    const Geometry& geometry;
+                    const Team& team;
+                    double* scratch;
+                    Work& work;
+                    int& steps;
+                } search{iterative_operator, g, team, T, work, *joint_steps};
+                const JointSearchProduct product{&search,
+                    [](void* context, const double* in, double* out, int step) {
+                        auto& state = *static_cast<Search*>(context);
+                        state.steps = std::max(state.steps, step);
+                        state.op.template apply<W>(state.geometry, state.team, in, out, state.scratch, state.work);
+                    }, joint_bytes, joint_probed};
+                const JointOutcome outcome = joint_step<W>(p, cfg, g, team, work, col0, width, rep,
+                    lane, k, max_iter, gv, x, r, pv, q, T, vbar, corr, col, minv, diag,
+                    t_iterate, false, &k, &t_iterate, product);
+                if (outcome == JointOutcome::Failed) return finish(Decline::Joint);
+                if (outcome == JointOutcome::Done) break;
+            }
+        }
+'''
 
 
 def cpu_run_group():
@@ -40,12 +90,21 @@ def cpu_run_group():
     return expected
 
 
+def admitted_insertion(text, block, before, what):
+    """The block, exactly once, and right before `before`; the text without it."""
+    assert text.count(block) == 1, f'the {what} must appear exactly once, unaltered'
+    assert text.count(block + before) == 1, f'the {what} must stay in its place'
+    return text.replace(block, '', 1)
+
+
 def check(new, expected):
-    a = new.index('template <int W, class IterativeOperator>\ninline Decline run_group(')
-    b = new.index('\ntemplate<class IterativeOperator>\ninline Report solve(', a)
+    a = new.index(CUDA_HEAD)
+    b = new.index(SOLVE, a)
     actual = new[a:b].rstrip()
-    actual = actual.replace('template <int W, class IterativeOperator>', 'template <int W>', 1)
-    actual = actual.replace('Report& rep, IterativeOperator& iterative_operator)', 'Report& rep)', 1)
+    assert actual.startswith(SIGNATURE_CUDA), 'the signature of the CUDA run_group changed'
+    actual = SIGNATURE_CPU + actual[len(SIGNATURE_CUDA):]
+    actual = admitted_insertion(actual, DEBIT, '        ' + ITERATIVE, 'debit of a begun step')
+    actual = admitted_insertion(actual, HYBRID, STILL, 'Hybrid block')
     assert actual.count(ITERATIVE) == 1, 'the iterative product must go to the adapter exactly once, on pv'
     assert actual.count(REPLACEMENT) == 1, 'the replacement must go to the adapter exactly once, on x'
     actual = actual.replace(ITERATIVE, 'apply_operator<W>(g, team, pv, q, T, work);', 1)
@@ -61,6 +120,9 @@ def negative_controls(new):
     fresh = 'acc[3 * W + w] += xv * gv[base + w];'
     mask = '                    if (!act[w]) continue;\n                    const double rv = gv[base + w] - q[base + w];'
     refresh = 'const bool refresh = any_candidate || periodic || any_enter;'
+    product = '        ' + ITERATIVE + '\n'
+    exits = ('                if (outcome == JointOutcome::Failed) return finish(Decline::Joint);\n'
+             '                if (outcome == JointOutcome::Done) break;\n')
     return {
         'replacement omitted': once(new, REPLACEMENT, ''),
         'replacement duplicated': once(new, REPLACEMENT, REPLACEMENT + '\n            ' + REPLACEMENT),
@@ -73,6 +135,20 @@ def negative_controls(new):
         'fresh sums changed': once(new, fresh, 'acc[3 * W + w] += xv * xv;'),
         'mask dropped': once(new, mask, mask.replace('if (!act[w]) continue;\n', '')),
         'refresh condition changed': once(new, refresh, 'const bool refresh = any_candidate || periodic;'),
+        # 15dec2026: the admitted insertions removed, moved or altered, and the signature altered.
+        'signature without joint_probed': once(new, SIGNATURE_CUDA,
+                                               SIGNATURE_CUDA.replace(', bool* joint_probed', '')),
+        'debit removed': once(new, DEBIT, ''),
+        'debit after the product': once(new, DEBIT + product, product + DEBIT),
+        'debit of k': once(new, DEBIT, DEBIT.replace('k + 1', 'k')),
+        'debit duplicated': once(new, DEBIT, DEBIT + DEBIT),
+        'Hybrid block removed': once(new, HYBRID, ''),
+        'Hybrid block after still': once(new, HYBRID + STILL, STILL + HYBRID),
+        'Hybrid block with refresh': once(new, HYBRID, HYBRID.replace('t_iterate, false,', 't_iterate, refresh,')),
+        'Hybrid block without the step count': once(new, HYBRID,
+                                                    HYBRID.replace('state.steps = std::max(state.steps, step);\n', '')),
+        'Hybrid exits swapped': once(new, exits, exits.replace('Failed', 'Done', 1).replace('Done) break', 'Failed) break')),
+        'Hybrid block duplicated': once(new, HYBRID, HYBRID + HYBRID),
     }
 
 
@@ -88,8 +164,8 @@ def main():
         except AssertionError:
             continue
         raise AssertionError('negative control passed the check: ' + name)
-    print('CUDA_CONTROLLER_SOURCE_PARITY_PASS two substitutions, CPU reference authenticated, '
-          f'{len(controls)} negative controls rejected')
+    print('CUDA_CONTROLLER_SOURCE_PARITY_PASS two substitutions, the signature, the debit and the Hybrid block '
+          f'admitted, CPU reference authenticated, {len(controls)} negative controls rejected')
 
 
 if __name__ == '__main__':

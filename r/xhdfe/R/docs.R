@@ -148,7 +148,7 @@
 #'
 #' @references
 #' Portela, Miguel, and Tiago Tavares. 2026. "xhdfe: High-dimensional fixed
-#' effects regression via a C++ backend." Version 2.42.0.
+#' effects regression via a C++ backend." Version 2.43.0.
 #' \url{https://github.com/reisportela/xhdfe-xfe}
 #'
 #' Cornelissen, Thomas. 2008. "The Stata command felsdvreg to fit a linear
@@ -296,7 +296,9 @@ NULL
 #'       na.action = c("omit", "fail"),
 #'       reduced_pcg = NULL, reduced_pcg_cuda = NULL,
 #'       weighted_cpu_route = FALSE, reduced_pcg_apply_fine = NULL,
-#'       slope_solver = NULL, slope_scores = NULL, slope_csr_owner = NULL)
+#'       slope_solver = NULL, slope_scores = NULL, slope_csr_owner = NULL,
+#'       reduced_pcg_joint = NULL, reduced_pcg_runs = NULL,
+#'       reduced_pcg_split = NULL)
 #'
 #' @param fml a model formula with up to three \code{|}-separated parts:
 #'   \code{y ~ regressors | fixed effects | endogenous ~ instruments}.
@@ -574,7 +576,24 @@ NULL
 #'       forward plus backward sweeps.
 #'     \item \code{"jacobi"}: Jacobi sweeps (see \code{jacobi_relaxation}).
 #'     \item \code{"schwarz"} (aliases \code{"pcg"}, \code{"schwarz-pcg"}):
-#'       the additive-Schwarz / preconditioned conjugate-gradient demeaner.
+#'       the additive-Schwarz / preconditioned conjugate-gradient demeaner,
+#'       on the CPU only. It requires at least two absorbed fixed effects,
+#'       no weights, no \code{save_fe}, no heterogeneous slopes, at most 16
+#'       absorbed columns counting the response (the constant and the
+#'       instruments count when they are absorbed) and no forced Krylov
+#'       route (\code{XHDFE_USE_KRYLOV=1}). Otherwise, or when the absorber
+#'       does not converge, the fit stops with an error and no estimates;
+#'       use \code{"auto"} instead. Earlier releases accepted the request
+#'       on CUDA, with heterogeneous slopes and without fixed effects, where
+#'       another route produced the transform and the fit still reported
+#'       \code{"schwarz"}; these requests are now errors. The method used is
+#'       \code{"schwarz"} (code 4) when, and only when, this absorber
+#'       produced the published transform; a transform read from an
+#'       absorption-cache record written by 2.42.0 or earlier reports the
+#'       method stored with it. \code{"auto"} can try it by itself; when it
+#'       abandons the attempt, the fit reports the route that completed it:
+#'       its own method when it has one (\code{"mlsmr"}, code 6, after an
+#'       MLSMR repair, for example), otherwise the sweep selected for the fit.
 #'     \item \code{"lsmr"} (aliases \code{"plain-lsmr"},
 #'       \code{"plain_lsmr"}): a matrix-free LSMR Krylov absorber.
 #'     \item \code{"mlsmr"} (aliases \code{"modified-lsmr"},
@@ -865,6 +884,39 @@ NULL
 #' @param slope_csr_owner optional logical for parallel sparse assembly.
 #'   \code{NULL} enables it with an explicit solver mode, or follows
 #'   \code{XHDFE_EXPERIMENT_NETWORK_CSR_OWNER=1} for an environment solver request.
+#' @param reduced_pcg_joint the joint factor of the CPU reduced-system tier for
+#'   this fit: a read-only probe of the recurrence asks for an exact factor of
+#'   the reduced system where it pays. \code{TRUE} on, \code{FALSE} off,
+#'   \code{NULL} (default) the process value, the environment variable
+#'   \code{XHDFE_REDUCED_PCG_JOINT} (read once per process; \code{0} off,
+#'   \code{1} on) and otherwise on.
+#' @param reduced_pcg_runs whether the CPU reduced-system tier may work on runs
+#'   of consecutive periods instead of on every observation, which can shorten
+#'   the iterations in panels where each unit spends many periods in a row in
+#'   the same group, such as monthly employment panels. \code{NULL} (default)
+#'   and \code{TRUE} leave it on, \code{FALSE} turns it off, and the process
+#'   environment never sets it. A fixed rule then decides whether the fit takes
+#'   the runs: a \code{"reghdfe-comparable"} CPU fit with three additive
+#'   effects, where the tier eliminates the largest, one of the other two has
+#'   more than 256 levels and the other 65 to 256; up to eight columns, counting
+#'   the outcome; no weights, slopes, saved effects, cache or mobility profile; a
+#'   joint factor too large for its budget with many iterations still ahead; and
+#'   runs of at least eight periods on average. Where the runs do not act, the
+#'   results are the same either way. Where they act, the last digits of the
+#'   results change, within the precision of the mode; \code{FALSE} restores the
+#'   earlier order of the sums.
+#' @param reduced_pcg_split the experimental short-effect operator of the CPU
+#'   reduced-system tier, as Stata's \code{reducedpcgsplit()}: a
+#'   \code{"reghdfe-comparable"} CPU fit where the confirmed Chat stopping rule
+#'   applies, with three absorbed effects, leaving one transposed effect and one
+#'   of 2 to 64 levels after elimination; no weights, slopes or saved effects.
+#'   It applies to the search direction; residual replacement, stopping and the
+#'   certificate use the original operator. Asking for it keeps the runs of
+#'   \code{reduced_pcg_runs} out of the fit, also when the split then does not
+#'   apply. \code{TRUE} on, \code{FALSE} off,
+#'   \code{NULL} (default) the environment variable
+#'   \code{XHDFE_REDUCED_PCG_SPLIT} (read once per process; exactly \code{1} on)
+#'   and otherwise off.
 #'
 #' @section Absorbing fixed effects:
 #' The second formula part lists the fixed effects to absorb; each term is
@@ -1675,7 +1727,7 @@ NULL
 #'
 #' @references
 #' Portela, Miguel, and Tiago Tavares. 2026. "xhdfe: High-dimensional fixed
-#' effects regression via a C++ backend." Version 2.42.0.
+#' effects regression via a C++ backend." Version 2.43.0.
 #' \url{https://github.com/reisportela/xhdfe-xfe}
 #'
 #' Correia, Sergio. 2016. "reghdfe: Estimating linear models with multi-way
@@ -1849,7 +1901,9 @@ NULL
 #'           backend = c("default", "cpu", "cuda", "metal"),
 #'           reduced_pcg = NULL, reduced_pcg_cuda = NULL,
 #'           weighted_cpu_route = FALSE, reduced_pcg_apply_fine = NULL,
-#'           slope_solver = NULL, slope_scores = NULL, slope_csr_owner = NULL)
+#'           slope_solver = NULL, slope_scores = NULL, slope_csr_owner = NULL,
+#'           reduced_pcg_joint = NULL, reduced_pcg_runs = NULL,
+#'           reduced_pcg_split = NULL)
 #'
 #' @param y numeric outcome vector (no \code{NA}s).
 #' @param X numeric design matrix (or \code{data.frame}/vector coerced to
@@ -1977,6 +2031,12 @@ NULL
 #'   see \code{\link{xhdfe}}.
 #' @param slope_csr_owner optional logical for parallel sparse assembly;
 #'   see \code{\link{xhdfe}}.
+#' @param reduced_pcg_joint,reduced_pcg_runs,reduced_pcg_split \code{NULL}
+#'   (default), \code{TRUE} or \code{FALSE}: the joint factor of that tier, its
+#'   product through runs of consecutive periods and its experimental
+#'   short-effect operator, on CPU fits only; asking for the operator keeps the
+#'   runs out of the fit, also when it then does not apply; see
+#'   \code{\link{xhdfe}}.
 #'
 #' @return The same \code{"xhdfe"} object documented in
 #'   \code{\link{xhdfe}} (see its \emph{Value} section for every field),

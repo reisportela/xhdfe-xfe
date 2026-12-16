@@ -93,9 +93,12 @@ def child(args) -> int:
     core = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(core)
     y, X, fes = design(args.order)
+    # Package T (16dec2026): since 2.32.0 the reduced-system tier, on by default, publishes these fits (method 8)
+    # whatever the sweep selector chose; reduced_pcg=False leaves the route to the selector this test is about, as
+    # when it was written.
     reg = core.HdfeRegressor(
         se_type="robust", tol=1e-8, drop_singletons=False, num_threads=args.threads,
-        absorption_method="auto", tolerance_mode="reghdfe-comparable")
+        absorption_method="auto", tolerance_mode="reghdfe-comparable", reduced_pcg=False)
     reg.fit(y, X, fes=fes)
     result = {
         "method": int(reg.absorption_method_used),

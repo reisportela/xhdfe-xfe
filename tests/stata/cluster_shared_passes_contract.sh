@@ -1,12 +1,13 @@
 #!/bin/bash
 # The Stata contract of phase 5b of the Stata-path plan (multi-way clustering without
 # the repeated passes; tests/stata/cluster_shared_passes_contract.do): every leg in
-# its own fresh stata-mp process, in a new scratch directory, with
-# XHDFE_PROFILE_CPU=1 and stderr kept. Synthetic data.
+# its own fresh stata-mp process, in a new scratch directory, with the profile on
+# (profile_cpu(on) for xhdfe, XHDFE_PROFILE_CPU=1 for xfepout) and stderr kept.
+# Synthetic data.
 #
-#   new     the new package, XHDFE_CLUSTER_SHARED_PASSES unset
-#   off     the new package, XHDFE_CLUSTER_SHARED_PASSES=0 (today's code)
-#   frozen  the frozen package, also with XHDFE_CLUSTER_SHARED_PASSES=0: a previous
+#   new     the new package, cluster shared passes by default
+#   off     the new package, cluster_shared_passes(off) (today's code)
+#   frozen  the frozen package, also with cluster_shared_passes(off): a previous
 #           build that already has phase 5b (17nov2026, point 27: a build from before
 #           it is no longer comparable in bits with today's code)
 # then new against frozen and against off, line for line (b, the lower triangle of
@@ -33,13 +34,18 @@ if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
 mkdir -p "$OUT/stata_tmp" && cp "$HERE/cluster_shared_passes_contract.do" "$OUT/" && cd "$OUT" || exit 2
 clean=(env -u XHDFE_CLUSTER_SHARED_PASSES -u XHDFE_SLOPE_TEAM_INDEXERS -u XHDFE_SPARSE_RANK
        -u XHDFE_SPARSE_RANK_VERIFY -u XHDFE_PROFILE_CPU -u XHDFE_REDUCED_PCG -u XHDFE_ABSORPTION_CACHE
-       -u XHDFE_ABSORPTION_CACHE_MODE -u XHDFE_GPU_BACKEND -u XHDFE_CERTIFY -u OMP_THREAD_LIMIT
+       -u XHDFE_ABSORPTION_CACHE_MODE -u XHDFE_GPU_BACKEND -u XHDFE_CERTIFY -u CSP_SETTINGS -u OMP_THREAD_LIMIT
        "STATATMP=$OUT/stata_tmp")
 status=0
+# leg <name> <package> <settings of xhdfe> [<variables of xfepout>...]
+# Package T (16dec2026): xhdfe takes the leg's settings from CSP_SETTINGS (the do-file's session list); xfepout, which
+# has no optsettings(), reads XHDFE_PROFILE_CPU and XHDFE_CLUSTER_SHARED_PASSES from the environment, under
+# compatibility(environment) when its ado has the option (package H, 15dec2026).
 leg() {
-  local name=$1 pkg=$2; shift 2
-  "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" XHDFE_PROFILE_CPU=1 "$@" "$STATA" -q -b do \
-    cluster_shared_passes_contract.do fit "$name" 2> "stderr_${name}.txt"
+  local name=$1 pkg=$2 settings=$3 compat=""; shift 3
+  grep -q 'COMPATibility(string)' "$pkg/xfepout.ado" && compat=compat
+  "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "CSP_SETTINGS=$settings" XHDFE_PROFILE_CPU=1 "$@" "$STATA" -q -b do \
+    cluster_shared_passes_contract.do fit "$name" $compat 2> "stderr_${name}.txt"
   mv cluster_shared_passes_contract.log "log_${name}.log"
   if grep -q "^CSP_PASS fit" "log_${name}.log"; then
     echo "PASS $name ($(grep -c ' counts ok ' "csp_${name}.txt") count checks)"
@@ -49,9 +55,9 @@ leg() {
   local left; left=$(ls -A stata_tmp)
   if [ -n "$left" ]; then echo "STOP: files left in $OUT/stata_tmp after $name: $left"; status=1; fi
 }
-leg new "$NEW"
-leg off "$NEW" XHDFE_CLUSTER_SHARED_PASSES=0
-leg frozen "$BASE" XHDFE_CLUSTER_SHARED_PASSES=0
+leg new "$NEW" "profile_cpu(on)"
+leg off "$NEW" "profile_cpu(on) cluster_shared_passes(off)" XHDFE_CLUSTER_SHARED_PASSES=0
+leg frozen "$BASE" "profile_cpu(on) cluster_shared_passes(off)" XHDFE_CLUSTER_SHARED_PASSES=0
 for other in frozen off; do
   if cmp -s csp_new.txt "csp_${other}.txt" && [ -s csp_new.txt ]; then
     echo "PASS new_vs_${other} ($(wc -l < csp_new.txt) lines)"

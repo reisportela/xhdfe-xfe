@@ -23,7 +23,8 @@ reduced tier's status and reason, and the declared method: 9 (with summary() pri
 the forced arms whose transform the Krylov-PCG absorber produced, the frozen module's code everywhere
 else. Also: the enum values 0..8 unchanged and krylov_pcg = 9; krylov-pcg and krylov_pcg as a request
 rejected like reduced-pcg; the absorption-cache file written under the forced route byte-identical
-to the frozen module's, and its hit reporting the frozen module's values.
+to the frozen module's outside its key words and digest (package C, 14dec2026: the key carries the
+XHDFE_ environment of a fit without RuntimeControls), and its hit reporting the frozen module's values.
 """
 import argparse
 import hashlib
@@ -233,7 +234,8 @@ def main():
                 "mlsmr": 6, "auto_mlsmr": 7, "reduced_pcg": 8, "krylov_pcg": 9}
         if new.get("enum") != want:
             fail(f"requests: enum {new.get('enum')} != {want}")
-        if {k: v for k, v in old.get("enum", {}).items()} != {k: v for k, v in want.items() if k != "krylov_pcg"}:
+        # The frozen module may predate code 9 or include it; the other codes must not move.
+        if old.get("enum") not in (want, {k: v for k, v in want.items() if k != "krylov_pcg"}):
             fail(f"requests: the frozen enum moved? {old.get('enum')}")
         rej = new.get("rejections", {})
         ref = rej.get("reduced-pcg")
@@ -255,7 +257,13 @@ def main():
                     extra = {**KRYLOV, "XHDFE_ABSORPTION_CACHE": str(path), "XHDFE_ABSORPTION_CACHE_MODE": step}
                     reports[(arm, step)] = run(script, module, f"cache_{step}", extra)
                 files[arm] = path.read_bytes() if path.exists() else b""
-            if not files["new"] or files["new"] != files["frozen"]:
+
+            # Package C (14dec2026): the key of a fit without RuntimeControls mixes in the XHDFE_ environment it
+            # reads (here XHDFE_USE_KRYLOV and XHDFE_AUTO_TEAM_COORDINATION), so the key words (bytes 32-63) and
+            # the digest (the last 32 bytes) may differ from a frozen module's; the rest of the record must not.
+            def body(data):
+                return data[:32] + data[64:-32]
+            if not files["new"] or body(files["new"]) != body(files["frozen"]):
                 fail(f"cache: the files differ ({len(files['new'])} / {len(files['frozen'])} bytes)")
             for step in ("write", "read"):
                 n, o = reports[("new", step)], reports[("frozen", step)]
@@ -273,7 +281,8 @@ def main():
             if not any("cache_hit=1" in l for l in nr.get("stderr", [])):
                 fail(f"cache read: no hit ({nr.get('stderr')})")
             print(f"INFO cache: file {len(files['new'])} bytes, sha256 "
-                  f"{hashlib.sha256(files['new']).hexdigest()[:16]} new = frozen {files['new'] == files['frozen']}; "
+                  f"{hashlib.sha256(files['new']).hexdigest()[:16]} new = frozen {files['new'] == files['frozen']}, "
+                  f"outside the key and digest {body(files['new']) == body(files['frozen'])}; "
                   f"write declared {nw.get('method')} (frozen {reports[('frozen', 'write')].get('method')}); "
                   f"hit declared {nr.get('method')} reason {nr.get('reason')} (frozen {orr.get('method')} "
                   f"{orr.get('reason')})", flush=True)

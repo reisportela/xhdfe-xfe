@@ -26,16 +26,27 @@ class OptimisationDiagnosticsSchema(unittest.TestCase):
         self.assertTrue(all(re.fullmatch(r"[a-z_][a-z_0-9]{0,31}", row) for row in rows))
         self.assertIn("request source eligible attempts rejected used effective reason fallback", self.ado)
 
-    def test_cuda_joint_extends_the_runtime_registry_and_native_schema(self):
+    def test_later_rows_extend_the_runtime_registry_and_native_schema(self):
         controls = (ROOT / "stata/_xhdfe_optsettings.ado").read_text()
         registry = controls.split("string matrix _xhdfe_runtime_registry()", 1)[1]
         registry = registry.split("void _xhdfe_runtime_show_catalogue", 1)[0]
         keys = re.findall(r'"([a-z][a-z_0-9]*)", "[^"]+"', registry)
-        self.assertEqual(len(keys), 162)
-        self.assertEqual(len(set(keys)), 162)
+        self.assertEqual(len(keys), 163)
+        self.assertEqual(len(set(keys)), 163)
         self.assertIn('"reduced_pcg_joint_cuda", "switch"', registry)
-        self.assertEqual((len(self.rows), self.rows[-1]), (86, "reduced_pcg_joint_cuda"))
+        self.assertIn('"reduced_pcg_runs", "switch"', registry)
+        # Schema 2 appended the CUDA joint row to the 85 of schema 1, and schema 3 the runs row.
+        self.assertEqual(len(self.rows), 87)
+        self.assertEqual(self.rows[85:], ["reduced_pcg_joint_cuda", "reduced_pcg_runs"])
         self.assertIn("reduced_pcg_joint_cpu_used", self.help)
+
+    def test_the_runs_are_switched_in_the_command_and_never_by_the_environment(self):
+        engine = [path.read_text() for path in (*ROOT.glob("src/*.cpp"), *ROOT.glob("src/*.hpp"))]
+        self.assertFalse(any('"XHDFE_TEST_REDUCED_PCG_RUNS"' in text for text in engine))
+        for text in engine:
+            for line in text.splitlines():
+                if '"XHDFE_REDUCED_PCG_RUNS"' in line:
+                    self.assertNotRegex(line, r"getenv|runtime_value|exact_switch")
 
     def test_documented_options_and_aliases_follow_the_estimator_syntax(self):
         syntax = self.ado.split("syntax varlist(min=1 fv ts numeric)", 1)[1]
@@ -49,6 +60,7 @@ class OptimisationDiagnosticsSchema(unittest.TestCase):
             "reducedpcgfine": "reduced_pcg_fine",
             "reducedpcgjoint": "reduced_pcg_joint",
             "reducedpcgsplit": "reduced_pcg_split",
+            "reducedpcgruns": "reduced_pcg_runs",
             "reducedpcgdevice": "reduced_pcg_device",
             "tilednormal": "tiled_normal",
             "slopesolver": "slope_solver",

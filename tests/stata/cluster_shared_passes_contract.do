@@ -1,7 +1,7 @@
 * Phase 5b of the Stata-path plan: multi-way clustering without the repeated passes
 * (DESENHO_FASE5B.md, sections 1, 2 and 5; round 23), through the plugin. Synthetic
 * data only, made here from fixed seeds. tests/stata/cluster_shared_passes_contract.sh
-* runs the legs (the new package; the new package with XHDFE_CLUSTER_SHARED_PASSES=0;
+* runs the legs (the new package; the new package with cluster_shared_passes(off);
 * the frozen package, a previous build with phase 5b, with the switch at 0 as well),
 * each in a fresh Stata process, and compares their text files line for line.
 *
@@ -21,7 +21,7 @@ version 16
 clear all
 set more off
 set linesize 255
-args mode leg
+args mode leg compat
 local adopath : env XHDFE_STATA_ADOPATH
 while (strlen(`"`adopath'"') > 1 & substr(`"`adopath'"', -1, 1) == "/") {
     local adopath = substr(`"`adopath'"', 1, strlen(`"`adopath'"') - 1)
@@ -32,6 +32,17 @@ quietly findfile xhdfe.plugin
 assert `"`r(fn)'"' == `"`adopath'/xhdfe.plugin"'
 quietly findfile xfepout.plugin
 assert `"`r(fn)'"' == `"`adopath'/xfepout.plugin"'
+* Package T (16dec2026): xhdfe reads no XHDFE_ variable of the process outside compatibility(environment). The
+* runner gives each leg its settings in CSP_SETTINGS (profile_cpu(on), and cluster_shared_passes(off) in the off and
+* frozen legs), which reach every xhdfe fit through this session list. xfepout has no optsettings(): it reads the
+* same switches from the variables the runner also sets (XHDFE_PROFILE_CPU, XHDFE_CLUSTER_SHARED_PASSES) only with
+* compatibility(environment), which the runner passes as the third argument (compat) to a package whose xfepout has
+* the option (package H, 15dec2026; an xfepout before it reads them in every call). The controls on stderr show the
+* route.
+local leg_settings : environment CSP_SETTINGS
+global XHDFE_OPTSETTINGS `"`leg_settings'"'
+display as text `"cluster_shared_passes_contract settings: $XHDFE_OPTSETTINGS"'
+local xfepout_compat = cond("`compat'" == "compat", "compatibility(environment)", "")
 
 capture program drop csp_data
 program define csp_data
@@ -186,7 +197,8 @@ if ("`mode'" == "fit") {
     quietly xhdfe y x1 x2, `F' vce(cluster worker) `A'
     csp_post `fh' one_way
     * xfepout with two cluster variables: they enter only the nested degrees of freedom.
-    quietly xfepout y x1 x2, `F' clustervars(worker firm_sparse) generate(po_) numthreads(4) gpubackend(cpu)
+    quietly xfepout y x1 x2, `F' clustervars(worker firm_sparse) generate(po_) numthreads(4) gpubackend(cpu) ///
+        `xfepout_compat'
     local scalars : e(scalars)
     foreach s of local scalars {
         file write `fh' "xfepout `s' " %21x (e(`s')) _n

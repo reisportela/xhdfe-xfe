@@ -39,7 +39,11 @@
 #include "shadow_controller.hpp"
 #include "lockstep_controller.hpp"
 #endif
-namespace hdfe { namespace detail { namespace {
+namespace hdfe { namespace detail {
+// Package G (G3, 15dec2026): in reduced_schur_pcg.cpp, shared with the CPU adapter.
+void fold_joint_teams(const hdfe::reduced_pcg::escalation::FactorEscalation& escalation, bool accepted, bool used,
+                      bool built, const char* failure, optimisation::Alternative alternative) noexcept;
+namespace {
 namespace rp=hdfe::reduced_pcg;
 bool companion_enabled() {
     namespace opt = optimisation;
@@ -1433,6 +1437,9 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
         if (!joint || !joint_probed) return;
         using namespace optimisation;
         const auto& er = report.escalation;
+        // Package G (G3): the teams that built the factor, before the return below; a fit that restarts after
+        // this tier withdraws them with the tier's phase (cuda_tier_phase, in the regressor).
+        fold_joint_teams(*joint, accepted, er.applications > 0, er.built, failure, accepted ? FullOperator : Baseline);
         optimisation::start(Feature::JointCuda);
         if (accepted && er.applications > 0) return;  // accepted only at final fit publication
         if (!accepted && joint->status() == rp::escalation::Status::Built) {

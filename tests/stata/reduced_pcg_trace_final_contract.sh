@@ -16,6 +16,21 @@
 #     declined, with XHDFE_TEST_REDUCED_PCG_DECLINE=iterate: the tier declines it and another route
 #     publishes it), or the line is the projection's "status=ineligible reason=forced_solver"
 #     (krylov).
+# Package T (16dec2026): since 2.42.0 (5f3d632db) xhdfe reads no XHDFE_* variable outside
+# optsettings(compatibility(environment)), and even in that mode only the settings of the catalogue (the ado
+# sends runtime_environment=0), so XHDFE_AUTO_ROUTING_RETRY_DIAG reaches no Stata fit. Every leg, of both
+# packages (whose settings catalogues are the same), gives xhdfe its settings in RPCGF_SETTINGS, which the
+# do-file makes the session list of optsettings(): reduced_pcg_trace(1) and auto_team_coordination(off), with
+# savefe_accurate_projection(off) (e1off) or use_krylov(on) (krylov); no leg is about the environment. "The E1
+# diagnostic" above is now the row savefe_projection of e(opt_diagnostics) (used 1: the projection supplied the
+# published results), one RPCGF_PROJECTION line per fit in the leg's log. The test hook
+# XHDFE_TEST_REDUCED_PCG_DECLINE stays in the environment (the plugin reads it directly). Two expectations of
+# 17nov2026 were left behind by the joint factor S1 of 2.37.0 (416ee703c), in the frozen package as in the new
+# one: (1) its trace line carries the seconds of each build step (steps=probe:<s>,pattern:<s>,...), masked
+# here like seconds=; (2) the E1 projection never runs S1 nor the runs product of package F (0008555de: the
+# regressor passes allow_joint=false and allow_runs=false, src/reduced_schur_pcg_entry.hpp), where the plain
+# fit does, so "the same fit without saved effects" is its twin as E1 runs it: the modes lowmob_twin and
+# declined_twin, plain fits with reduced_pcg_joint(off) reduced_pcg_runs(off).
 # usage: reduced_pcg_trace_final_contract.sh <new package stata dir> <frozen package stata dir> <new scratch dir>
 # Never set OMP_THREAD_LIMIT for Stata legs.
 set -u
@@ -30,23 +45,27 @@ mkdir -p "$OUT" && cp "$HERE/reduced_pcg_trace_final_contract.do" "$OUT/" && cd 
 clean=(env -u XHDFE_REDUCED_PCG -u XHDFE_REDUCED_PCG_TRACE -u XHDFE_SAVEFE_ACCURATE_PROJECTION -u XHDFE_USE_KRYLOV
        -u XHDFE_ABSORPTION_CACHE -u XHDFE_ABSORPTION_CACHE_MODE -u XHDFE_GPU_BACKEND -u XHDFE_PROFILE_CPU
        -u XHDFE_MOBILITY_MODE -u XHDFE_MOBILITY_PROFILE -u XHDFE_REDUCED_PCG_CUDA -u XHDFE_CERTIFY
-       -u XHDFE_TEST_REDUCED_PCG_DECLINE -u OMP_THREAD_LIMIT XHDFE_AUTO_TEAM_COORDINATION=0
-       XHDFE_REDUCED_PCG_TRACE=1 XHDFE_AUTO_ROUTING_RETRY_DIAG=1)
+       -u XHDFE_TEST_REDUCED_PCG_DECLINE -u OMP_THREAD_LIMIT -u XHDFE_AUTO_TEAM_COORDINATION
+       -u XHDFE_AUTO_ROUTING_RETRY_DIAG -u RPCGF_SETTINGS)
 status=0
 modes="lowmob_savefe lowmob_plain declined_savefe declined_plain weighted_savefe below_savefe below_plain
-       e1off_savefe krylov_savefe krylov_plain sequence"
+       e1off_savefe krylov_savefe krylov_plain sequence lowmob_twin declined_twin"
 for arm in new frozen; do
   pkg=$NEW; [ "$arm" = frozen ] && pkg=$BASE
   for mode in $modes; do
     leg="${arm}_${mode}"
+    settings="reduced_pcg_trace(1) auto_team_coordination(off)"
     extra=()
     case "$mode" in
-      e1off_*) extra=(XHDFE_SAVEFE_ACCURATE_PROJECTION=0) ;;
-      krylov_*) extra=(XHDFE_USE_KRYLOV=1) ;;
+      e1off_*) settings="$settings savefe_accurate_projection(off)" ;;
+      krylov_*) settings="$settings use_krylov(on)" ;;
+      *_twin) settings="$settings reduced_pcg_joint(off) reduced_pcg_runs(off)" ;;
+    esac
+    case "$mode" in
       declined_*) extra=(XHDFE_TEST_REDUCED_PCG_DECLINE=iterate) ;;
     esac
     mkdir -p "stata_tmp_${leg}"
-    "${clean[@]}" "STATATMP=$OUT/stata_tmp_${leg}" "XHDFE_STATA_ADOPATH=$pkg" "${extra[@]}" \
+    "${clean[@]}" "STATATMP=$OUT/stata_tmp_${leg}" "XHDFE_STATA_ADOPATH=$pkg" "RPCGF_SETTINGS=$settings" "${extra[@]}" \
       "$STATA" -q -b do reduced_pcg_trace_final_contract.do "$mode" "$leg" 2> "trace_${leg}.txt"
     mv reduced_pcg_trace_final_contract.log "log_${leg}.log"
     if grep -q "^RPCGF_PASS $mode" "log_${leg}.log" && ! grep -q "^r([0-9]*);" "log_${leg}.log"; then
@@ -66,9 +85,13 @@ from pathlib import Path
 out = Path(sys.argv[1])
 FINAL = "xhdfe reduced_pcg event=final "
 SECONDS = re.compile(r"seconds=\S+")
+# Package T: the seconds of each build step of the joint factor (2.37.0), steps=probe:<s>,pattern:<s>,...
+STEPS = re.compile(r"steps=(\S+)")
 UNTOUCHED = {"lowmob_plain", "declined_plain", "weighted_savefe", "below_savefe", "below_plain", "e1off_savefe",
-             "krylov_plain"}
-PUBLISHED = {"lowmob_savefe": "lowmob_plain", "declined_savefe": "declined_plain", "krylov_savefe": None}
+             "krylov_plain", "lowmob_twin", "declined_twin"}
+# Package T: the reference of a published mode is its twin as E1 runs the projection (without S1 and the runs
+# product), no longer the plain fit, which runs them since 2.37.0 and package F.
+PUBLISHED = {"lowmob_savefe": "lowmob_twin", "declined_savefe": "declined_twin", "krylov_savefe": None}
 failures = []
 
 
@@ -82,7 +105,15 @@ def trace(leg):
 
 
 def tier(lines):
-    return [SECONDS.sub("seconds=*", l) for l in lines if l.startswith("xhdfe reduced_pcg ")]
+    masked = [SECONDS.sub("seconds=*", l) for l in lines if l.startswith("xhdfe reduced_pcg ")]
+    return [STEPS.sub(lambda m: "steps=" + re.sub(r":[^,]+", ":*", m.group(1)), l) for l in masked]
+
+
+def projections(leg):
+    """The fits whose saved-effects projection supplied the published results (package T: the row
+    savefe_projection of e(opt_diagnostics), one RPCGF_PROJECTION line per fit in the leg's log)."""
+    lines = (out / f"log_{leg}.log").read_text(errors="replace").splitlines()
+    return [l.split()[1] for l in lines if l.startswith("RPCGF_PROJECTION ") and l.endswith(" used=1")]
 
 
 def receipt(leg):
@@ -133,7 +164,7 @@ for mode in sorted({p.name[len("rpcgf_new_"):-4] for p in out.glob("rpcgf_new_*.
     if mode in UNTOUCHED and tier(new_lines) != tier(old_lines):
         fail(f"{mode}: the tier's lines differ from frozen: {tier(new_lines)} / {tier(old_lines)}")
     if mode in PUBLISHED:
-        if not any(l.startswith("xhdfe savefe_accurate_projection published=1") for l in new_lines):
+        if not projections(f"new_{mode}"):
             fail(f"{mode}: E1 did not publish the projection")
         plain = PUBLISHED[mode]
         if plain and tier(new_lines) != tier(trace(f"new_{plain}")):
@@ -141,7 +172,7 @@ for mode in sorted({p.name[len("rpcgf_new_"):-4] for p in out.glob("rpcgf_new_*.
         if mode == "krylov_savefe" and finals != ["status=ineligible reason=forced_solver"]:
             fail(f"{mode}: final line {finals}")
     if mode == "sequence":
-        published = sum(1 for l in new_lines if l.startswith("xhdfe savefe_accurate_projection published=1"))
+        published = len(projections(f"new_{mode}"))
         print(f"INFO sequence: {len(finals)} final lines for {len(new_fits)} fits in order; {published} projections "
               f"published")
     print(f"INFO {mode}: final {[SECONDS.sub('seconds=*', f) for f in finals]} (frozen "

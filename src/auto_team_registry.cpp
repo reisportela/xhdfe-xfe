@@ -190,12 +190,19 @@ std::string registry_path(const char* override_path) {
 }
 
 std::string fit_registry_path() {
+    // Package C (14dec2026): a leading ~ or ~/ of the folder is expanded once, here
+    // (expand_home_path), before the absolute-path test of usable_directory().
     if (active_runtime_controls()) {
-        if (const char* path = runtime_value("XHDFE_AUTO_TEAM_REGISTRY_DIR")) return registry_path(path);
+        if (const char* path = runtime_value("XHDFE_AUTO_TEAM_REGISTRY_DIR")) {
+            return registry_path(expand_home_path(path).c_str());
+        }
         static const std::string builtin = registry_path(nullptr);
         return builtin;
     }
-    static const std::string legacy = registry_path(std::getenv("XHDFE_AUTO_TEAM_REGISTRY_DIR"));
+    static const std::string legacy = [] {
+        const char* raw = std::getenv("XHDFE_AUTO_TEAM_REGISTRY_DIR");
+        return registry_path(raw ? expand_home_path(raw).c_str() : nullptr);
+    }();
     return legacy;
 }
 

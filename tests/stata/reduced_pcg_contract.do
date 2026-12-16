@@ -30,6 +30,18 @@
 * error (rc 198). With XHDFE_RPCG_TEST_CUDA=1 the battery adds a fit with
 * gpubackend(cuda), which must use the GPU and be ineligible by gpu.
 * Each mode ends with the line RPCG_PASS <mode> <arm>.
+*
+* Package T (16dec2026): the settings each mode names above as XHDFE_* variables
+* come from the runner in RPCG_SETTINGS, which this do-file makes the session list
+* $XHDFE_OPTSETTINGS (reduced_pcg_trace(1), reduced_pcg(off), absorption_cache(),
+* absorption_cache_mode(), stata_legacy_residual_refine(on)): since 2.42.0
+* (5f3d632db) xhdfe ignores the process environment outside
+* optsettings(compatibility(environment)). The hook XHDFE_TEST_REDUCED_PCG_DECLINE
+* stays in the environment. The CUDA fit follows the built-in value of the CUDA
+* tier (RPCG_CUDA_BUILTIN, from kReducedPcgCudaBuiltIn; on since 2.37.0,
+* 416ee703c): with it on, the fit enters the CUDA tier (accepted; declined, reason
+* forced, under the hook, which the CUDA controller reads too), and reason gpu
+* only with it off, as written above for 2.32.
 version 16
 clear all
 set more off
@@ -40,6 +52,10 @@ while (strlen(`"`adopath'"') > 1 & substr(`"`adopath'"', -1, 1) == "/") {
     local adopath = substr(`"`adopath'"', 1, strlen(`"`adopath'"') - 1)
 }
 global XHDFE_STRING_GROUP_STRICT 1
+local settings : env RPCG_SETTINGS
+global XHDFE_OPTSETTINGS `"`settings'"'
+display as text `"RPCG settings: `settings'"'
+local cudabuiltin : env RPCG_CUDA_BUILTIN
 
 * The battery and cache data: 2,000 workers over six years, 150 firms, some
 * movers; a string copy of the firm.
@@ -197,13 +213,15 @@ if ("`adopath'" != "" & inlist("`mode'", "battery", "firststage", "cache")) {
     display as text `"xhdfe.ado: `r(fn)'"'
 }
 if (inlist("`mode'", "battery", "firststage", "cache")) {
-    local switch : env XHDFE_REDUCED_PCG
     local stage : env XHDFE_TEST_REDUCED_PCG_DECLINE
-    local trace : env XHDFE_REDUCED_PCG_TRACE
-    if ("`arm'" == "off") assert "`switch'" == "0"
-    else assert "`switch'" == "" & "`trace'" == "1"
+    local switch_off = strpos(`"`settings'"', "reduced_pcg(off)") > 0
+    local trace = strpos(`"`settings'"', "reduced_pcg_trace(1)") > 0
+    assert strpos(`"`settings'"', "compatibility(") == 0
+    if ("`arm'" == "off") assert `switch_off'
+    else assert !`switch_off' & `trace'
     if ("`arm'" == "declined") assert "`stage'" == "iterate"
     else assert "`stage'" == ""
+    assert inlist("`cudabuiltin'", "0", "1")
 }
 
 if ("`mode'" == "battery") {
@@ -253,13 +271,25 @@ if ("`mode'" == "battery") {
     local cuda : env XHDFE_RPCG_TEST_CUDA
     if ("`cuda'" == "1") {
         quietly xhdfe y x1 x2, absorb(firm year) vce(cluster firm) gpubackend(cuda) numthreads(1)
+        display as text "RPCG cgpu arm=`arm' builtin=`cudabuiltin' method=" e(absorption_method_used) ///
+            " status=" e(reduced_pcg_status) " reason=`e(reduced_pcg_reason)' discarded=" ///
+            e(reduced_pcg_discarded_iterations) " iterations=" e(iterations) " gpu_used=" e(gpu_used)
         assert e(gpu_used) == 1 & "`e(gpu_backend)'" == "cuda" & "`e(gpu_status)'" == "used"
         if ("`arm'" == "off") assert e(reduced_pcg_status) == 0 & "`e(reduced_pcg_reason)'" == "off"
-        else {
+        else if ("`cudabuiltin'" == "0") {
             assert e(reduced_pcg_status) == 0 & "`e(reduced_pcg_reason)'" == "gpu"
             file write RPCGMAN "cgpu ineligible gpu ." _n
         }
-        display as text "RPCG cgpu arm=`arm' status=" e(reduced_pcg_status) " reason=`e(reduced_pcg_reason)' gpu_used=" e(gpu_used)
+        else if ("`arm'" == "declined") {
+            assert e(reduced_pcg_status) == 2 & "`e(reduced_pcg_reason)'" == "forced" & ///
+                e(absorption_method_used) != 8 & e(reduced_pcg_discarded_iterations) >= 0
+            file write RPCGMAN "cgpu declined forced " (e(reduced_pcg_discarded_iterations)) _n
+        }
+        else {
+            assert e(reduced_pcg_status) == 1 & "`e(reduced_pcg_reason)'" == "none" & ///
+                e(absorption_method_used) == 8 & e(reduced_pcg_discarded_iterations) == 0 & e(converged) == 1
+            file write RPCGMAN "cgpu accepted none " (e(iterations)) _n
+        }
     }
     else display as text "RPCG_NOT_RUN cgpu (XHDFE_RPCG_TEST_CUDA is not 1)"
     postclose RPCGPOST
@@ -398,16 +428,18 @@ if ("`mode'" == "firstcompare") {
 
 if ("`mode'" == "cache") {
     assert inlist("`arm'", "write", "read")
-    local cache : env XHDFE_ABSORPTION_CACHE
-    local cmode : env XHDFE_ABSORPTION_CACHE_MODE
-    local legacy : env XHDFE_STATA_LEGACY_RESIDUAL_REFINE
-    assert `"`cache'"' != "" & "`cmode'" == "`arm'"
+    * Package T: the cache, its mode and the legacy refinement are settings of the leg (RPCG_CACHE names the file).
+    local cache : env RPCG_CACHE
+    assert `"`cache'"' != ""
+    assert strpos(`"`settings'"', `"absorption_cache(`cache')"') > 0
+    assert strpos(`"`settings'"', "absorption_cache_mode(`arm')") > 0
+    local legacy = strpos(`"`settings'"', "stata_legacy_residual_refine(on)") > 0
     local leg "`arm'"
     if ("`extra'" == "legacy") {
-        assert "`legacy'" == "1"
+        assert `legacy'
         local leg "`arm'_legacy"
     }
-    else assert "`legacy'" == ""
+    else assert !`legacy'
     if ("`arm'" == "read") confirm file `"`cache'"'
     global RPCG_ARM "`leg'"
     postfile RPCGPOST str16 tag str40 what int i int j double(value scale) ///

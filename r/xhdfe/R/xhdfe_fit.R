@@ -22,7 +22,9 @@ xhdfe_fit <- function(y, X, fes = NULL,
                       backend = c("default", "cpu", "cuda", "metal"),
                       reduced_pcg = NULL, reduced_pcg_cuda = NULL,
                       weighted_cpu_route = FALSE, reduced_pcg_apply_fine = NULL,
-                      slope_solver = NULL, slope_scores = NULL, slope_csr_owner = NULL) {
+                      slope_solver = NULL, slope_scores = NULL, slope_csr_owner = NULL,
+                      reduced_pcg_joint = NULL, reduced_pcg_runs = NULL,
+                      reduced_pcg_split = NULL) {
   cl <- match.call()
   backend <- match.arg(backend)
   weights_type <- match.arg(weights_type)
@@ -163,7 +165,9 @@ xhdfe_fit <- function(y, X, fes = NULL,
                      weighted_cpu_route = weighted_cpu_route,
                      reduced_pcg_apply_fine = reduced_pcg_apply_fine,
                      slope_solver = slope_solver, slope_scores = slope_scores,
-                     slope_csr_owner = slope_csr_owner)
+                     slope_csr_owner = slope_csr_owner,
+                     reduced_pcg_joint = reduced_pcg_joint, reduced_pcg_runs = reduced_pcg_runs,
+                     reduced_pcg_split = reduced_pcg_split)
 
   res <- run_with_backend(backend, function() {
     .xhdfe_cpp_fit(y, X, fes_use, weights, cluster_use, Z,

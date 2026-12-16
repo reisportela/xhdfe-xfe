@@ -1,12 +1,21 @@
 * The fused input read, the column readers and the parallel reader must hand
 * the estimator the same inputs. This do-file runs a fixed set of fits with
-* whichever reader the environment selects (XHDFE_FUSED_READ=0 keeps the column
-* readers, XHDFE_PARALLEL_READ=0 the serial fused reader, XHDFE_PARALLEL_READ=1
-* forces the parallel reader) and the thread count of its second argument
-* (default 1), and writes every result in hexadecimal. run_stata_tests.sh runs
-* it once per reader and requires the files of a pair with the same thread
-* count to be identical byte for byte, together with the input fingerprints
-* the plugin prints under XHDFE_PROFILE_CPU=1.
+* the reader its first argument names and the thread count of its second
+* argument (default 1), and writes every result in hexadecimal.
+* run_stata_tests.sh runs it once per reader and requires the files of a pair
+* with the same thread count to be identical byte for byte, together with the
+* input fingerprints the plugin prints with profile_cpu(on).
+* Package T (16dec2026): xhdfe reads the reader's switches from the fit's
+* settings, not from the process environment (outside compatibility(environment)),
+* so the label selects them through the session's $XHDFE_OPTSETTINGS, which every
+* fit of this file inherits:
+*   fused      the default reader
+*   column     fused_read(off): the column readers
+*   serial4    parallel_read(off): the serial fused reader
+*   parallel4  parallel_read(on) parallel_read_min_values(1): the parallel reader,
+*              forced (a qualification switch) at every sample size (a test hook)
+* all with profile_cpu(on), which prints the plugin's read_*_mode lines and input
+* fingerprints on stderr.
 version 16
 clear all
 set more off
@@ -14,6 +23,17 @@ args label threads
 if ("`label'" == "") local label fused
 if ("`threads'" == "") local threads 1
 global FRC_THREADS `threads'
+if ("`label'" == "fused") global XHDFE_OPTSETTINGS "profile_cpu(on)"
+else if ("`label'" == "column") global XHDFE_OPTSETTINGS "profile_cpu(on) fused_read(off)"
+else if ("`label'" == "serial4") global XHDFE_OPTSETTINGS "profile_cpu(on) parallel_read(off)"
+else if ("`label'" == "parallel4") {
+    global XHDFE_OPTSETTINGS "profile_cpu(on) parallel_read(on) parallel_read_min_values(1)"
+}
+else {
+    display as error "unknown reader label `label' (fused, column, serial4 or parallel4)"
+    exit 198
+}
+display as text "fused_read_contract settings: $XHDFE_OPTSETTINGS"
 local adopath : env XHDFE_STATA_ADOPATH
 if (`"`adopath'"' != "") adopath ++ `"`adopath'"'
 which xhdfe

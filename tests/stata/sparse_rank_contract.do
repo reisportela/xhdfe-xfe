@@ -128,6 +128,14 @@ if ("`adopath'" != "" & "`mode'" != "compare") {
     assert `"`r(fn)'"' == `"`adopath'/xhdfe.ado"'
     display as text `"xhdfe.ado: `r(fn)'"'
 }
+* Package T (16dec2026): xhdfe reads no XHDFE_ variable of the process outside compatibility(environment). The
+* runner gives each leg its settings in SR_SETTINGS (sparse_rank(off), profile_cpu(on), and in every leg
+* reduced_pcg_chat_stop(off) reduced_pcg_apply_fine(1)), which reach every fit through this session list; the
+* controls on stderr show the route. XHDFE_SPARSE_RANK_VERIFY, a test hook outside the settings catalogue, is still
+* read from the process (verify leg).
+local leg_settings : environment SR_SETTINGS
+global XHDFE_OPTSETTINGS `"`leg_settings'"'
+display as text `"sparse_rank_contract settings: $XHDFE_OPTSETTINGS"'
 
 if ("`mode'" == "fit" | "`mode'" == "control") {
     local full = "`mode'" == "fit"

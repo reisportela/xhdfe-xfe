@@ -96,6 +96,59 @@ if ("`r(sha256)'" != "`write_sha'" | `"`r(mtime)'"' != `"`write_mtime'"') {
 }
 di as result "XFEPOUT_CACHE_HIT_RECEIPT_PASS"
 
+* Package H (16dec2026): the default, compatibility(stata), keys an entry as version 1.14.10 and
+* compatibility(environment) do when no XHDFE_ variable of the process enters their key. An entry written in one
+* mode is then read in the other with abscachemode(auto): the writer's bits, and the file is not rewritten
+* (SHA-256 and mtime). Any XHDFE_ variable other than the XHDFE_TEST_ ones may enter the key of
+* compatibility(environment) and not that of the default (run_stata_tests.sh exports XHDFE_STATA_ADOPATH): the leg
+* then says so and is skipped; xfepout_environment_contract.sh runs this file without such variables.
+tempfile environment_names
+quietly shell /usr/bin/env | /usr/bin/grep -o "^XHDFE_[A-Za-z0-9_]*" | /usr/bin/grep -v "^XHDFE_TEST_" > "`environment_names'"
+local environment_present
+file open __xfe_names using `"`environment_names'"', read text
+file read __xfe_names name_line
+while (r(eof) == 0) {
+    local environment_present `environment_present' `name_line'
+    file read __xfe_names name_line
+}
+file close __xfe_names
+if ("`environment_present'" != "") {
+    di as result "XFEPOUT_CACHE_COMPATIBILITY_SKIPPED (in the process:`environment_present')"
+}
+else {
+    local reader_stata environment
+    local reader_environment stata
+    foreach writer in stata environment {
+        local reader `reader_`writer''
+        tempfile abs_`writer' hash_w_`writer' stat_w_`writer' hash_r_`writer' stat_r_`writer'
+        quietly xfepout y x1 x2, absorb(fe1 fe2) generate(cw_`writer'_) ///
+            tolerance(1e-12) maxiter(100000) numthreads(2) gpubackend(cpu) ///
+            abscachefile(`"`abs_`writer''"') absorptioncachemode(write) compatibility(`writer')
+        assert e(converged) == 1
+        confirm file `"`abs_`writer''"'
+        xfe_cache_file_receipt, file(`"`abs_`writer''"') ///
+            hashreceipt(`"`hash_w_`writer''"') stamp(`"`stat_w_`writer''"')
+        local compat_sha "`r(sha256)'"
+        local compat_mtime `"`r(mtime)'"'
+        local compat_bytes = r(bytes)
+        quietly xfepout y x1 x2, absorb(fe1 fe2) generate(cr_`writer'_) ///
+            tolerance(1e-12) maxiter(100000) numthreads(2) gpubackend(cpu) ///
+            absorptioncache(`"`abs_`writer''"') abscachemode(auto) compatibility(`reader')
+        assert e(converged) == 1
+        foreach v in y x1 x2 {
+            assert cr_`writer'_`v' == cw_`writer'_`v'
+        }
+        xfe_cache_file_receipt, file(`"`abs_`writer''"') ///
+            hashreceipt(`"`hash_r_`writer''"') stamp(`"`stat_r_`writer''"')
+        assert r(bytes) == `compat_bytes'
+        if ("`r(sha256)'" != "`compat_sha'" | `"`r(mtime)'"' != `"`compat_mtime'"') {
+            di as err "xfepout auto read under compatibility(`reader') rewrote an entry written under compatibility(`writer')"
+            exit 459
+        }
+    }
+    di as result "XFEPOUT_CACHE_COMPATIBILITY_PASS"
+}
+
 file open legacy_handle using `"`legacy'"', write text replace
 file write legacy_handle "xhdfe_absorption_cache_v2" _n "legacy"
 file close legacy_handle

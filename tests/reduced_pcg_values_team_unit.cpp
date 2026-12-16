@@ -797,8 +797,10 @@ int main(int argc, char** argv) {
     // G2 (perf/g2-probe-pattern-20261206): this test is about the values pass alone, and its observer would also see
     // the regions of the probe's and the pattern's passes; those two stay in series here (read once per process, set
     // before any build, inherited by the children). tests/reduced_pcg_probe_pattern_team_unit.cpp covers them.
+    // Package E (E1, 15dec2026): the probe's transpose on the team likewise.
     setenv("XHDFE_REDUCED_PCG_JOINT_PROBE_PARALLEL", "0", 1);
     setenv("XHDFE_REDUCED_PCG_JOINT_PATTERN_PARALLEL", "0", 1);
+    setenv("XHDFE_REDUCED_PCG_JOINT_TRANSPOSE_PARALLEL", "0", 1);
     if (argc >= 3 && std::strcmp(argv[1], "--child") == 0) return child(argv[2], argc - 3, argv + 3);
     return parent(argv[0]);
 }

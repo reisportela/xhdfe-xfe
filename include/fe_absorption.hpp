@@ -187,6 +187,11 @@ struct AbsorptionResult {
     bool reuse_raw_original_norm_sq = false;
     // The CPU LSMR/MLSMR Strict projection needs the absolute check on readback too.
     AbsorptionMethod strict_cpu_projection_method = AbsorptionMethod::Auto;
+    // Package E (E6, 15dec2026): the sweep absorb_fixed_effects_v6 dispatched after its cut of an
+    // automatic team by the shape of the effects (Gauss-Seidel, symmetric or Jacobi, on the CPU or
+    // the GPU); Auto where no such sweep ran (a direct route, a Krylov route, the slope absorber).
+    // A label only: partial_out() declares it in place of its prediction from the uncut team.
+    AbsorptionMethod dispatched_sweep = AbsorptionMethod::Auto;
     long double strict_cpu_max_abs_mean = -1.0L;
     bool weighted_gs_moments_met = true;
     bool cuda_projection_moments_met = true;
@@ -200,6 +205,12 @@ struct AbsorptionResult {
     // select the numerical checks for the CUDA route that was requested.
     int cuda_device_iterations = -1;
     bool cuda_host_restarted_from_input = false;
+    // Package B (14dec2026), appended so that no other offset moves: set only where the
+    // Schwarz absorber returned success and its output is this result's transform
+    // (run_schwarz_absorption_from_indexers). schwarz_used keeps its meaning, an attempt,
+    // and every decision it takes; the regressor reports code 4 when, and only when, the
+    // published transform carries this mark.
+    bool schwarz_projection = false;
 
     bool cpu_restart_after_cuda() const noexcept {
         return gpu_used && cuda_host_restarted_from_input;

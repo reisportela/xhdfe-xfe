@@ -210,7 +210,7 @@ def validate(expected_version: str) -> None:
         _capture("stata/xhdfe.pkg", r"^v\s+(\S+)") == base_version,
         "stata/xhdfe.pkg version is not aligned",
     )
-    xfepout_version = "1.14.10"
+    xfepout_version = "1.15.0"
     _require(
         _capture("stata/xfepout.pkg", r"^v\s+(\S+)") == xfepout_version,
         f"stata/xfepout.pkg must record version {xfepout_version}",

@@ -1,4 +1,4 @@
-*! version 1.14.10 13dec2026
+*! version 1.15.0 17dec2026
 program define xfepout, eclass sortpreserve
     version 16.0
 
@@ -34,15 +34,31 @@ program define xfepout, eclass sortpreserve
     // leaves no previous estimation result behind. Replay/version stay above.
     ereturn clear
 
-    local __xfe_profile_env : environment XHDFE_PROFILE_CPU
-    local __xfe_profile 0
-    if ("`__xfe_profile_env'" != "" & "`__xfe_profile_env'" != "0") {
-        local __xfe_profile 1
+    // A failure after the estimation started, implicit or a Break included, leaves no
+    // output variable of this call: _xfepout_estimate lists in xfepout_created_vars
+    // each name it creates or recreates (the generate() columns, groupvar(), sample(),
+    // and the identifiers kept by keepids), and the names are dropped one by one, by
+    // their exact names, with e() cleared and the original return code kept. In clear
+    // mode the columns already replaced are not restored. Break is recognised only
+    // inside the body (break); the cleanup always runs.
+    local output = cond(c(noisily), "noisily", "quietly")
+    local xfepout_created_vars
+    nobreak {
+        capture `output' break _xfepout_estimate `0'
+        local rc = _rc
+        if (`rc') {
+            ereturn clear
+            foreach created of local xfepout_created_vars {
+                capture confirm variable `created', exact
+                if (!_rc) drop `created'
+            }
+        }
     }
-    if (`__xfe_profile') {
-        timer clear 99
-        timer on 99
-    }
+    if (`rc') exit `rc'
+end
+
+program define _xfepout_estimate, eclass
+    version 16.0
 
     local cmdline : copy local 0
 
@@ -146,7 +162,29 @@ program define xfepout, eclass sortpreserve
         FESTructurecache ///
         FESCache(string) ///
         FECACHEMODE(string) ///
+        COMPATibility(string) ///
         ]
+
+    // The XHDFE_* variables of the process act only on request, as in xhdfe's
+    // optsettings(compatibility(environment)).
+    local compatibility = lower(strtrim("`compatibility'"))
+    if ("`compatibility'" == "") local compatibility "stata"
+    if (!inlist("`compatibility'", "stata", "environment")) {
+        di as err "option compatibility() must be stata or environment"
+        exit 198
+    }
+    local runtime_environment = "`compatibility'" == "environment"
+
+    local __xfe_profile 0
+    if (`runtime_environment') {
+        local __xfe_profile_env : environment XHDFE_PROFILE_CPU
+        if ("`__xfe_profile_env'" != "" & "`__xfe_profile_env'" != "0") local __xfe_profile 1
+        local __xfe_gpu_env : environment XHDFE_GPU_BACKEND
+    }
+    if (`__xfe_profile') {
+        timer clear 99
+        timer on 99
+    }
 
     // Mode selection: clear vs generate().
     if (("`clear'" == "") + ("`generate'" == "") != 1) {
@@ -185,6 +223,11 @@ program define xfepout, eclass sortpreserve
     if ("`weight'" != "") {
         local has_weight 1
         local wvar : subinstr local exp "=" "", all
+        // The weight variable by its full name before any list of inputs is built: an
+        // abbreviation (with varabbrev on) would escape the protection of the identifiers
+        // keepids keeps. A weight that is not one variable keeps its text and fails as before.
+        capture unab wvar_full : `wvar', max(1)
+        if (!_rc) local wvar "`wvar_full'"
         if (!inlist("`weight'", "aweight", "fweight", "pweight", "iweight")) {
             di as err "unsupported weight type: `weight'"
             exit 198
@@ -240,6 +283,11 @@ program define xfepout, eclass sortpreserve
     if (!`method_ok') {
         local method_ok = inlist("`absorptionmethod'", ///
             "mlsmr", "modified-lsmr", "modified_lsmr", "within", "lsmr", "auto-mlsmr", "auto_mlsmr")
+    }
+    if (!`method_ok') {
+        // The other spellings the help lists and the plugin recognises.
+        local method_ok = inlist("`absorptionmethod'", ///
+            "plain-lsmr", "plain_lsmr", "within-additive", "within_additive", "mlsmr-auto", "mlsmr_auto")
     }
     if (!`method_ok') {
         di as err "absorptionmethod() must be auto, gauss-seidel, symmetric-gauss-seidel, jacobi, mlsmr, lsmr, or auto-mlsmr"
@@ -307,6 +355,11 @@ program define xfepout, eclass sortpreserve
             local mobility_profile = substr("`mobility_profile'", 2, ///
                 strlen("`mobility_profile'") - 2)
         }
+        // The plug-in opens the file with the C library, which does not expand ~.
+        if (`"`mobility_profile'"' == "~" | substr(`"`mobility_profile'"', 1, 2) == "~/") {
+            local __path_home : env HOME
+            if (`"`__path_home'"' != "") local mobility_profile = `"`__path_home'"' + substr(`"`mobility_profile'"', 2, .)
+        }
         if (strpos("`mobility_profile'", ";") > 0) {
             di as err "mobilityprofile path cannot contain ';'"
             exit 198
@@ -334,6 +387,11 @@ program define xfepout, eclass sortpreserve
             substr("`absorption_cache'", strlen("`absorption_cache'"), 1) == `"""') {
             local absorption_cache = substr("`absorption_cache'", 2, ///
                 strlen("`absorption_cache'") - 2)
+        }
+        // The plug-in opens the file with the C library, which does not expand ~.
+        if (`"`absorption_cache'"' == "~" | substr(`"`absorption_cache'"', 1, 2) == "~/") {
+            local __path_home : env HOME
+            if (`"`__path_home'"' != "") local absorption_cache = `"`__path_home'"' + substr(`"`absorption_cache'"', 2, .)
         }
         if (strpos("`absorption_cache'", ";") > 0) {
             di as err "absorptioncache path cannot contain ';'"
@@ -393,6 +451,11 @@ program define xfepout, eclass sortpreserve
             substr("`fe_structure_cache'", strlen("`fe_structure_cache'"), 1) == `"""') {
             local fe_structure_cache = substr("`fe_structure_cache'", 2, ///
                 strlen("`fe_structure_cache'") - 2)
+        }
+        // The plug-in opens the file with the C library, which does not expand ~.
+        if (`"`fe_structure_cache'"' == "~" | substr(`"`fe_structure_cache'"', 1, 2) == "~/") {
+            local __path_home : env HOME
+            if (`"`__path_home'"' != "") local fe_structure_cache = `"`__path_home'"' + substr(`"`fe_structure_cache'"', 2, .)
         }
         if (strpos("`fe_structure_cache'", ";") > 0) {
             di as err "festructurecache path cannot contain ';'"
@@ -657,6 +720,49 @@ program define xfepout, eclass sortpreserve
     if ("`keepids'" != "") local materialize_ids 1
 
     local nfe 0
+    // The identifiers kept by keepids are outputs named __xfe_ID#__ and __xfe_CL#__, marked
+    // as xfepout's own (characteristic xfepout_keepid), as xhdfe marks __hdfe#__. Every name
+    // is checked before the first is created: a name in use is reused (dropped by its exact
+    // name and created again) only when it carries the mark and is long and is not an input
+    // of this call; any other variable under such a name is refused and never dropped.
+    // Without keepids the materialised identifiers are temporary.
+    local xfepout_created
+    if (`materialize_ids') {
+        local keepids_inputs "`varlist' `absorb_markvars' `cluster_markvars' `absorb_list' `cluster_list' `wvar' `keepvars'"
+        local keepids_names
+        local idx = 0
+        local keepids_fe_raw
+        if ("`absorb_list'" != "") {
+            foreach v of varlist `absorb_list' {
+                local ++idx
+                local keepids_fe_raw "`keepids_fe_raw' `v'"
+                local keepids_names "`keepids_names' __xfe_ID`idx'__"
+            }
+        }
+        local cidx = 0
+        if ("`cluster_list'" != "") {
+            foreach v of varlist `cluster_list' {
+                local ++cidx
+                local pos : list posof "`v'" in keepids_fe_raw
+                if (`pos' == 0) local keepids_names "`keepids_names' __xfe_CL`cidx'__"
+            }
+        }
+        foreach name of local keepids_names {
+            capture confirm new variable `name'
+            if (_rc) {
+                if (regexm("`keepids_inputs'", "(^|[^a-zA-Z0-9_])`name'([^a-zA-Z0-9_]|$)")) {
+                    di as err "keepids output `name' is also an input variable"
+                    exit 198
+                }
+                local owner : char `name'[xfepout_keepid]
+                local type : type `name'
+                if ("`owner'" != "1" | "`type'" != "long") {
+                    di as err "variable `name' already defined and was not created by xfepout keepids"
+                    exit 110
+                }
+            }
+        }
+    }
     local fe_ids
     local fe_ids_generated
     local fe_raw
@@ -670,19 +776,23 @@ program define xfepout, eclass sortpreserve
             local t : type `v'
             local feid "`v'"
             if (`materialize_ids' | substr("`t'", 1, 3) == "str") {
-                local idname "__xfe_ID`idx'__"
-                capture confirm new variable `idname'
-                if (_rc) {
-                    // If a previous run left it around, reuse.
-                    capture drop `idname'
-                    confirm new variable `idname'
+                if (`materialize_ids') {
+                    // Checked above (new, or xfepout's own and not an input): listed before it is
+                    // created (see xfepout); an earlier one of xfepout is dropped and created again.
+                    local idname "__xfe_ID`idx'__"
+                    local xfepout_created `xfepout_created' `idname'
+                    c_local xfepout_created_vars `xfepout_created'
+                    capture confirm variable `idname', exact
+                    if (!_rc) drop `idname'
                 }
+                else tempvar idname
                 if (substr("`t'", 1, 3) == "str" | inlist("`t'", "float", "double")) {
                     quietly egen long `idname' = group(`v') if `touse'
                 }
                 else {
                     quietly gen long `idname' = `v' if `touse'
                 }
+                if (`materialize_ids') char `idname'[xfepout_keepid] "1"
                 local feid "`idname'"
                 local fe_ids_generated "`fe_ids_generated' `idname'"
             }
@@ -711,18 +821,22 @@ program define xfepout, eclass sortpreserve
                 local t : type `v'
                 local clid "`v'"
                 if (`materialize_ids' | substr("`t'", 1, 3) == "str") {
-                    local idname "__xfe_CL`cidx'__"
-                    capture confirm new variable `idname'
-                    if (_rc) {
-                        capture drop `idname'
-                        confirm new variable `idname'
+                    if (`materialize_ids') {
+                        // As for __xfe_ID#__ above.
+                        local idname "__xfe_CL`cidx'__"
+                        local xfepout_created `xfepout_created' `idname'
+                        c_local xfepout_created_vars `xfepout_created'
+                        capture confirm variable `idname', exact
+                        if (!_rc) drop `idname'
                     }
+                    else tempvar idname
                     if (substr("`t'", 1, 3) == "str" | inlist("`t'", "float", "double")) {
                         quietly egen long `idname' = group(`v') if `touse'
                     }
                     else {
                         quietly gen long `idname' = `v' if `touse'
                     }
+                    if (`materialize_ids') char `idname'[xfepout_keepid] "1"
                     local clid "`idname'"
                     local clust_ids_generated "`clust_ids_generated' `idname'"
                 }
@@ -755,6 +869,11 @@ program define xfepout, eclass sortpreserve
     }
     foreach name of local public_outputs {
         confirm new variable `name'
+    }
+    // Checked new: listed before the rename below creates them (see xfepout).
+    if ("`public_outputs'" != "") {
+        local xfepout_created `xfepout_created' `public_outputs'
+        c_local xfepout_created_vars `xfepout_created'
     }
     local out_vars
     foreach v of local varlist {
@@ -822,6 +941,7 @@ program define xfepout, eclass sortpreserve
     local cfg "`cfg'max_threads=`maxthreads';"
     local cfg "`cfg'min_parallel_rows=`minparallelrows';"
     local cfg "`cfg'target_rows_per_thread=`targetrowsperthread';"
+    local cfg "`cfg'runtime_environment=`runtime_environment';"
     if ("`gpu_backend'" != "") local cfg "`cfg'gpu_backend=`gpu_backend';"
     if ("`dofadjustments'" != "") local cfg "`cfg'dofadjustments=`dofadjustments';"
     if ("`cluster_fe_map'" != "") {
@@ -857,6 +977,13 @@ program define xfepout, eclass sortpreserve
     local cfg "`cfg's_gpu_absorption_converged=`sGpuAbsConv';s_gpu_absorption_iterations=`sGpuAbsIter';"
     local cfg "`cfg's_cuda_tail_code=`sCudaTail';"
     local cfg "`cfg's_method_used=`sMeth';"
+    // Package G (G4): the plugin sets to 1 the one of each file it was asked to write and could not.
+    tempname fail_fe_structure_cache fail_absorption_cache fail_mobility_profile
+    scalar `fail_fe_structure_cache' = 0
+    scalar `fail_absorption_cache' = 0
+    scalar `fail_mobility_profile' = 0
+    local cfg "`cfg's_write_failed_structure=`fail_fe_structure_cache';"
+    local cfg "`cfg's_write_failed_absorption=`fail_absorption_cache';s_write_failed_profile=`fail_mobility_profile';"
 
     // Bind the plugin to the same directory as the active xfepout.ado so we do not
     // silently pick up a stale CPU-only plugin from another adopath entry.
@@ -866,11 +993,12 @@ program define xfepout, eclass sortpreserve
     // `program ... , plugin using()' does not expand a leading ~ the way
     // `confirm file' does, so a tilde'd PLUS dir (the Unix default ~/ado/plus)
     // makes the load fail with r(601). Expand it here so the confirm, the
-    // stale-path guard, and the load all see one absolute path.
-    if (substr(`"`plugin_path'"', 1, 1) == "~") {
+    // stale-path guard, and the load all see one absolute path. Only "~" or "~/..."
+    // (the user's home); "~other" is left as it is.
+    if (`"`plugin_path'"' == "~" | substr(`"`plugin_path'"', 1, 2) == "~/") {
         local __plugin_home : env HOME
         if (`"`__plugin_home'"' != "") {
-            local plugin_path : subinstr local plugin_path "~" `"`__plugin_home'"'
+            local plugin_path = `"`__plugin_home'"' + substr(`"`plugin_path'"', 2, .)
         }
     }
     capture confirm file "`plugin_path'"
@@ -881,15 +1009,28 @@ program define xfepout, eclass sortpreserve
     local plugin_prog "__xfepout_plugin_dispatch"
     if ("$XFEPOUT_PLUGIN_PATH_INTERNAL" != "" & "$XFEPOUT_PLUGIN_PATH_INTERNAL" != "`plugin_path'") {
         di as err "xfepout: the active session is still bound to an older xfepout.plugin path"
-        di as err "xfepout: run discard (with no arguments) and rerun the command so Stata reloads the current plugin"
+        di as err "xfepout: restart Stata to use the current one (discard does not unload the plugin)"
         exit 498
     }
     capture program `plugin_prog', plugin using("`plugin_path'")
-    if (_rc & _rc != 110) {
+    local plugin_bind_rc = _rc
+    if (`plugin_bind_rc' & `plugin_bind_rc' != 110) {
         di as err "xfepout.plugin could not be loaded from `plugin_path'"
-        exit _rc
+        exit `plugin_bind_rc'
     }
     global XFEPOUT_PLUGIN_PATH_INTERNAL "`plugin_path'"
+    // A plugin of an earlier version ignores compatibility() and reads the process environment in every call.
+    // A session keeps the plugin it loaded first, even after the file is replaced and discard.
+    if (!`plugin_bind_rc' | `"$XFEPOUT_COMPAT_PLUGIN_INTERNAL"' != `"`plugin_path'"') {
+        local xfepout_buildinfo_compat
+        capture plugin call `plugin_prog', "task=buildinfo"
+        if (_rc | "`xfepout_buildinfo_compat'" != "1") {
+            di as err "xfepout: the plugin loaded in this session does not support compatibility()"
+            di as err "xfepout: restart Stata to load the plugin installed with this ado (discard does not unload the plugin)"
+            exit 498
+        }
+        global XFEPOUT_COMPAT_PLUGIN_INTERNAL `"`plugin_path'"'
+    }
 
     if (`__xfe_profile') {
         timer off 99
@@ -939,15 +1080,33 @@ program define xfepout, eclass sortpreserve
     else if (`gpu_status_code' == 5) local gpu_status "cpu_cache_or_profile_result"
     else if (`gpu_status_code' == 9) local gpu_status "cpu_restart_after_cuda"
 
+    // Every row pruned as a singleton: r(0) and e(N)=0, as before, and the note says so. There was nothing to
+    // absorb, so a requested GPU did not run and is not refused below.
+    local empty_sample = scalar(`sN') == 0
+    if (`empty_sample') {
+        // A device asked for by gpubackend() or, with compatibility(environment) and without it, by XHDFE_GPU_BACKEND.
+        local requested_backend = cond("`gpu_backend'" != "", "`gpu_backend'", lower(ustrtrim(`"`__xfe_gpu_env'"')))
+        if (inlist("`requested_backend'", "cuda", "metal")) local gpu_status "empty_sample"
+        di as txt "Note: no observations left for estimation (all observations may have been dropped as singletons)."
+        if ("`clear'" != "") di as txt "Note: the data in memory are left without observations."
+        else {
+            // The partialled-out variables are missing; the marker of sample() is 0.
+            local empty_missing : list retokenize output_names
+            di as txt "Note: `empty_missing' " cond(`: word count `empty_missing'' == 1, "is", "are") ///
+                " missing in every observation."
+            if ("`sample'" != "") di as txt "Note: `sample' is 0 in every observation."
+        }
+    }
+
     // When the user explicitly requests a GPU backend, do not silently accept
     // CPU results. This catches stale plugin loads, unavailable GPU runtimes,
     // non-converged GPU absorption, and CPU cache/profile reuse.
-    if ("`gpu_backend'" != "" & "`gpu_backend'" != "cpu" & scalar(`sGpuUsed') < 0.5 & `gpu_status_code' != 9) {
+    if ("`gpu_backend'" != "" & "`gpu_backend'" != "cpu" & scalar(`sGpuUsed') < 0.5 & `gpu_status_code' != 9 & !`empty_sample') {
         local gpu_backend_disp = upper("`gpu_backend'")
         if ("`gpu_status'" == "backend_unavailable") {
             di as err "xfepout: requested gpubackend(`gpu_backend'), but `gpu_backend_disp' was not available at runtime"
             di as err "xfepout: check the GPU device/runtime and that xfepout.plugin was built with `gpu_backend' support"
-            di as err "xfepout: if you recently rebuilt or switched plugins, run discard (with no arguments) and rerun the command"
+            di as err "xfepout: if you rebuilt or switched plugins in this session, restart Stata (discard does not unload the plugin)"
         }
         else if ("`gpu_status'" == "gpu_absorption_not_converged") {
             di as err "xfepout: requested gpubackend(`gpu_backend'), but `gpu_backend_disp' absorption did not converge"
@@ -972,7 +1131,7 @@ program define xfepout, eclass sortpreserve
         else {
             di as err "xfepout: requested gpubackend(`gpu_backend') but the effective backend was CPU"
             di as err "xfepout: rebuild the plugin with `gpu_backend' support and ensure the requested backend is available at runtime"
-            di as err "xfepout: if you recently rebuilt or switched plugins, run discard (with no arguments) and rerun the command"
+            di as err "xfepout: if you rebuilt or switched plugins in this session, restart Stata (discard does not unload the plugin)"
         }
         exit 498
     }
@@ -981,6 +1140,16 @@ program define xfepout, eclass sortpreserve
     if (scalar(`sConv') != 1) {
         di as err "xfepout: absorber did not converge"
         exit 430
+    }
+
+    // Package G (G4, 15dec2026): a cache or profile that was asked for (mode write, or a path given) and could not
+    // be written: one note for each, with the path when an option gave it. The results and r(0) stay.
+    foreach wfile in fe_structure_cache absorption_cache mobility_profile {
+        if (scalar(`fail_`wfile'') == 1) {
+            local what = cond("`wfile'" == "fe_structure_cache", "FE-structure cache", subinstr("`wfile'", "_", " ", .))
+            if (`"``wfile''"' == "") di as txt "Note: the `what' could not be written; the results are not affected."
+            else di as txt "Note: the `what' could not be written to " as res `"``wfile''"' as txt "; the results are not affected."
+        }
     }
 
     if ("`public_outputs'" != "") {
@@ -1024,9 +1193,10 @@ program define xfepout, eclass sortpreserve
         foreach v of local varlist {
             local ++i
             local out : word `i' of `out_vars'
-            local label : variable label `v'
-            if ("`label'" == "") local label "`v'"
-            label var `out' "Residuals: `label'"
+            // Package E (E3): the label is read and written in Mata, never through a macro, so that its text
+            // stays literal (quotes, macro references and dollar signs included); the variable's name when it has
+            // none. st_varlabel() keeps 80 characters, as label variable does.
+            mata: st_varlabel("`out'", "Residuals: " + (st_varlabel("`v'") != "" ? st_varlabel("`v'") : "`v'"))
         }
         if ("`sample'" != "") {
             label var `sample' "[XFEPOUT Sample]"
@@ -1075,6 +1245,8 @@ program define xfepout, eclass sortpreserve
     else if (scalar(`sMeth') == 3) local method_name "jacobi"
     else if (scalar(`sMeth') == 5) local method_name "lsmr"
     else if (scalar(`sMeth') == 6) local method_name "mlsmr"
+    else if (scalar(`sMeth') == 7) local method_name "auto-mlsmr"
+    else if (scalar(`sMeth') == 9) local method_name "krylov-pcg"
     ereturn local absvars "`absorb_display'"
     ereturn local extended_absvars "`absorb_display'"
     ereturn local absorption_method "`method_name'"
@@ -1122,5 +1294,5 @@ end
 
 program define _xfepout_package_version, rclass
     version 16.0
-    return local package_version "1.14.10 13dec2026"
+    return local package_version "1.15.0 17dec2026"
 end

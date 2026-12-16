@@ -44,13 +44,28 @@ xhdfe y x1 x2, absorb(chain1 chain2) keepsingletons numthreads(1) ///
 assert e(converged) == 1
 assert e(precision_certified) == 1
 
-tempfile uncertified_profile
-xhdfe y x1 x2, absorb(chain1 chain2) keepsingletons numthreads(1) ///
+* Since 2.28.0 an explicit Gauss-Seidel request that fails the necessary
+* precision checks is refused, as in r/xhdfe/tests/audit-20260804.R: r(498),
+* the certification message, no estimates and no mobility profile.
+tempfile uncertified_profile refusal_log
+tempname refusal_reader
+quietly log using `"`refusal_log'"', text replace name(audit_refusal)
+capture noisily xhdfe y x1 x2, absorb(chain1 chain2) keepsingletons numthreads(1) ///
     tolerance(1e-8) tolerancemode(reghdfe-comparable) ///
     absorptionmethod(gauss-seidel) mobfile(`"`uncertified_profile'"')
-assert e(converged) == 1
-assert e(precision_certified) == 0
-assert e(absorption_method_used) == 1
+local refusal_rc = _rc
+quietly log close audit_refusal
+assert `refusal_rc' == 498
+assert `"`e(cmd)'"' == "" & missing(e(N))
+local refusal_found 0
+file open `refusal_reader' using `"`refusal_log'"', read text
+file read `refusal_reader' line
+while (r(eof) == 0) {
+    if (strpos(`"`macval(line)'"', "precision certification failed")) local refusal_found 1
+    file read `refusal_reader' line
+}
+file close `refusal_reader'
+assert `refusal_found'
 capture confirm file `"`uncertified_profile'"'
 assert _rc == 601
 

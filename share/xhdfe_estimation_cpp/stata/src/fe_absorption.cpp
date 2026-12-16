@@ -5826,9 +5826,11 @@ double schwarz_probe_projected_iters(const std::vector<const int*>& g,
     // work ahead of MAP. For high-cardinality dims (many buckets -> low per-bucket
     // contention) an atomic parallel scatter is much faster; low-cardinality dims (few
     // buckets, cache-resident, high contention) stay serial where they are already fast.
-    // The probe only feeds the coarse proj>mswitch gate threshold, so the low-bit
-    // nondeterminism of the parallel reduction cannot change the routing decision, and it
-    // never touches the real solver, residuals, or coefficients.
+    // The probe only feeds the coarse proj>mswitch gate threshold and never touches the
+    // real solver, residuals, or coefficients. The low-bit nondeterminism of the parallel
+    // reduction can still turn the routing decision where the projection lands on the
+    // threshold itself (package C, round 07; see benchmark_absorption in
+    // hdfe_regressor_v11.cpp).
     constexpr int kProbeAtomicMinLevels = 4096;
     auto scatter_add = [&](const int* gd, int ngd, const double* val, double* out) {
 #ifdef HDFE_USE_OPENMP
@@ -5926,6 +5928,7 @@ bool run_schwarz_absorption_from_indexers(const Eigen::Ref<const Eigen::VectorXd
     result.iterations = sw_iters;
     result.converged = true;
     result.schwarz_used = true;
+    result.schwarz_projection = true;  // package B: this transform is Schwarz's
     return true;
 }
 
@@ -11962,7 +11965,9 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
                 if (f.size() == 0) { probe_ids_ok = false; break; }
                 const int lo = f.minCoeff();
                 const int hi = f.maxCoeff();
-                if (lo < 0 ||
+                // Round 10: hi + 1 below is an int; with hi == INT_MAX (possible once
+                // 2n >= 2^31) the probe refuses instead of overflowing.
+                if (lo < 0 || hi == std::numeric_limits<int>::max() ||
                     static_cast<int64_t>(hi) + 1 > 2 * static_cast<int64_t>(n)) {
                     probe_ids_ok = false;
                     break;
@@ -12291,6 +12296,9 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
 
     const AbsorptionMethod selected =
         choose_absorption_method(fes.size(), threads, options, method);
+    // Package E (E6): the label of the sweep dispatched below (the CPU Jacobi result and the
+    // GPU failures return this object; the GPU and CPU sweep results are marked where returned).
+    result.dispatched_sweep = selected;
     // ---- Opt-in LSMR / MLSMR absorber (explicit request only; CPU-only) ----
     // Reached only when the user explicitly selects absorptionmethod(lsmr|mlsmr)
     // (or the auto-mlsmr selector resolved to Mlsmr). choose_absorption_method()
@@ -12391,6 +12399,7 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
                                                 sweep_order, passthrough, selected, gpu_result);
             }
             if (ok && gpu_result.converged) {
+                gpu_result.dispatched_sweep = selected;  // package E (E6)
                 gpu_result.gpu_used = true;
                 gpu_result.gpu_status_code = 1;
                 gpu_result.gpu_attempted = true;
@@ -12434,6 +12443,7 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
             ? absorb_fixed_effects(Eigen::VectorXd(y), Eigen::MatrixXd(X), fes, weights,
                                    passthrough)
             : absorb_fixed_effects(y, X, fes, weights, passthrough);
+        cpu_result.dispatched_sweep = selected;  // package E (E6)
         if (result.gpu_attempted) {
             mark_gpu_failure_fallback(cpu_result, result, result.gpu_status_code == 3);
         } else if (gpu_backend_requested(gpu_backend)) {
@@ -12476,6 +12486,7 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
                                             passthrough, selected, gpu_result);
         }
         if (ok && gpu_result.converged) {
+            gpu_result.dispatched_sweep = selected;  // package E (E6)
             gpu_result.gpu_used = true;
             gpu_result.gpu_status_code = 1;
             gpu_result.gpu_attempted = true;
@@ -15855,9 +15866,17 @@ AbsorptionResult absorb_fixed_effects_krylov(const Eigen::VectorXd& y,
     // approx-Cholesky Schwarz path after only ~probe wasted iterations rather than running
     // the full multi-column solve. Well-conditioned graphs converge in a few iterations, so
     // the cap never bites them; the X columns then get a generous (but bounded) budget.
+    // Package C (14dec2026, owner decision): the probe's budgets never exceed max_iter;
+    // a solve that runs out leaves the result unconverged, which is the gate's existing
+    // path for a probe that does not converge. With max_iter >= 8 * probe (and >= 64)
+    // nothing changes. Package D (round 07): 8 * probe is formed in 64 bits (it
+    // overflowed int for probes above 268435455); the min with max_iter brings it back.
     const int probe = options.krylov_probe_iters;
-    const int y_cap = probe > 0 ? probe : options.max_iter;
-    const int x_cap = probe > 0 ? std::max(probe * 8, 64) : options.max_iter;
+    const int y_cap = probe > 0 ? std::min(probe, options.max_iter) : options.max_iter;
+    const int x_cap = probe > 0
+        ? static_cast<int>(std::min<std::int64_t>(std::max<std::int64_t>(std::int64_t{probe} * 8, 64),
+                                                  options.max_iter))
+        : options.max_iter;
 
     int iters_y = 0;
     bool ok_y = true;
@@ -20834,8 +20853,13 @@ MlsmrAdditiveSchwarzPreconditioner build_mlsmr_additive_preconditioner_reference
 
             const auto domain_start = std::chrono::steady_clock::now();
             std::vector<MlsmrSchwarzDomain> built_domains;
+            // As the assembled build (pre-release package H): every component under the fit's settings, which are
+            // thread-local, and an exception of a worker rethrown after the region.
+            const AuditEnvironment* const fit_audit_environment =
+                active_audit_environment();
             auto build_component_domain = [&](std::size_t comp_idx,
                                               MlsmrSchwarzDomain& domain) {
+                ScopedBorrowedAuditEnvironment audit_scope(fit_audit_environment);
                 auto& comp = components[comp_idx];
                 std::sort(comp.q_nodes.begin(), comp.q_nodes.end());
                 std::sort(comp.r_nodes.begin(), comp.r_nodes.end());
@@ -20861,13 +20885,21 @@ MlsmrAdditiveSchwarzPreconditioner build_mlsmr_additive_preconditioner_reference
 #ifdef HDFE_USE_OPENMP
             const int omp_threads = std::max(1, omp_get_max_threads());
             if (components.size() > 1 && omp_threads > 1) {
+                std::vector<std::exception_ptr> component_failures(components.size());
 #pragma omp parallel for schedule(static) num_threads(omp_threads)
                 for (int ci = 0; ci < static_cast<int>(components.size()); ++ci) {
                     const std::size_t idx = static_cast<std::size_t>(ci);
-                    component_accepted[idx] =
-                        build_component_domain(idx, component_domains[idx])
-                            ? static_cast<uint8_t>(1)
-                            : static_cast<uint8_t>(0);
+                    try {
+                        component_accepted[idx] =
+                            build_component_domain(idx, component_domains[idx])
+                                ? static_cast<uint8_t>(1)
+                                : static_cast<uint8_t>(0);
+                    } catch (...) {
+                        component_failures[idx] = std::current_exception();
+                    }
+                }
+                for (const auto& failure : component_failures) {
+                    if (failure) std::rethrow_exception(failure);
                 }
             } else
 #endif
@@ -24602,6 +24634,10 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
         }
 #endif
         if (batch_phase) batch_phase->begin(batch_threads, rhs_count);
+        // Every right-hand side solves under the fit's settings: they are thread-local, and a worker of the region
+        // below would otherwise read the process environment (XHDFE_MLSMR_LOCAL_SIZE among them) in place of the
+        // call's options, as the domain build borrows them (ScopedBorrowedAuditEnvironment).
+        const AuditEnvironment* const batch_audit_environment = active_audit_environment();
 #ifdef HDFE_USE_OPENMP
 #pragma omp parallel for schedule(static, 1) num_threads(batch_threads) \
     if(!lockstep)
@@ -24609,6 +24645,7 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
         for (int rhs_idx = lockstep ? rhs_count : 0; rhs_idx < rhs_count;
              ++rhs_idx) {
             try {
+            ScopedBorrowedAuditEnvironment audit_scope(batch_audit_environment);
             if (batch_observer) {
                 batch_observer->observe_work();
             }
@@ -25708,6 +25745,9 @@ static void certify_absorption_impl(
 
         const int* group_ids = indexer.group_ids.data();
         const double* slope_values = slope ? slope->values.data() : nullptr;
+        // Package G (G0, 15dec2026): no row (every row pruned), no chunk: no team is
+        // opened (one of zero threads is not valid), and the sums below are zero.
+        if (chunk_count > 0)
 #ifdef HDFE_USE_OPENMP
 #pragma omp parallel for schedule(dynamic, 1) \
     num_threads(std::min(threads, chunk_count))
@@ -25760,7 +25800,13 @@ static void certify_absorption_impl(
 
         cpu_profile_log_elapsed("cert_dim_scatter", dim_t0);
         dim_t0 = std::chrono::steady_clock::now();
-        sums = std::move(chunks[0]);
+        // Package G (G0): without chunks the sums are those over no row (before,
+        // chunks[0] of an empty vector).
+        if (chunk_count == 0) {
+            sums = CertificateMatrix::Zero(indexer.num_groups, values_per_group);
+        } else {
+            sums = std::move(chunks[0]);
+        }
         for (int chunk = 1; chunk < chunk_count; ++chunk) {
             sums.noalias() += chunks[static_cast<std::size_t>(chunk)];
         }

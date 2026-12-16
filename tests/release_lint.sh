@@ -36,4 +36,12 @@ python3 -B -m unittest discover -s "$repo_root/tests" -p test_optimisation_diagn
     cd "$repo_root" || exit 1
     python3 -B -m unittest discover -s tests -p test_release_public_text.py
 ) || fail=1
+(
+    cd "$repo_root" || exit 1
+    python3 -B -m unittest discover -s tests -p test_rgpu_loader_paths.py
+) || fail=1
+(
+    cd "$repo_root" || exit 1
+    python3 -B -m unittest discover -s tests -p test_help_also_see.py
+) || fail=1
 exit "$fail"

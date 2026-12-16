@@ -20,6 +20,12 @@ when a version is ready to publish.
 5. Exercise the exact Linux CUDA plugins on the maintainer's H100, checking
    actual GPU use and numerical results. Check Linux Stata loading, the
    packaged source closure and the intended net-install snapshot as well.
+   During local validation, also run
+   `python3 -B -m unittest discover -s tests -p 'test_rgpu_loader_stata.py'`
+   and the same command with `-p 'test_tilde_path_options_stata.py'`; both
+   install the package into the default PLUS directory of a disposable home,
+   and the first gives Stata the Python that runs the test, or the one named
+   by `XHDFE_TEST_STATA_PYTHON`, for those sessions only.
 6. Push `publish-v<full-version>` at the same commit only after validation.
    This publishes the existing draft and its existing net-install snapshot;
    it does not rebuild the assets. Verify a fresh public install and reconcile

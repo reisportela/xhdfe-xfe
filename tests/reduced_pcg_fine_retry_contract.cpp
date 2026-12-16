@@ -48,7 +48,8 @@
 //
 // Build (one command line, from the repository root; no Eigen needed):
 //   c++ -std=gnu++17 -O2 -march=native -fopenmp -I src
-//       tests/reduced_pcg_fine_retry_contract.cpp src/reduced_schur_joint.cpp -o reduced_pcg_fine_retry_contract
+//       tests/reduced_pcg_fine_retry_contract.cpp src/reduced_schur_joint.cpp src/reduced_schur_runs.cpp
+//       -o reduced_pcg_fine_retry_contract
 // Prints FINE_RETRY_PASS with the number of checks, or FINE_RETRY_FAIL.
 
 #include "reduced_schur_pcg.hpp"

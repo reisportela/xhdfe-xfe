@@ -929,7 +929,9 @@ Adds reghdfe-style defaults: singleton dropping + DoF adjustments for robust/clu
                          py::object reduced_pcg_joint,
                          py::object reduced_pcg_device,
                          py::object tiled_normal,
-                         py::object slope_cg_accept) {
+                         py::object slope_cg_accept,
+                         py::object reduced_pcg_runs,
+                         py::object reduced_pcg_split) {
                  if (num_threads < 0 || default_threads < 0 ||
                      max_threads < 0) {
                      throw std::invalid_argument(
@@ -1072,6 +1074,24 @@ Adds reghdfe-style defaults: singleton dropping + DoF adjustments for robust/clu
                      opts.cuda_slope_cg_accept = slope_cg_accept.cast<bool>() ? hdfe::ReducedPcgRequest::On
                                                                               : hdfe::ReducedPcgRequest::Off;
                  }
+                 // The product of the CPU tier through the runs of consecutive periods (15dec2026):
+                 // None follows the built-in value (on), and no environment variable is read.
+                 if (!reduced_pcg_runs.is_none()) {
+                     if (!py::isinstance<py::bool_>(reduced_pcg_runs)) {
+                         throw py::type_error("reduced_pcg_runs must be None, True or False");
+                     }
+                     opts.reduced_pcg_runs = reduced_pcg_runs.cast<bool>() ? hdfe::ReducedPcgRequest::On
+                                                                          : hdfe::ReducedPcgRequest::Off;
+                 }
+                 // The experimental short-effect operator of the CPU tier (Stata's reducedpcgsplit()): None follows
+                 // the process value (XHDFE_REDUCED_PCG_SPLIT, exactly 1 on), else off.
+                 if (!reduced_pcg_split.is_none()) {
+                     if (!py::isinstance<py::bool_>(reduced_pcg_split)) {
+                         throw py::type_error("reduced_pcg_split must be None, True or False");
+                     }
+                     opts.reduced_pcg_split = reduced_pcg_split.cast<bool>() ? hdfe::ReducedPcgRequest::On
+                                                                            : hdfe::ReducedPcgRequest::Off;
+                 }
 
                  opts.weighted_cpu_route = weighted_cpu_route;
 
@@ -1125,6 +1145,8 @@ Adds reghdfe-style defaults: singleton dropping + DoF adjustments for robust/clu
              py::arg("reduced_pcg_device") = py::none(),
              py::arg("tiled_normal") = py::none(),
              py::arg("slope_cg_accept") = py::none(),
+             py::arg("reduced_pcg_runs") = py::none(),
+             py::arg("reduced_pcg_split") = py::none(),
              R"pbdoc(The high-dimensional fixed-effects regressor (every argument: xhdfe/help/xhdfe.md).
 
 reduced_pcg_apply_fine: the finer blocks of the segment pass of the reduced-system tier's operator, for the
@@ -1166,7 +1188,18 @@ which counts the sweeps that the reported iterations leave out and charges a fai
 the CG stopping rule at the internal stage tolerance is waived. Any other breakdown, an exhausted budget, the first
 solve, an explicit convergence criterion, weights and fits with retained effects keep the path of earlier versions (a
 restart, or a refusal without budget). None (default) follows the environment variable XHDFE_CUDA_SLOPE_CG_ACCEPT (0
-off), else on. False restores 2.38.0's decision.)pbdoc")
+off), else on. False restores 2.38.0's decision.
+
+reduced_pcg_runs: where it pays, the CPU reduced-system tier applies its operator through the runs of consecutive
+periods that each unit spends in one group (for example the months of a worker at a firm) instead of through the
+cells. None (default) and True leave it on; False restores the earlier order of the sums, and with it their last
+digits. No environment variable is read. Where it acts: xhdfe/help/xhdfe.md.
+
+reduced_pcg_split: the experimental short-effect operator of the CPU reduced-system tier, for the search direction of a
+reghdfe-comparable fit with three absorbed effects (Stata's reducedpcgsplit()). Asking for it keeps the runs of
+reduced_pcg_runs out of the fit, also when the split then does not apply. True on, False off, None (default) the
+process value: the environment variable XHDFE_REDUCED_PCG_SPLIT (exactly 1 on), else off. Where it acts:
+xhdfe/help/xhdfe.md.)pbdoc")
         .def(
             "fit",
             [precision_warning](HdfeRegressorV11& self,

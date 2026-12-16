@@ -16,6 +16,18 @@ iterations; the joint factor is a sparse grid factor), with y and ten regressors
      S1, with the bits of the same repetition without S1, marked transient.
   7. Round 03 (Astra): a transient failure of the finer blocks in the joint attempt only (fine_alloc_once), then
      a discard (force, fail:restart): the repetition without S1 gives the bits without S1 and stays transient.
+
+Package G (G3, 15dec2026): with --log-fixture (tests/optimisation_log_fixture.cpp, design joint, linked to the library
+under test; alone or after the cases above), what the optimisation log keeps of a joint attempt that is discarded and
+repeated without the factor, at one and at four threads. The tier's codes take the sparse index (sparse_rank):
+  8. A discarded attempt (force, memory_after_build): the bits without the factor; its acceptances of the index leave
+     the log, one rejection each (memory, with the attempt without the factor as the alternative), and the
+     repetition's stay: accepted, use and effective value are those without the factor.
+  9. An attempt that stands (force) keeps its acceptances, the factor's included.
+ 10. Both attempts decline (the same and XHDFE_TEST_REDUCED_PCG_DECLINE=certificate): the bits without the tier, and
+     what stays accepted is what the fit without the tier accepts.
+--log-negative-control: the fixture is linked to a library before package G; in case 8 the discarded attempt's
+acceptances must stay, and everything else must hold.
 """
 import argparse
 import json
@@ -104,14 +116,77 @@ def stamp(path):
         return None
 
 
+def log_fit(fixture, threads, env_extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("XHDFE_", "OMP_")) and k != "LD_LIBRARY_PATH"}
+    env.update(env_extra)
+    p = subprocess.run([fixture, "joint", str(threads)], env=env, capture_output=True, text=True)
+    rows, res = {}, None
+    for line in p.stdout.splitlines():
+        if line.startswith("LOG "):
+            row = json.loads(line[4:])
+            rows[row["name"]] = row
+        elif line.startswith("RESULT "):
+            res = json.loads(line[7:])
+    if p.returncode != 0 or res is None or "error" in res:
+        raise SystemExit(f"fit failed ({p.returncode}): {p.stdout[-400:]} {p.stderr[-800:]}")
+    return rows, res
+
+
+def log_cases(fixture, negative, check):
+    """Cases 8 to 10 (package G, G3)."""
+    none = dict(attempts=0, accepted=0, rejected=0, used=0, effective=None, detail="none", fallback=0)
+    discard = "force,memory_after_build"
+    for threads in (1, 4):
+        legs = {name: log_fit(fixture, threads, env) for name, env in dict(
+            nofactor={"XHDFE_REDUCED_PCG_JOINT": "0"}, notier={"XHDFE_REDUCED_PCG": "0"},
+            stands={"XHDFE_TEST_REDUCED_PCG_JOINT": "force"}, discarded={"XHDFE_TEST_REDUCED_PCG_JOINT": discard},
+            declined={"XHDFE_TEST_REDUCED_PCG_JOINT": discard, "XHDFE_TEST_REDUCED_PCG_DECLINE": "certificate"},
+        ).items()}
+        index = {name: rows.get("sparse_rank", none) for name, (rows, _) in legs.items()}
+        joint = {name: rows.get("reduced_pcg_joint", none) for name, (rows, _) in legs.items()}
+        bits = {name: (res["b"], res["V"]) for name, (_, res) in legs.items()}
+        for name in legs:
+            print(f"log, {threads} threads, {name}: sparse_rank " +
+                  "{attempts}/{accepted}/{rejected}/{used} {detail}".format(**index[name]) + ", joint " +
+                  "{attempts}/{accepted}/{rejected}/{used} {detail}".format(**joint[name]))
+        where = f", {threads} threads: "
+        got, ref = index["discarded"], index["nofactor"]
+        extra = got["attempts"] - ref["attempts"]  # what the discarded attempt took of the index
+        check(bits["discarded"] == bits["nofactor"] and legs["discarded"][1]["tier_status"] == 1,
+              "8" + where + "the bits of the fit without the factor, and the tier published")
+        check(extra >= 1 and joint["discarded"]["rejected"] == 1 and not joint["discarded"]["used"],
+              "8" + where + "the discarded attempt took the index and the factor is not used")
+        if negative:
+            check(got["accepted"] == ref["accepted"] + extra and got["rejected"] == ref["rejected"],
+                  "8" + where + "before package G the discarded attempt's acceptances stay")
+        else:
+            check(got["accepted"] == ref["accepted"] and got["rejected"] == ref["rejected"] + extra and
+                  got["detail"] == "memory" and got["fallback"] == 6,
+                  "8" + where + "the discarded attempt's acceptances leave, one rejection each")
+        check(got["used"] == ref["used"] == 1 and got["effective"] == ref["effective"],
+              "8" + where + "the repetition's use and effective value stay")
+        check(joint["stands"]["used"] == 1 and index["stands"]["accepted"] == index["stands"]["attempts"] >= 1 and
+              index["stands"]["rejected"] == 0, "9" + where + "an attempt that stands keeps its acceptances")
+        got, ref = index["declined"], index["notier"]
+        check(bits["declined"] == bits["notier"] and legs["declined"][1]["tier_status"] == 2,
+              "10" + where + "the bits of the fit without the tier")
+        check(got["accepted"] == ref["accepted"] and got["used"] == ref["used"] and
+              got["effective"] == ref["effective"] and got["rejected"] == got["attempts"] - got["accepted"] and
+              got["rejected"] >= 2, "10" + where + "nothing of either attempt stays accepted")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--module", required=True)
+    ap.add_argument("--module")
     ap.add_argument("--worker", action="store_true")
+    ap.add_argument("--log-fixture")
+    ap.add_argument("--log-negative-control", action="store_true")
     a = ap.parse_args()
     if a.worker:
         worker_main(a.module)
         return 0
+    if not a.module and not a.log_fixture:
+        ap.error("give --module, --log-fixture or both")
     fails = []
 
     def check(cond, msg):
@@ -119,6 +194,16 @@ def main():
             fails.append(msg)
             print("FAIL", msg)
 
+    if a.module:
+        factor_cases(a, check)
+    if a.log_fixture:
+        log_cases(a.log_fixture, a.log_negative_control, check)
+    print(f"S1_JOINT_ADAPTER_CONTRACT {'PASS' if not fails else 'FAIL'} {len(fails)} failures")
+    return 1 if fails else 0
+
+
+def factor_cases(a, check):
+    """Cases 1 to 7."""
     off, _ = fit(a.module, {"XHDFE_REDUCED_PCG_JOINT": "0"})
     on, trace_on = fit(a.module, {})
     check(on["rpcg"] == 1 and "event=joint " in trace_on and
@@ -164,8 +249,6 @@ def main():
         check("transient=1" in trace and stamp(cache) == before, "3: transient, and no cache entry written")
         c5, _ = fit(a.module, C)
         check(c5["cache_hit"] and c5["coef"] == on["coef"], "4: the entry with S1 survives the transient fit")
-    print(f"S1_JOINT_ADAPTER_CONTRACT {'PASS' if not fails else 'FAIL'} {len(fails)} failures")
-    return 1 if fails else 0
 
 
 if __name__ == "__main__":
