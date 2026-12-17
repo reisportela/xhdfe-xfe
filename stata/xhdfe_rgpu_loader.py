@@ -9,8 +9,8 @@ from sfi import Macro
 
 def _load_snapshot_bridge():
     name = "xhdfe_rgpu_bridge"
-    stata_dir = Path(Macro.getLocal("rgpu_ado_file")).resolve(strict=True).parent
-    loader = Path(Macro.getLocal("rgpu_loader_file")).resolve(strict=True)
+    stata_dir = Path(Macro.getLocal("rgpu_ado_file")).expanduser().resolve(strict=True).parent
+    loader = Path(Macro.getLocal("rgpu_loader_file")).expanduser().resolve(strict=True)
     python_dirs = {stata_dir}
     if stata_dir.name == "x":
         python_dirs.add(stata_dir.parent / "py")

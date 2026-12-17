@@ -8,16 +8,16 @@
   "linkage": "static",
   "plugins": [
     {
-      "link_map_sha256": "504abf9f037f648758a5e8bb16fc651364d1e173acf3029b5bb999d25e8ad5cb",
+      "link_map_sha256": "725cf3e6ddd8a24310cef99a25f741ee647b3f4b081373a32149079a36e9705f",
       "name": "xfepout.plugin.windows",
-      "sha256": "4c0d18cb7dea3ee9f4bd7b35e3652095de77237994926310bf12d352f3c0cf8c",
-      "size": 10497536
+      "sha256": "4fe7374131a756fc816a2b004d0d8e8d04851954a5f1449d1116f3bb0d5e1820",
+      "size": 10953216
     },
     {
-      "link_map_sha256": "6315d3025ce386ddc636468524e23c71fb0842c209ebd24d1abcefe0e0726950",
+      "link_map_sha256": "bc025e750c7551c7840486507329fab915c597cda035fc796235a1a36a73ee15",
       "name": "xhdfe.plugin.windows",
-      "sha256": "a7a2a301465cce25b446c8f4f732b1eee58b7d0432b273702ee1c4951e967079",
-      "size": 12711936
+      "sha256": "21806009b178fd1024563290e8c6b76d72ebc1df0bd21eb3211413d0e746ad16",
+      "size": 13165568
     }
   ],
   "schema_version": 1,

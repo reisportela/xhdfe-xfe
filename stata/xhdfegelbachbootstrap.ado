@@ -1,4 +1,4 @@
-*! version 1.0.2  13dec2026
+*! version 1.1.0  17dec2026
 *! Full pairs/cluster-pairs bootstrap for xhdfegelbach point functionals.
 
 program define xhdfegelbachbootstrap, rclass sortpreserve
@@ -12,7 +12,15 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
           CONNected(string) CONNectivityfes(varlist numeric min=2 max=2) ///
           BOOTCLuster(varname numeric) REPS(integer 999) SEED(integer 0) ///
           MINValid(integer 0) BOOTCI(string) Level(cilevel) ///
-          REQUIREGPU SHARETOL(real 1e-12) WEIGHTEDCPUROUTE(string) ]
+          REQUIREGPU SHARETOL(real 1e-12) WEIGHTEDCPUROUTE(string) COMPATibility(string) ]
+
+    // Package I (2.43.0): the mode of xhdfegelbach, passed to the point estimate and to every replicate.
+    local compatibility = lower(strtrim("`compatibility'"))
+    if ("`compatibility'" == "") local compatibility "stata"
+    if (!inlist("`compatibility'", "stata", "environment")) {
+        di as err "option compatibility() must be stata or environment"
+        exit 198
+    }
 
     local weightedcpuroute = lower(strtrim(`"`weightedcpuroute'"'))
     if ("`weightedcpuroute'" != "" & !inlist("`weightedcpuroute'", "on", "off")) {
@@ -139,6 +147,7 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
     local point_options "`point_options' connected(`connected')"
     if ("`connectivityfes'" != "") ///
         local point_options "`point_options' connectivityfes(`connectivityfes')"
+    local point_options "`point_options' compatibility(`compatibility')"
 
     quietly xhdfegelbach `y' if `touse' `point_weight', ///
         `point_options' generate(`point_retained')
@@ -248,6 +257,7 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
     local replicate_options "`replicate_options' connected(`connected')"
     if ("`connectivityfes'" != "") ///
         local replicate_options "`replicate_options' connectivityfes(`connectivityfes')"
+    local replicate_options "`replicate_options' compatibility(`compatibility')"
 
     if ("`method'" == "cluster_pairs") {
         quietly levelsof `bootcluster' if `point_retained' == 1, local(__boot_levels)
@@ -428,7 +438,8 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
     return local ci_method "`bootci'"
     return local interval_status ///
         "resampling_based_not_a_nonregularity_cure"
-    return local version "1.0.2 13dec2026"
+    return local version "1.1.0 17dec2026"
+    return local compatibility "`compatibility'"
     return local rng "Stata_rng_reproducible_seed"
     return local point_vce "`point_vce'"
     return local point_gpu_backend "`point_gpu_backend'"

@@ -1,4 +1,4 @@
-*! version 2.42.0 13dec2026
+*! version 2.43.0 17dec2026
 program define xhdfeupload, rclass
     version 16.0
     syntax [varlist(numeric default=none)] [, CLEAR STATUS OPTSETTINGS(string asis)]

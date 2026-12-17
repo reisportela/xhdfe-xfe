@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.3.0  13dec2026}{...}
+{* *! version 1.4.0  17dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xhdfeakm" "help xhdfeakm"}{...}
 {vieweralsosee "xhdfegelbach" "help xhdfegelbach"}{...}
@@ -15,7 +15,7 @@
 {p 8 15 2}
 {cmd:xhdfeconnected} {it:workervar} {it:firmvar} {ifin} {weight}{cmd:,}
 {opth gen:erate(newvar)}
-[{opt replace} {opt threads(#)} {opt gpu} {opt verbose}]
+[{opt replace} {opt threads(#)} {opt gpu} {opt verbose} {opt compat:ibility(mode)}]
 
 {p 4 6 2}Frequency weights are allowed, for example {cmd:[fw=count]}.{p_end}
 
@@ -24,9 +24,10 @@
 {synoptline}
 {synopt :{opth gen:erate(newvar)}}save the leave-out-set flag; {bf:required}{p_end}
 {synopt :{opt replace}}replace an existing target variable{p_end}
-{synopt :{opt threads(#)}}OpenMP threads (0 = library default){p_end}
+{synopt :{opt threads(#)}}explicit OpenMP request (0 = automatic policy){p_end}
 {synopt :{opt gpu}}request stable CUDA radix sorting for at least 10,000,000 marked rows{p_end}
 {synopt :{opt verbose}}stream deterministic graph-construction progress live{p_end}
+{synopt :{opt compat:ibility(mode)}}{cmd:stata} (default) or {cmd:environment}: where the engine's settings come from{p_end}
 {synoptline}
 {p2colreset}{...}
 
@@ -95,6 +96,15 @@ selection, largest-component construction, pruning, and finalisation. Each
 line is flushed before the next phase; it does not alter the graph or returned
 flag.
 
+{phang}{opt compatibility(stata|environment)} says where the settings of the
+call come from. With {it:stata}, the default, the call ignores process
+environment settings for the command: only its options count, as in
+{help xhdfe##runtime_settings:xhdfe}. With {it:environment} the recognised
+{cmd:XHDFE_} variables of the process act on the call, as with packages up to
+2.42.0. The two can alternate within a session; {cmd:r(compatibility)} records
+the mode. An {cmd:xhdfe.plugin} of an earlier version, still loaded after the
+package was replaced, is refused with error r(498): restart Stata.
+
 {pstd}The {cmd:threads()}/{cmd:gpu}/{cmd:verbose} execution controls and
 backend diagnostics are also exposed by the Python and R companion
 surfaces.{p_end}
@@ -105,8 +115,9 @@ surfaces.{p_end}
 {pstd}{cmd:r(n_obs)} (person-year observations in the leave-out set),
 {cmd:r(n_obs_input)}, {cmd:r(n_obs_connected)} (after the largest-CC step),
 {cmd:r(n_workers)}, {cmd:r(n_firms)}, {cmd:r(n_matches)}, {cmd:r(n_movers)},
-{cmd:r(n_stayers)}, {cmd:r(prune_iterations)}, and the macro {cmd:r(cmd)}
-({cmd:xhdfeconnected}).
+{cmd:r(n_stayers)}, {cmd:r(prune_iterations)}, the macro {cmd:r(cmd)}
+({cmd:xhdfeconnected}) and the macro {cmd:r(compatibility)} ({cmd:stata} or
+{cmd:environment}: where the settings of the call came from).
 
 {pstd}Thread diagnostics: {cmd:r(threads_requested)},
 {cmd:r(threads_effective)}, {cmd:r(threads_used)},

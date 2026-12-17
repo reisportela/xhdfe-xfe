@@ -1,4 +1,4 @@
-*! version 1.9.0  13dec2026
+*! version 1.10.0  17dec2026
 *! AKM estimation + leave-out (KSS) variance decomposition on the xhdfe backend.
 *! Default numerical semantics follow Saggio's LeaveOutTwoWay (Kline-Saggio-Soelvsten 2020);
 *! identical compiled core as the Python py_hdfe_v11.akm_kss and R xhdfe_akm_kss.
@@ -11,7 +11,16 @@ program define xhdfeakm, rclass sortpreserve
           THREADS(integer 0) EXACTMAXrows(integer 10000)                             ///
           DIRECTMAXfirms(integer 50000) CGTOL(real 1e-10) FWLTOL(real 1e-10) ///
           SE SENSIM(integer 1000) CI EIGTRACENSIM(integer 100) SIGMALOWess GPU  ///
-          VERBose SIGMACentering(string) ]
+          VERBose SIGMACentering(string) COMPATibility(string) ]
+
+    // The XHDFE_* variables of the process act only on request (package I, 2.43.0), as in xfepout.
+    local compatibility = lower(strtrim("`compatibility'"))
+    if ("`compatibility'" == "") local compatibility "stata"
+    if (!inlist("`compatibility'", "stata", "environment")) {
+        di as err "option compatibility() must be stata or environment"
+        exit 198
+    }
+    local runtime_environment = "`compatibility'" == "environment"
 
     local y `varlist'
     if ("`sigmacentering'" == "") local sigmacentering "leaveouttwoway"
@@ -151,6 +160,7 @@ program define xhdfeakm, rclass sortpreserve
         local cfg "`cfg'verbose=1;"
     }
     local cfg "`cfg'cg_tol=`cgtol';fwl_tol=`fwltol';num_threads=`threads';"
+    local cfg "`cfg'runtime_environment=`runtime_environment';"
     if (`ncontrols' > 0) {
         local cfg "`cfg'b=`bmat';"
     }
@@ -178,15 +188,28 @@ program define xhdfeakm, rclass sortpreserve
     local plugin_prog "__xhdfe_plugin_dispatch"
     if ("$XHDFE_PLUGIN_PATH_INTERNAL" != "" & "$XHDFE_PLUGIN_PATH_INTERNAL" != "`plugin_path'") {
         di as err "xhdfeakm: the active session is still bound to an older xhdfe.plugin path"
-        di as err "xhdfeakm: run discard (with no arguments) and rerun the command"
+        di as err "xhdfeakm: restart Stata to use the current one (discard does not unload the plugin)"
         exit 498
     }
     capture program `plugin_prog', plugin using("`plugin_path'")
-    if (_rc & _rc != 110) {
+    local plugin_bind_rc = _rc
+    if (`plugin_bind_rc' & `plugin_bind_rc' != 110) {
         di as err "xhdfe.plugin could not be loaded from `plugin_path'"
-        exit _rc
+        exit `plugin_bind_rc'
     }
     global XHDFE_PLUGIN_PATH_INTERNAL "`plugin_path'"
+    // A plugin of an earlier version ignores compatibility() and reads the process environment in every call.
+    // A session keeps the plugin it loaded first, even after the file is replaced and discard.
+    if (!`plugin_bind_rc' | `"$XHDFE_AUX_COMPAT_PLUGIN_INTERNAL"' != `"`plugin_path'"') {
+        local xhdfe_buildinfo_aux_compat
+        capture plugin call `plugin_prog', "task=buildinfo"
+        if (_rc | "`xhdfe_buildinfo_aux_compat'" != "1") {
+            di as err "xhdfeakm: the plugin loaded in this session does not support compatibility()"
+            di as err "xhdfeakm: restart Stata to load the plugin installed with this ado (discard does not unload the plugin)"
+            exit 498
+        }
+        global XHDFE_AUX_COMPAT_PLUGIN_INTERNAL `"`plugin_path'"'
+    }
 
     local fw_var ""
     if (`has_fweight') {
@@ -290,6 +313,7 @@ program define xhdfeakm, rclass sortpreserve
     }
     return local leave_out_level "`leaveoutlevel'"
     return local sigma_centering "`xakm_sigma_centering'"
+    return local compatibility "`compatibility'"
     return local cmd "xhdfeakm"
     if ("`xakm_notes'" != "") {
         return local notes "`xakm_notes'"

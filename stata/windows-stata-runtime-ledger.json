@@ -8,8 +8,8 @@
         "msvcrt.dll"
       ],
       "member": "xfepout.plugin.windows",
-      "member_sha256": "4c0d18cb7dea3ee9f4bd7b35e3652095de77237994926310bf12d352f3c0cf8c",
-      "size": 10497536
+      "member_sha256": "4fe7374131a756fc816a2b004d0d8e8d04851954a5f1449d1116f3bb0d5e1820",
+      "size": 10953216
     },
     {
       "architecture": "pei-x86-64",
@@ -18,8 +18,8 @@
         "msvcrt.dll"
       ],
       "member": "xhdfe.plugin.windows",
-      "member_sha256": "a7a2a301465cce25b446c8f4f732b1eee58b7d0432b273702ee1c4951e967079",
-      "size": 12711936
+      "member_sha256": "21806009b178fd1024563290e8c6b76d72ebc1df0bd21eb3211413d0e746ad16",
+      "size": 13165568
     }
   ],
   "runtimes": []

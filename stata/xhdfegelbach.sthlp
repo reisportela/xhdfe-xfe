@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.6.2  13dec2026}{...}
+{* *! version 1.7.0  17dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xhdfeakm" "help xhdfeakm"}{...}
 {vieweralsosee "xhdfegelbachbootstrap" "help xhdfegelbachbootstrap"}{...}
@@ -12,8 +12,8 @@
 {p2colreset}{...}
 
 {pstd}
-{bf:Version 1.6.2 (13dec2026), distributed with shared package}
-{bf:2.42.0.20261213.} The shared package includes common HDFE, selectable connectivity
+{bf:Version 1.7.0 (17dec2026), distributed with shared package}
+{bf:2.43.0.20261217.} The shared package includes common HDFE, selectable connectivity
 diagnostics, retained-sample provenance, conservative inference gates, and the
 bootstrap/table/waterfall companion commands.{p_end}
 
@@ -49,6 +49,7 @@ bootstrap/table/waterfall companion commands.{p_end}
 {synopt :{opt threads(#)}}explicit OpenMP request (0 = automatic policy){p_end}
 {synopt :{opt gpu}}request CUDA for the full HDFE absorption{p_end}
 {synopt :{opt weightedcpuroute(on|off)}}request CPU for eligible weighted CUDA fits; default {cmd:off}{p_end}
+{synopt :{opt compat:ibility(mode)}}{cmd:stata} (default) or {cmd:environment}: where the engine's settings come from{p_end}
 {synopt :{opt verbose}}stream deterministic phase progress and elapsed time live{p_end}
 {synopt :{opt sampleaudit}}compute and return a stable retained-sample identifier{p_end}
 {synopt :{opth generate(newvar)}}also generate the retained-sample indicator{p_end}
@@ -404,12 +405,15 @@ returns that exact squared-norm threshold in
 {it:(1e-9, 1e-4]}. Such a column remains in the standard estimand, but the
 command prints a loud warning because its component split and SEs can be
 sensitive near the classification boundary. The diagnostic does not change
-any estimate. {cmd:XHDFE_GELBACH_NEAR_COLLINEAR_WARN=0} suppresses only that
-warning for controlled A/B runs; the matrices remain available.{p_end}
+any estimate. In calls with {cmd:compatibility(environment)},
+{cmd:XHDFE_GELBACH_NEAR_COLLINEAR_WARN=0} suppresses only that warning for
+controlled A/B runs; the matrices remain available. With the default
+{cmd:compatibility(stata)} the warning is always given.{p_end}
 
 {phang}{opt threads(#)} requests the OpenMP team used by the CPU absorption,
 FE-recovery and covariance phases; 0 selects the automatic policy. A positive
-request bypasses workload/environment heuristics and is limited only by the
+request bypasses the workload heuristics (and, with
+{cmd:compatibility(environment)}, {cmd:XHDFE_GELBACH_TEAM}) and is limited only by the
 logical-processor/OpenMP capacity visible to the process. Some phases that do
 not execute report zero, and CUDA kernel scheduling is separate. The returned
 phase diagnostics distinguish configured budgets, observed teams, and workers
@@ -423,12 +427,23 @@ projection fails, or when a certified CPU restart is needed. Inspect {cmd:r(gpu_
 full model with two or more absorbed effects is fitted on the CPU and
 reports {cmd:r(gpu_status)} = {cmd:weighted_cpu_route} (see
 {help xhdfe##gpu_weighted_cpu_route:weighted fits on CUDA}), except when the
-fixed-effect recovery falls back to the full refit ({cmd:XHDFE_GELBACH_WARM_RECOVERY=0},
-or a warm start that is not certified): the status reported is then that refit's,
+fixed-effect recovery falls back to the full refit ({cmd:XHDFE_GELBACH_WARM_RECOVERY=0}
+with {cmd:compatibility(environment)}, or a warm start that is not certified): the status reported is then that refit's,
 which runs after the CUDA request has ended (code 0 when nothing else requests
 CUDA), as for an unweighted model. CUDA applies
 only to the full-model HDFE absorption; it does not move the base regression,
 auxiliary covariance algebra, share delta method, or FE recovery to the GPU.
+
+{phang}{opt compatibility(stata|environment)} says where the settings of the
+call come from. With {it:stata}, the default, the call ignores process
+environment settings for the command: only its options count, as in
+{help xhdfe##runtime_settings:xhdfe}, and the switches below keep their
+built-in values. With {it:environment} the recognised {cmd:XHDFE_} variables of
+the process act on the call, as with packages up to 2.42.0. The two can
+alternate within a session; {cmd:r(compatibility)} records the mode, and
+{help xhdfegelbachbootstrap} passes it to the point estimate and to every
+replicate. An {cmd:xhdfe.plugin} of an earlier version, still loaded after the
+package was replaced, is refused with error r(498): restart Stata.{p_end}
 
 {phang}{opt verbose} streams phase-level progress live for the full fit,
 certified FE recovery, base fit, covariance construction, and final
@@ -439,7 +454,9 @@ matrices.
 {pstd}At least one of {opt x2groups()} or {opt fes()} must be supplied.
 
 {pstd}{it:Performance environment switches} (A/B reproduction only — NOT a
-safety fallback): {cmd:XHDFE_GELBACH_FAST_FIT=0} restores the single retained
+safety fallback), read only in calls with {cmd:compatibility(environment)}; from
+package 2.43.0 a call with the default {cmd:compatibility(stata)} keeps the fast
+paths described here: {cmd:XHDFE_GELBACH_FAST_FIT=0} restores the single retained
 full-model fit; {cmd:XHDFE_GELBACH_WARM_RECOVERY=0} disables the shared MLSMR
 absorption that warm-starts the fixed-effect recovery and provides the within
 transform (a convergence gate falls back to the retained fit automatically
@@ -455,7 +472,8 @@ sweeps whose stopping rule is blind to the slow modes of ill-conditioned FE
 graphs: on such graphs it can return a materially wrong per-dimension split
 (sign flips observed) while reporting convergence. Do not set
 {cmd:XHDFE_GELBACH_FAST_FIT=0} "to be safe" — it exists only to reproduce
-pre-2.14.1 output bitwise for A/B comparison. Since 2.14.2 the legacy and
+pre-2.14.1 output bitwise for A/B comparison, and acts only with
+{cmd:compatibility(environment)}. Since 2.14.2 the legacy and
 fallback paths cross-check their FE split against the exact normal equations
 and set {cmd:r(converged)}=0 with an explanatory note when the check fails.
 On well-conditioned designs the two paths agree to ~1e-11.
@@ -730,6 +748,7 @@ for Stata's identifier limit{p_end}
 (see {help xhdfe##opt_gpu:backend selection}){p_end}
 
 {p2col 5 20 24 2: Macros}{p_end}
+{synopt:{cmd:r(compatibility)}}{cmd:stata} or {cmd:environment}: where the settings of the call came from{p_end}
 {synopt:{cmd:r(vce)}}the variance estimator used{p_end}
 {synopt:{cmd:r(groups)}}the group names{p_end}
 {synopt:{cmd:r(common_fes)}}common-FE variable names; these are not contribution groups{p_end}
