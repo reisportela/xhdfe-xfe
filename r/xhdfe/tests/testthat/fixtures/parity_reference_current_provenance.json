@@ -1,13 +1,16 @@
 {
   "schema_version": 1,
-  "package_version": "2.32.0.20261114",
-  "generated_date": "2026-11-16",
-  "python": "/home/mangelo/miniconda3/bin/python3",
-  "python_module_sha256": "07f233756162e0a36620bfe036ea79db63a44d49306acdd6d18173f7630808a4",
+  "package_version": "2.47.0.20261231",
+  "generated_date": "2026-12-31",
+  "python": "CPython 3.12.9",
+  "python_module_sha256": "088b122763c727d926749ce51438d9de83239678554f2e68738993ea875cf363",
+  "portable_python_module_sha256": "fbc16dc321f6dd4ed0333c6cdb08d59a3e88c955597bd77a2f9609aa4ec07cf6",
+  "portable_fixture_sha256": "5192bba7be1e1df15c0e0488dc58c55ef81ce90cdfec9ba9423a13b0a6345ac6",
   "data_generator_sha256": "017d0d4f61e15f341b02573f3e5ec8ff96bef9308c5329f97c417ce77873ea94",
   "data_definition_sha256": "ec4955169ea104a678bc918901eb3c57ab4eb14c8ea121431be35e81cab0fb8b",
   "fixture_generator_sha256": "2729c88bc98f257555051d07d67291e1700056911da4fb9c6914a0a139c5e559",
-  "fixture_sha256": "813af3b8e00d3ec9bc34dc666beb886cb063e2b60e3529aa3231df1fb5a39f1c",
+  "fixture_sha256": "8b758c68b86647eb79509f1a59bcadc76436c6fb62562c8f834d5e84abd4a94b",
+  "previous_fixture_sha256": "813af3b8e00d3ec9bc34dc666beb886cb063e2b60e3529aa3231df1fb5a39f1c",
   "spec_count": 24,
-  "reason": "Refresh R-Python parity against the private candidate 2.32.0.20261114 (CPU module, native). Two generator runs are byte-identical, and so is the output of the canonical CPU module of commit 566373205 (sha256 392ef7fcd1e2..., before the correction of 16nov2026 for heterogeneous slopes with an absorbed regressor), so that correction moves none of the 24 specifications. The previous reference dated from 2.29.0.20261013, before the reduced-system tier of 2.32.0: the private CI runs of 16nov2026 failed nine expectations of test-parity-python.R, all on num_iterations of ordinary reghdfe-comparable fits. The counts R returned in that CI run (5, 5, 5, 8, 7, 7, 5, 5, 5 for fe2_unadj, fe2_robust, fe2_cluster1, fe3_cluster2, keepsing, dropsing, dof_none, ssc_variants, level90) are those of this reference. Against the previous reference those nine specifications change method_used and num_iterations, with coefficients within 5.6e-16, standard errors within 2.2e-14 and residual digests within 2.6e-11 (relative, with a floor of one); slopes_intercept moves by 5.5e-18 in a standard error; the other fourteen specifications are unchanged. R = Python is parity, not correctness. Not run in R on the development host (Rcpp and testthat are not installed for its R). The previous fixture remains immutable historical evidence."
+  "reason": "The reference is the complete output of the native Linux CPU extension. Run r/tools/gen_parity_data.R with an empty output directory, then r/tools/gen_parity_fixture.py with that directory, the native build directory and a new output file. Repeated generations were byte-identical within each build. The previous fixture, generated with 2.32.0, was also reproduced byte for byte with 2.43.0. Since 2.44.0 the comparable CPU route admits eligible fits with instruments, group identifiers, retained effects or weights to the reduced system. The native reference changes four entries from gauss_seidel to reduced_pcg. The counts for iv_fe2_cluster, savefe and groupvar rise from four to five. fe2_weights_robust retains six. The other twenty entries are byte-identical. The portable CPU extension and the R package agree on all four methods and counts. The portable reference has different rounding and a different representative for the unidentified individual effects. The parity test checks their identified projection against dense QR. Its tolerances and exact iteration checks are unchanged."
 }
