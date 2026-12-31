@@ -31,14 +31,73 @@ class OptimisationDiagnosticsSchema(unittest.TestCase):
         registry = controls.split("string matrix _xhdfe_runtime_registry()", 1)[1]
         registry = registry.split("void _xhdfe_runtime_show_catalogue", 1)[0]
         keys = re.findall(r'"([a-z][a-z_0-9]*)", "[^"]+"', registry)
-        self.assertEqual(len(keys), 163)
-        self.assertEqual(len(set(keys)), 163)
+        self.assertEqual(len(keys), 204)
+        self.assertEqual(len(set(keys)), 204)
+        self.assertEqual(len({name[:32] for name in keys}), 204)
+        for key in ("rcpu_structure", "rcpu_projection", "rcpu_subsets", "rgpu_projection_cache",
+                    "rgpu_project_once", "experiment_panel", "experiment_panel_audit", "experiment_periodic_proof"):
+            self.assertIn(key, keys)
+        self.assertIn('"reduced_pcg_rhs_groups", "switch"', registry)
+        self.assertIn('"reduced_pcg_ssor_setup", "switch"', registry)
+        self.assertIn("lists the 204 runtime setting definitions", self.help)
+        self.assertIn("runtime catalogue} has 204 definitions", self.help)
+        self.assertIn('"cluster_columns", "switch"', registry)
+        self.assertIn("{cmd:optsettings(cluster_columns(on))}", self.help)
+        self.assertNotIn("cluster_columns", self.rows)
+        self.assertIn('"hc_columns", "switch"', registry)
+        self.assertIn("{cmd:optsettings(hc_columns(on))}", self.help)
+        self.assertNotIn("hc_columns", self.rows)
+        self.assertIn("{cmd:reduced_pcg_rhs_groups(off)}", self.help)
+        self.assertIn("{cmd:reduced_pcg_ssor_setup(off)}", self.help)
+        self.assertNotIn("reduced_pcg_ssor_setup", self.rows)
+        for key in ("reduced_pcg_full_diagonal", "certificate_compact", "singleton_rank"):
+            with self.subTest(key=key):
+                self.assertIn("{cmd:" + key + "(off)}", self.help)
         self.assertIn('"reduced_pcg_joint_cuda", "switch"', registry)
         self.assertIn('"reduced_pcg_runs", "switch"', registry)
         # Schema 2 appended the CUDA joint row to the 85 of schema 1, and schema 3 the runs row.
         self.assertEqual(len(self.rows), 87)
         self.assertEqual(self.rows[85:], ["reduced_pcg_joint_cuda", "reduced_pcg_runs"])
         self.assertIn("reduced_pcg_joint_cpu_used", self.help)
+
+    def test_the_switches_of_the_2440_routes_are_in_the_catalogue(self):
+        # Stata reads no XHDFE_ variable outside the catalogue: tests/stata/route_settings_contract.do.
+        controls = (ROOT / "stata/_xhdfe_optsettings.ado").read_text()
+        sources = "".join(path.read_text() for path in (*ROOT.glob("src/*.cpp"), ROOT / "stata/src/xhdfe_plugin.cpp"))
+        for key in ("comparable_full_scope", "cuda_finish", "fused_passes", "parallel_read_twice", "reduced_pcg_fixed_loops",
+                    "reduced_pcg_joint_blocks", "reduced_pcg_joint_null", "reduced_pcg_narrow", "reduced_pcg_weights",
+                    "savefe_projection_first", "slow_sweep_retry", "weighted_sweep_finish",
+                    "reduced_pcg_rhs_groups", "reduced_pcg_ssor_setup",
+                    "reduced_pcg_full_diagonal", "certificate_compact", "singleton_rank",
+                    "cluster_columns", "cluster_fixed_sum", "fit_stats_beside", "gram_reuse_narrow", "residuals_move", "hc_columns",
+                    "cuda_slope_slow_refine"):
+            with self.subTest(key=key):
+                self.assertIn(f'"{key}", "switch"', controls)
+                self.assertIn(f'"XHDFE_{key.upper()}"', sources)
+
+    def test_stata_input_settings_are_registered_and_documented(self):
+        controls = (ROOT / "stata/_xhdfe_optsettings.ado").read_text()
+        python_help = (ROOT / "xhdfe/help/xhdfe.md").read_text()
+        modes = ("fe_read_facts", "retained_fe_codes")
+        for key, source in (
+            ("parallel_read_dynamic", "stata/src/xhdfe_plugin.cpp"),
+            ("wide_id_code_in_read", "stata/src/xhdfe_plugin.cpp"),
+            ("cuda_warmup", "stata/src/xhdfe_plugin.cpp"),
+            ("fe_read_facts", "src/fe_read_facts.hpp"),
+            ("cluster_view", "src/tier_buffers.hpp"),
+            ("singleton_counts_fused", "src/hdfe_regressor_v11.cpp"),
+            ("singleton_waves_team", "src/hdfe_regressor_v11.cpp"),
+            ("retained_fe_codes", "src/retained_fe_codes.hpp"),
+            ("filter_runs", "src/hdfe_regressor_v11.cpp"),
+        ):
+            with self.subTest(key=key):
+                kind = "mode:off on verify" if key in modes else "switch"
+                self.assertIn(f'"{key}", "{kind}"', controls)
+                self.assertIn(f'"XHDFE_{key.upper()}"', (ROOT / source).read_text())
+                self.assertIn("{cmd:" + key + "(off)}", self.help)
+                self.assertIn(f"`{key}`", python_help)
+                if key in modes:
+                    self.assertIn("{cmd:" + key + "(verify)}", self.help)
 
     def test_the_runs_are_switched_in_the_command_and_never_by_the_environment(self):
         engine = [path.read_text() for path in (*ROOT.glob("src/*.cpp"), *ROOT.glob("src/*.hpp"))]
@@ -101,9 +160,21 @@ class OptimisationDiagnosticsSchema(unittest.TestCase):
             "prec": "preconditioner",
             "par": "parallel",
         }
+        # The estimator passes 0 for the full table. Replay uses a different branch.
+        code = re.sub(r"/\*.*?\*/", "", self.ado, flags=re.S)
+        code = re.sub(r"(?m)^[ \t]*(?://|\*).*$", "", code)
+        estimate = code.partition("\nprogram define _xhdfe_estimate, eclass\n")[2].partition("\nend\n")[0]
+        self.assertRegex(
+            estimate.partition("capture syntax")[0],
+            r'(?m)^\s*mata: st_local\("optline", _xhdfe_aliases\(st_local\("optline"\), 0\)\)\s*$',
+        )
+        helper = code.partition("\nstring scalar _xhdfe_aliases(")[2].partition("\nend\n")[0]
+        table = re.search(r"(?m)^\s*else aliases = \(([^)]*)\)", helper)
+        self.assertIsNotNone(table)
+        actual = dict(re.findall(r'(?m)^\s*"(\w+)", "(\w+)"', table.group(1)))
         for alias, parser in aliases.items():
             with self.subTest(alias=alias):
-                self.assertIn(f'" {alias}(" " {parser}("', self.ado)
+                self.assertEqual(actual.get(alias), parser)
 
     def test_optimisation_help_has_distinct_entry_points(self):
         self.assertEqual(self.help.count("{marker opt_diagnostics}"), 1)

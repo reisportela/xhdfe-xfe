@@ -35,11 +35,20 @@ def main():
 #include <stdexcept>
 #include <limits>
 #include <cfenv>
+#include <cstdlib>
+#include <string>
 #if defined(__SSE__)
 #include <xmmintrin.h>
 #endif
 namespace detail=hdfe::detail;
 '''+helper+'''
+// libc++ refuses a subnormal in operator>>(double&) (strtod sets ERANGE); strtod itself returns it exactly.
+bool number(double& value) {
+    std::string word;
+    if (!(std::cin>>word)) return false;
+    char* end=nullptr;value=std::strtod(word.c_str(),&end);
+    return end==word.c_str()+word.size();
+}
 int main() {
     // Match the IEEE environment of the loaded module; an executable linked
     // with -ffast-math otherwise enables FTZ/DAZ before main, as covered by
@@ -52,10 +61,11 @@ int main() {
     std::cout<<std::setprecision(17);
     for (int c=0;c<cases;++c) {
         int n;std::cin>>n;Eigen::MatrixXd V(n,n),raw(n-1,n-1);Eigen::VectorXd scale(n);
-        for (int i=0;i<n;++i) for (int j=0;j<n;++j) std::cin>>V(i,j);
-        for (int i=0;i<n-1;++i) for (int j=0;j<n-1;++j) std::cin>>raw(i,j);
-        for (int i=0;i<n;++i) std::cin>>scale[i];
-        if (!std::cin) return 2;
+        bool read=true;
+        for (int i=0;i<n;++i) for (int j=0;j<n;++j) read&=number(V(i,j));
+        for (int i=0;i<n-1;++i) for (int j=0;j<n-1;++j) read&=number(raw(i,j));
+        for (int i=0;i<n;++i) read&=number(scale[i]);
+        if (!read) return 2;
         repair_intercept_covariance(V,raw,scale);
         for (int i=0;i<n;++i) for (int j=0;j<n;++j) std::cout<<V(i,j)<<' ';
         std::cout<<'\\n';

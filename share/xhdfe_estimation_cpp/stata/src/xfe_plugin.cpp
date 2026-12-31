@@ -552,7 +552,11 @@ std::vector<int> selected_observations() {
 
 }  // namespace
 
+// Defined at the end of this file, after <windows.h>.
+int pin_plugin_module() noexcept;
+
 STDLL stata_call(int argc, char* argv[]) {
+    pin_plugin_module();
     try {
         ParsedArgs args(argc, argv);
 
@@ -898,6 +902,10 @@ STDLL stata_call(int argc, char* argv[]) {
         const std::optional<std::string> s_cuda_tail_code =
             args.get_optional("s_cuda_tail_code");
         const std::optional<std::string> s_method_used = args.get_optional("s_method_used");
+        const std::optional<std::string> s_retry_status = args.get_optional("s_auto_routing_retry_status");
+        const std::optional<std::string> s_retry_primary_iterations =
+            args.get_optional("s_auto_routing_retry_primary_iterations");
+        const std::optional<std::string> s_retry_iterations = args.get_optional("s_auto_routing_retry_iterations");
         const std::optional<std::string> s_write_failed_structure =
             args.get_optional("s_write_failed_structure");
         const std::optional<std::string> s_write_failed_absorption =
@@ -937,6 +945,9 @@ STDLL stata_call(int argc, char* argv[]) {
                                    s_gpu_absorption_iterations, reg);
         maybe_save_scalar(s_cuda_tail_code, static_cast<double>(reg.cuda_tail_code()));
         maybe_save_scalar(s_method_used, static_cast<double>(static_cast<int>(reg.absorption_method_used())));
+        maybe_save_scalar(s_retry_status, static_cast<double>(r.auto_routing_retry_status));
+        maybe_save_scalar(s_retry_primary_iterations, static_cast<double>(r.auto_routing_retry_primary_iterations));
+        maybe_save_scalar(s_retry_iterations, static_cast<double>(r.auto_routing_retry_iterations));
         using hdfe::v11::OptionalFile;
         maybe_save_failed_write(s_write_failed_structure, reg.optional_file_write(OptionalFile::FeStructureCache));
         maybe_save_failed_write(s_write_failed_absorption, reg.optional_file_write(OptionalFile::AbsorptionCache));
@@ -978,7 +989,7 @@ STDLL stata_call(int argc, char* argv[]) {
 
             if (store_groupvar) {
                 const double gv =
-                    (r.groupvar.size() == r.nobs) ? static_cast<double>(r.groupvar(i) + 1) : SV_missval;
+                    (r.groupvar.size() == r.nobs) ? static_cast<double>(r.groupvar(i)) : SV_missval;  // numbered from 1 by the core
                 const ST_retcode rc = SF_vstore(idx_groupvar_out, obs_no, gv);
                 if (rc) {
                     throw_with_prefix("failed to store groupvar");
@@ -1025,3 +1036,35 @@ STDLL stata_call(int argc, char* argv[]) {
         return static_cast<ST_retcode>(198);
     }
 }
+
+// Windows: keep this DLL mapped until the process ends. The plugin links its
+// OpenMP runtime statically, and its idle worker threads outlive a parallel
+// region. When Stata unloads the plugin (discard, clear all, program drop),
+// Windows unmaps the code those threads are parked in; each reload then
+// leaves another team of orphans, and any wake-up would run unmapped code.
+// The xhdfe 2.43 release and Ubuntu MinGW build leaked nine threads per
+// reload (21dec2026); this plugin links the same runtime. Pinning on the
+// first call keeps the threads valid. A reload from the same path then
+// reuses the mapped image, so a replaced plugin takes effect in a new
+// session; a different path loads a new image.
+// Failure to pin changes nothing else.
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+int pin_plugin_module() noexcept {
+    static const int pinned = [] {
+        HMODULE module = nullptr;
+        return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                  reinterpret_cast<LPCWSTR>(&pin_plugin_module), &module) ? 1 : 0;
+    }();
+    return pinned;
+}
+#else
+int pin_plugin_module() noexcept { return -1; }
+#endif

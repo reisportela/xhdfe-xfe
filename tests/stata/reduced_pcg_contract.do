@@ -14,7 +14,8 @@
 *                     one case with string identifiers (the five rows of the
 *                     table, the IV state after a success and after a failure)
 *   firstcompare      e(first) on against off within the same limits; the trace:
-*                     every eligible auxiliary fit entered the tier
+*                     every eligible fit, the IV one and the auxiliary ones,
+*                     entered the tier
 *   cache write|read [legacy]  an accepted fit with residuals() written to the
 *                     absorption cache, then read back in a fresh process; with
 *                     legacy, XHDFE_STATA_LEGACY_RESIDUAL_REFINE=1 in both, so
@@ -241,25 +242,30 @@ if ("`mode'" == "battery") {
     rpcg_record cstring accepted
     quietly xhdfe y x1 x2, absorb(worker firm) residuals(r_resid) numthreads(1)
     rpcg_record cresid accepted . r_resid
-    * Ineligible, each by its own reason.
+    * Since 23dec2026 with instruments and with groupvar() too (tests/comparable_full_scope_contract.py).
+    quietly xhdfe y x1 x2 d1, absorb(firm year) endogenous(d1) instruments(z1 z2) numthreads(1)
+    rpcg_record civ accepted
+    quietly xhdfe y x1 x2, absorb(firm year) groupvar(mobility_group) numthreads(1)
+    rpcg_record cgroupvar accepted
+    drop mobility_group
+    * And with saved effects (tests/savefe_tier_effects_contract.py).
+    quietly xhdfe y x1 x2, absorb(firm year, savefe) numthreads(1)
+    rpcg_record csavefe accepted
+    drop __hdfe*
+    * And with weights (tests/reduced_pcg_weights_contract.py).
     quietly xhdfe y x1 x2 [aw=w], absorb(firm year) vce(robust) numthreads(1)
-    rpcg_record cweights ineligible weights
+    rpcg_record cweights accepted
+    * Ineligible, each by its own reason.
+    quietly xhdfe y x1 x2 [aw=w], absorb(firm year) vce(robust) numthreads(1) optsettings(reduced_pcg_weights(off))
+    rpcg_record cweightsoff ineligible weights
     quietly xhdfe y x1 x2, absorb(firm year) tolerancemode(xhdfe-fast) numthreads(1)
     rpcg_record cfast ineligible tolerance_mode
     quietly xhdfe y x1 x2, absorb(firm year) absorptionmethod(mlsmr) numthreads(1)
     rpcg_record cmethod ineligible method
     quietly xhdfe y x1 x2, absorb(firm year) convergence(reghdfe) numthreads(1)
     rpcg_record ccriterion ineligible criterion
-    quietly xhdfe y x1 x2 d1, absorb(firm year) endogenous(d1) instruments(z1 z2) numthreads(1)
-    rpcg_record civ ineligible iv
-    quietly xhdfe y x1 x2, absorb(firm year, savefe) numthreads(1)
-    rpcg_record csavefe ineligible savefe
-    drop __hdfe*
     quietly xhdfe y x1, absorb(firm##c.s year) numthreads(1)
     rpcg_record cslopes ineligible slopes
-    quietly xhdfe y x1 x2, absorb(firm year) groupvar(mobility_group) numthreads(1)
-    rpcg_record cgroupvar ineligible groupvar
-    drop mobility_group
     quietly xhdfe y x1 x2, absorb(firm) numthreads(1)
     rpcg_record conefe ineligible fe_count
     * reduced-pcg is reported, never requested.
@@ -308,7 +314,8 @@ if ("`mode'" == "compare") {
     * Declined against off: the current route's result, bit for bit.
     rpcg_pair battery_declined battery_off
     assert value_l == value_r if !inlist(what, "reduced_pcg_status", "reduced_pcg_discarded_iterations")
-    assert value_l == 2 if what == "reduced_pcg_status" & inlist(tag, "c2fe", "c3fe", "cstring", "cresid")
+    assert value_l == 2 if what == "reduced_pcg_status" & ///
+        inlist(tag, "c2fe", "c3fe", "cstring", "cresid", "civ", "cgroupvar", "csavefe")
     * The traces.
     rpcg_trace_check trace_battery_on.txt rpcg_manifest_battery_on.txt
     rpcg_trace_check trace_battery_declined.txt rpcg_manifest_battery_declined.txt
@@ -338,17 +345,19 @@ if ("`mode'" == "firststage") {
     generate double y = 1.5*d1 - .8*d2 + .5*x1 - .2*x2 + firm/30 + year/10 + v + rnormal()
     generate double aw = .5 + runiform()
     generate str8 sfirm = "firm" + string(firm, "%03.0f")
-    local ivwhy = cond("`arm'" == "off", "off", "iv")
+    * The tier takes the IV fits themselves since 23dec2026, not the auxiliary fits alone.
+    local ivwhy = cond("`arm'" == "off", "off", "none")
+    local ivstatus = "`arm'" == "on"
 
     * One endogenous regressor, ffirst: the IV fit, then two auxiliary fits.
     quietly xhdfe y x1 x2 d1, absorb(firm year) endogenous(d1) instruments(z1 z2 z3) ///
         vce(cluster state) numthreads(1) ffirst
-    assert e(reduced_pcg_status) == 0 & "`e(reduced_pcg_reason)'" == "`ivwhy'"
+    assert e(reduced_pcg_status) == `ivstatus' & "`e(reduced_pcg_reason)'" == "`ivwhy'"
     matrix F = e(first)
     forvalues r = 1/5 {
         post RPCGPOST ("e1") (`r') (1) (F[`r', 1])
     }
-    file write RPCGMAN "e1 ineligible iv ." _n "e1 attempted . ." _n "e1 attempted . ." _n
+    file write RPCGMAN "e1 accepted . ." _n "e1 attempted . ." _n "e1 attempted . ." _n
     * Two endogenous regressors, first.
     quietly xhdfe y x1 x2 d1 d2, absorb(firm year) endogenous(d1 d2) instruments(z1 z2 z3) ///
         vce(robust) numthreads(1) first
@@ -358,31 +367,31 @@ if ("`mode'" == "firststage") {
             post RPCGPOST ("e2") (`r') (`c') (F[`r', `c'])
         }
     }
-    file write RPCGMAN "e2 ineligible iv ." _n
+    file write RPCGMAN "e2 accepted . ." _n
     forvalues a = 1/4 {
         file write RPCGMAN "e2 attempted . ." _n
     }
-    * Weighted: every fit ineligible by weights.
+    * Weighted: the IV fit, then two auxiliary fits, as without weights.
     quietly xhdfe y x1 x2 d1 [aw=aw], absorb(firm year) endogenous(d1) instruments(z1 z2) ///
         vce(robust) numthreads(1) ffirst
     matrix F = e(first)
     forvalues r = 1/5 {
         post RPCGPOST ("aw") (`r') (1) (F[`r', 1])
     }
-    file write RPCGMAN "aw ineligible weights ." _n "aw ineligible weights ." _n "aw ineligible weights ." _n
+    file write RPCGMAN "aw accepted . ." _n "aw attempted . ." _n "aw attempted . ." _n
 
     * String identifiers: ffirst, the five rows, the IV state after a success
     * (estat firststage, first refits the auxiliary regressions) and after a failure.
     quietly xhdfe y x1 x2 d1, absorb(sfirm year) endogenous(d1) instruments(z1 z2) ///
         vce(cluster state) numthreads(1) ffirst
-    assert e(reduced_pcg_status) == 0 & "`e(reduced_pcg_reason)'" == "`ivwhy'"
+    assert e(reduced_pcg_status) == `ivstatus' & "`e(reduced_pcg_reason)'" == "`ivwhy'"
     matrix S = e(first)
     assert rowsof(S) == 5 & colsof(S) == 1
     forvalues r = 1/5 {
         assert !missing(S[`r', 1])
         post RPCGPOST ("string") (`r') (1) (S[`r', 1])
     }
-    file write RPCGMAN "string ineligible iv ." _n "string attempted . ." _n "string attempted . ." _n
+    file write RPCGMAN "string accepted . ." _n "string attempted . ." _n "string attempted . ." _n
     matrix b0 = e(b)
     matrix V0 = e(V)
     generate byte sample0 = e(sample)

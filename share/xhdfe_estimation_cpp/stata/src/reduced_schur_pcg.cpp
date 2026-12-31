@@ -4,11 +4,21 @@
 // generated for fe_absorption.cpp does not change with the tier.
 
 #include "reduced_schur_pcg_entry.hpp"
+#include "ssor_auto_scope.hpp"
+#if HDFE_POST_ABSORB_ENABLED
+#include "audit/ordinary_certification.hpp"
+#endif
+#ifdef XHDFE_TIER_PRECODE
+#include "tier_precode.hpp"
+#endif
+#include "fe_absorption_cuda.hpp"
 #include "fit_optimisation_log.hpp"
+#include "retained_fe_codes.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -16,6 +26,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -26,6 +37,9 @@
 #include "hdfe/parallel_work_observer.hpp"
 #include "reduced_schur_escalation.hpp"
 #include "reduced_schur_pcg.hpp"
+#ifdef HDFE_USE_CUDA
+#include "reduced_schur_pcg_cuda_layout.hpp"
+#endif
 #include "reduced_schur_runs.hpp"
 #include "sparse_rank.hpp"
 
@@ -34,6 +48,105 @@ namespace detail {
 namespace {
 
 namespace rp = hdfe::reduced_pcg;
+
+#if defined(XHDFE_STATA_BUILD_CPU)
+constexpr char kSsorSetup[] = "XHDFE_REDUCED_PCG_SSOR_SETUP";
+
+bool ssor_setup_enabled(const HdfeOptions& options, const ReducedPcgOutcome* outcome, bool& requested) {
+    const auto* controls = active_runtime_controls();
+    if (!controls || !controls->keyed() || !optimisation::current || !outcome ||
+        outcome->device_products || outcome->keep_effects || options.retain_fixed_effects ||
+        options.weighted_cpu_route || options.tolerance_mode != ToleranceMode::ReghdfeComparable ||
+        effective_gpu_backend() != GpuBackend::Cpu) return false;
+    const auto& backend = (*optimisation::current)[optimisation::Feature::Backend].request;
+    if (backend && *backend != static_cast<int>(GpuBackend::Cpu)) return false;
+    // Only the fit or session can override this default, including on replay.
+    const auto* setting = controls->find(kSsorSetup);
+    if (!setting || (setting->origin != RuntimeOrigin::Option &&
+                     setting->origin != RuntimeOrigin::StataGlobal)) return true;
+    requested = true;
+    optimisation::observe_setting(setting);
+    return setting->value == "1";
+}
+#endif
+
+#if HDFE_CERTIFICATE_COMPACT_STATA
+constexpr char kCertificateCompact[] = "XHDFE_CERTIFICATE_COMPACT";
+
+bool certificate_compact_enabled(bool& requested) {
+    // Read only the fit or session setting. Neither the compatibility mode
+    // nor a snapshot with an environmental origin can supply this switch.
+    const auto* setting = active_runtime_controls()->find(kCertificateCompact);
+    if (!setting || (setting->origin != RuntimeOrigin::Option &&
+                     setting->origin != RuntimeOrigin::StataGlobal)) return true;
+    requested = true;
+    optimisation::observe_setting(setting);
+    return setting->value == "1";
+}
+
+bool certificate_compact_scope(const HdfeOptions& options, const ReducedPcgOutcome* outcome) {
+    const auto* controls = active_runtime_controls();
+    if (std::strcmp(XHDFE_STATA_BUILD_CPU, "native") != 0 || !controls ||
+        !controls->keyed() || !optimisation::current || !outcome ||
+        outcome->device_products || outcome->keep_effects || options.retain_fixed_effects ||
+        options.weighted_cpu_route || !options.auto_intent || !options.comparable_intent ||
+        options.tolerance_mode != ToleranceMode::ReghdfeComparable) return false;
+    const auto& backend = (*optimisation::current)[optimisation::Feature::Backend].request;
+    return (!backend || *backend == static_cast<int>(GpuBackend::Cpu)) &&
+           effective_gpu_backend() == GpuBackend::Cpu;
+}
+#endif
+
+#if RPCG_LINUX_CYCLIC
+// These switches belong to a Stata call or session only, including on replay.
+constexpr char kPanel[] = "XHDFE_EXPERIMENT_PANEL";
+constexpr char kPanelAudit[] = "XHDFE_EXPERIMENT_PANEL_AUDIT";
+constexpr char kParallelProof[] = "XHDFE_EXPERIMENT_PERIODIC_PROOF";
+bool panel_switch(const char* key) {
+    const auto* controls = active_runtime_controls();
+    const auto* s = controls && controls->keyed() ? controls->find(key) : nullptr;
+    if (!s || (s->origin != RuntimeOrigin::Option && s->origin != RuntimeOrigin::StataGlobal)) return false;
+    optimisation::observe_setting(s);
+    return s->value == "1";
+}
+#endif
+
+#if RPCG_RHS_GROUPS
+constexpr char kRhsGroups[] = "XHDFE_REDUCED_PCG_RHS_GROUPS";
+
+bool rhs_groups_enabled(bool& requested) {
+    // Only a Stata fit or session can override the default. Do not query
+    // the process environment, even with environment compatibility enabled.
+    const auto* controls = active_runtime_controls();
+    const auto* setting = controls ? controls->find(kRhsGroups) : nullptr;
+    if (!setting || setting->origin == RuntimeOrigin::Environment) return true;
+    requested = true;
+    optimisation::observe_setting(setting);
+    return setting->value == "1";
+}
+#endif
+
+#if RPCG_FULL_DIAGONAL
+constexpr char kFullDiagonal[] = "XHDFE_REDUCED_PCG_FULL_DIAGONAL";
+
+// XHDFE_STATA_BUILD_CPU is set by the build script from the flags used.
+// Check the fit's request as well as the effective backend: a CPU override
+// cannot qualify a fit originally requested on the device.
+const RuntimeControls* full_diagonal_controls() noexcept {
+    const auto* controls = active_runtime_controls();
+    if (std::strcmp(XHDFE_STATA_BUILD_CPU, "native") != 0 || !controls ||
+        controls->legacy_environment() || !controls->keyed() || !optimisation::current) return nullptr;
+    const auto& backend = (*optimisation::current)[optimisation::Feature::Backend].request;
+    if (backend && *backend != static_cast<int>(GpuBackend::Cpu)) return nullptr;
+    return controls;
+}
+#endif
+
+struct AutomaticSsorTrial {
+    bool selected = false;
+    const char* status = "auto_ineligible";
+    int test_failure = 0;
+};
 
 thread_local int fit_depth = 0;
 thread_local bool final_printed = false;
@@ -83,6 +196,78 @@ bool joint_switch() {
     optimisation::inherited(optimisation::Feature::Joint, on);
     if (!on) optimisation::off(optimisation::Feature::Joint);
     return on;
+}
+
+// XHDFE_REDUCED_PCG_JOINT_NULL: exactly "0" keeps the refusal of a column whose verdict only the exact null
+// directions of the reduced system exceed (rp::Config::joint_null), as before 23dec2026; read once per process.
+bool joint_null_switch() {
+    return runtime_cached([] { return optimisation::exact_switch("XHDFE_REDUCED_PCG_JOINT_NULL", true); });
+}
+
+// XHDFE_REDUCED_PCG_FIXED_LOOPS: exactly "0" keeps the generic loop of the operator and the equal groups of columns
+// (rp::Config::fixed_loops); read once per process, and only in the builds that offer the other ones.
+bool fixed_loops_switch() {
+    return RPCG_FIXED_LOOPS &&
+           runtime_cached([] { return optimisation::exact_switch("XHDFE_REDUCED_PCG_FIXED_LOOPS", true); });
+}
+
+// XHDFE_REDUCED_PCG_JOINT_BLOCKS: exactly "0" keeps the general passes of the joint factor and Eigen's factorisation
+// for all of it (rp::escalation::Constants), as before 24dec2026; read once per process.
+bool joint_blocks_switch() {
+    return runtime_cached([] { return optimisation::exact_switch("XHDFE_REDUCED_PCG_JOINT_BLOCKS", true); });
+}
+
+// XHDFE_REDUCED_PCG_NARROW: exactly "0" keeps the memory and the price of the joint factor by the columns of the fit
+// (rp::cpu_admission_budget, rp::Config::narrow_groups), as before 24dec2026; read once per process.
+bool narrow_switch() {
+    return runtime_cached([] { return optimisation::exact_switch("XHDFE_REDUCED_PCG_NARROW", true); });
+}
+
+rp::escalation::Constants joint_constants() {
+    rp::escalation::Constants constants = rp::escalation::product_constants();
+    constants.dense_border = constants.short_columns = joint_blocks_switch();
+    constants.declared_steps = narrow_switch();
+    return constants;
+}
+
+// XHDFE_REDUCED_PCG_WEIGHTS: exactly "0" keeps weighted fits out of the tier; read once per process.
+bool weights_switch() {
+    return runtime_cached([] { return optimisation::exact_switch("XHDFE_REDUCED_PCG_WEIGHTS", true); });
+}
+
+// Up to this ratio between weights the sums of the heaviest level round to 1.5e-11 of the lightest rows, and one solve
+// is enough. Beyond it the tier solves again on the residuals, at most this many times (Config::weighted_passes). Of
+// 2000 random panels, 88 took five to twelve passes and nearly all the others at most four (24dec2026).
+constexpr double kPlainWeights = 65536.0;
+constexpr int kWeightedPasses = 12;
+
+// The power of two that brings the largest weight into [1, 2): weights times 2^k are then the same numbers. 0 when the
+// tier does not take the weights: one that is not positive and finite, or two more than 2^80 apart, beyond which the
+// sums in two words no longer tell a segment from its part. `ratio`: the largest over the smallest.
+double tier_weight_scale(const Eigen::VectorXd& weights, const rp::internal::Team& team, int blocks, double& ratio) {
+    const int n = static_cast<int>(weights.size()), parts = std::max(1, std::min(blocks, n));
+    std::vector<double> least(static_cast<std::size_t>(parts)), most(static_cast<std::size_t>(parts), 0.0);
+    std::vector<char> refused(static_cast<std::size_t>(parts), 0);
+    team.run(parts, [&](int b) {
+        const int i0 = static_cast<int>(rp::internal::part_begin(n, b, parts));
+        const int i1 = static_cast<int>(rp::internal::part_begin(n, b + 1, parts));
+        double low = weights[i0], high = low;
+        bool usable = true;
+        for (int i = i0; i < i1; ++i) {
+            const double w = weights[i];
+            usable = usable && w > 0.0 && hdfe::detail::ieee_finite(w);
+            low = std::min(low, w);
+            high = std::max(high, w);
+        }
+        least[static_cast<std::size_t>(b)] = low;
+        most[static_cast<std::size_t>(b)] = high;
+        refused[static_cast<std::size_t>(b)] = usable ? 0 : 1;
+    });
+    if (std::find(refused.begin(), refused.end(), 1) != refused.end()) return 0.0;
+    const double low = *std::min_element(least.begin(), least.end()), high = *std::max_element(most.begin(), most.end());
+    const double scale = std::ldexp(1.0, -std::ilogb(high));
+    ratio = high / low;
+    return hdfe::detail::ieee_finite(scale) && low * scale >= std::ldexp(1.0, -80) ? scale : 0.0;
 }
 
 // S1, tests only: XHDFE_TEST_REDUCED_PCG_JOINT, comma-separated, read once and only while S1
@@ -286,6 +471,20 @@ struct CompactCodes {
     int max_id = 0;
 };
 
+struct CompactTimings {
+    bool enabled;
+    double presize = 0.0;
+    double range = 0.0;
+    double zero = 0.0;
+    double mark = 0.0;
+    double count = 0.0;
+    double ranks = 0.0;
+    double remap = 0.0;
+    double sparse_index = 0.0;
+    double sparse_remap = 0.0;
+    double sorted = 0.0;
+};
+
 // The sorted branch of compact_codes(): a sort of (id, row) pairs, codes in
 // increasing order of the ids; returns the number of distinct ids.
 int sorted_compact_codes(const int* src, int n, int* codes) {
@@ -308,13 +507,15 @@ int sorted_compact_codes(const int* src, int n, int* codes) {
 // distinct ids (num_levels_present of the absorbers' indexers): a dense remap
 // over [min, max] when that range is at most 2n; otherwise the same ranks from
 // the bitmap index of src/sparse_rank.hpp on the team when it fits its budget
-// (phase 1 of the Stata-path plan), and a sort of (id, row) pairs when it does
-// not or XHDFE_SPARSE_RANK=0. Deterministic, and independent of the team.
+// or from the CPU tier's ordered or radix pass when it does not. A sort of
+// (id, row) pairs remains the fallback and the XHDFE_SPARSE_RANK=0 path.
 // `presized`, when the caller sized it to n beforehand (on the team, beside the
 // other effects' vectors: see the caller), becomes the code vector instead of
 // a vector value-initialised here, in series.
 CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team& team, int blocks,
-                           std::vector<int>* presized = nullptr) {
+                           std::vector<int>* presized = nullptr, CompactTimings* timings = nullptr,
+                           bool cpu_sort = false) {
+    rp::internal::ProfileLaps laps(timings && timings->enabled);
     CompactCodes out;
     const int n = static_cast<int>(raw.size());
     if (presized != nullptr && presized->size() == static_cast<std::size_t>(n))
@@ -341,6 +542,7 @@ CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team&
     out.min_id = min_id;
     out.max_id = max_id;
     const long long range = static_cast<long long>(max_id) - static_cast<long long>(min_id) + 1LL;
+    if (timings) laps.lap(timings->range);
     if (range > 0 && range <= 2LL * n) {
         const std::size_t size = static_cast<std::size_t>(range);
         std::unique_ptr<std::atomic<unsigned char>[]> seen(new std::atomic<unsigned char>[size]);
@@ -354,6 +556,7 @@ CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team&
             const std::size_t g1 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b + 1, parts));
             for (std::size_t i = g0; i < g1; ++i) seen[i].store(0, std::memory_order_relaxed);
         });
+        if (timings) laps.lap(timings->zero);
         team.run(parts, [&](int b) {
             const int i0 = static_cast<int>(rp::internal::part_begin(n, b, parts));
             const int i1 = static_cast<int>(rp::internal::part_begin(n, b + 1, parts));
@@ -362,6 +565,7 @@ CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team&
                 if (flag.load(std::memory_order_relaxed) == 0) flag.store(1, std::memory_order_relaxed);
             }
         });
+        if (timings) laps.lap(timings->mark);
         std::unique_ptr<int[]> remap(new int[size]);
         std::vector<int> first_rank(static_cast<std::size_t>(parts) + 1U, 0);
         team.run(parts, [&](int b) {
@@ -373,6 +577,7 @@ CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team&
         });
         for (int b = 0; b < parts; ++b)
             first_rank[static_cast<std::size_t>(b) + 1U] += first_rank[static_cast<std::size_t>(b)];
+        if (timings) laps.lap(timings->count);
         team.run(parts, [&](int b) {
             const std::size_t g0 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b, parts));
             const std::size_t g1 = static_cast<std::size_t>(rp::internal::part_begin(id_range, b + 1, parts));
@@ -381,6 +586,7 @@ CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team&
                 remap[g] = seen[g].load(std::memory_order_relaxed) != 0 ? rank++ : -1;
         });
         const int next = first_rank[static_cast<std::size_t>(parts)];
+        if (timings) laps.lap(timings->ranks);
         team.run(parts, [&](int b) {
             const int i0 = static_cast<int>(rp::internal::part_begin(n, b, parts));
             const int i1 = static_cast<int>(rp::internal::part_begin(n, b + 1, parts));
@@ -388,37 +594,191 @@ CompactCodes compact_codes(const Eigen::VectorXi& raw, const rp::internal::Team&
                 out.codes[static_cast<std::size_t>(i)] = remap[static_cast<std::size_t>(src[i] - min_id)];
         });
         out.levels = next;
+        if (timings) laps.lap(timings->remap);
         return out;
     }
     const auto sparse_t0 = std::chrono::steady_clock::now();
+    bool allocation_failed = false;
     if (sparse_rank::enabled()) {
+        const auto verify = [&] {
+            if (!sparse_rank::verify_enabled()) return;
+            std::vector<int> ref(static_cast<std::size_t>(n));
+            const int ref_levels = sorted_compact_codes(src, n, ref.data());
+            sparse_rank::verify_check(ref_levels == out.levels, "tier_codes", "levels");
+            sparse_rank::verify_check(ref == out.codes, "tier_codes", "codes");
+            sparse_rank::verify_ok("tier_codes");
+        };
         const auto run = [&team](int units, auto&& body) { team.run(units, body); };
         sparse_rank::Index index;
         if (sparse_rank::build_index(src, n, min_id, max_id, run, index)) {
+            if (timings) laps.lap(timings->sparse_index);
             sparse_rank::map_ranks(src, n, index, out.codes.data(), run);
+            if (timings) laps.lap(timings->sparse_remap);
             out.levels = index.levels;
             index.clear();
-            if (sparse_rank::verify_enabled()) {
-                std::vector<int> ref(static_cast<std::size_t>(n));
-                const int ref_levels = sorted_compact_codes(src, n, ref.data());
-                sparse_rank::verify_check(ref_levels == out.levels, "tier_codes", "levels");
-                sparse_rank::verify_check(ref == out.codes, "tier_codes", "codes");
-                sparse_rank::verify_ok("tier_codes");
-            }
+            verify();
             sparse_rank::profile_line("tier_codes", "bitmap", "index", n, min_id, max_id,
                                       out.levels, team.threads(), sparse_t0);
             return out;
         }
+        if (timings) laps.lap(timings->sparse_index);
+        if (cpu_sort && team.threads() > 1 && parts > 1 && effective_gpu_backend() == GpuBackend::Cpu) {
+            const auto sorted = sparse_rank::sort_sparse_codes(
+                src, n, out.codes.data(), out.levels, team, low, high);
+            if (sorted.path) {
+                if (timings) laps.lap(timings->sorted);
+                verify();
+                sparse_rank::profile_line("tier_codes", sorted.path, "bitmap_budget", n, min_id, max_id,
+                                          out.levels, sorted.team, sparse_t0, sorted.workers);
+                return out;
+            }
+            allocation_failed = sorted.allocation_failed;
+        }
     }
     out.levels = sorted_compact_codes(src, n, out.codes.data());
-    sparse_rank::profile_line("tier_codes", "serial", sparse_rank::serial_reason(), n, min_id,
-                              max_id, out.levels, 1, sparse_t0);
+    if (timings) laps.lap(timings->sorted);
+    sparse_rank::profile_line("tier_codes", "serial", allocation_failed ? "memory" : sparse_rank::serial_reason(),
+                              n, min_id, max_id, out.levels, 1, sparse_t0);
     return out;
 }
 
 double since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
+
+#ifdef HDFE_STATA_RETAINED_FE
+// Only an eligible attempt pays for the ranks. The original scan shift
+// still indexes the table, including the empty levels at either end.
+bool retained_ranks(retained_fe::Dimension& col, const rp::internal::Team& team, int blocks,
+                    rp::internal::ProfileLaps& laps, CompactTimings& timings) {
+    int* table = col.table.get();
+    if (!table) return true;
+    // At most one counter per part: a single pass avoids two team launches.
+    if (col.groups <= blocks) {
+        int next = 0;
+        for (int g = 0; g < col.groups; ++g) table[g] = table[g] > 0 ? next++ : -1;
+        laps.lap(timings.ranks);
+        return next == col.levels;
+    }
+    std::vector<int> first(static_cast<std::size_t>(blocks) + 1U, 0);
+    team.run(blocks, [&](int b) {
+        const int lo = deterministic_parallel_chunk_begin(col.groups, b, blocks);
+        const int hi = deterministic_parallel_chunk_end(col.groups, b, blocks);
+        int count = 0;
+        for (int g = lo; g < hi; ++g) count += table[g] > 0;
+        first[b + 1] = count;
+    });
+    for (int b = 0; b < blocks; ++b) first[b + 1] += first[b];
+    laps.lap(timings.count);
+    if (first.back() != col.levels) return false;
+    team.run(blocks, [&](int b) {
+        const int lo = deterministic_parallel_chunk_begin(col.groups, b, blocks);
+        const int hi = deterministic_parallel_chunk_end(col.groups, b, blocks);
+        int rank = first[b];
+        for (int g = lo; g < hi; ++g) table[g] = table[g] > 0 ? rank++ : -1;
+    });
+    laps.lap(timings.ranks);
+    return true;
+}
+
+struct RetainedAttempt {
+    retained_fe::Delivery* delivery = retained_fe::Delivery::active;
+    retained_fe::Offer offer;
+    int attempt = 0, direct = 0, tables = 0, verified = 0;
+    bool requested = false, accepted = false;
+
+    RetainedAttempt(const retained_fe::Columns& fes, int n, const HdfeOptions& options,
+                    const ReducedPcgOutcome* outcome, bool allowed) noexcept {
+        if (!delivery) return;
+        auto packet = std::move(delivery->pending);
+        if (delivery->fit != optimisation::current || delivery->owner != &fes ||
+            delivery->options != &options || delivery->rows != n || n <= 0) {
+            retained_fe::Delivery::active = nullptr;
+            delivery = nullptr;
+            return;
+        }
+        attempt = ++delivery->attempts;
+        // Only profiling needs to recognise subsequent attempts.
+        if (!delivery->profile) retained_fe::Delivery::active = nullptr;
+        if (!packet || attempt != 1 || !packet->bound || packet->fields.size() != fes.size() ||
+            !allowed || !outcome || outcome->device_products || options.weighted_cpu_route ||
+            options.weights_are_frequencies || !options.auto_intent || !options.comparable_intent ||
+            options.tolerance_mode != ToleranceMode::ReghdfeComparable) return;
+        requested = packet->requested;
+        offer = std::move(packet);
+    }
+
+    ~RetainedAttempt() {
+        if (delivery && delivery->profile)
+            std::fprintf(stderr, "cpu_profile label=retained_fe_codes attempt=%d retry=%d"
+                         " direct=%d tables=%d declined=%zu verified=%d failed=%d accepted=%d\n",
+                         attempt, attempt > 1, direct, tables, delivery->owner->size() - direct - tables,
+                         verified, delivery->failed, accepted);
+    }
+
+    bool inconsistent() const {
+        if (!offer->verify) return false;
+        delivery->failed = true;
+        throw retained_fe::VerificationFailure{};
+    }
+
+    // The usual presized vector stays with the caller until every row and
+    // any requested comparison have succeeded. On a miss compact_codes
+    // overwrites all its entries, even after an interrupted remap.
+    bool apply(const retained_fe::Columns& fes, std::size_t d, int n, const rp::internal::Team& team,
+               int blocks, std::vector<int>& presized, CompactTimings& timings, CompactCodes& out) {
+        if (!offer) return false;
+        auto col = std::move(offer->fields[d]);
+        if (!col.matches(fes, d, n) || presized.size() != static_cast<std::size_t>(n)) return false;
+        try {
+            rp::internal::ProfileLaps laps(timings.enabled);
+            if (!retained_ranks(col, team, blocks, laps, timings)) return inconsistent();
+            const int* const raw = col.raw;
+            const int* const table = col.table.get();
+            int* const codes = presized.data();
+            const unsigned minimum = col.minimum, width = col.maximum - col.minimum;
+            std::vector<unsigned char> invalid(static_cast<std::size_t>(blocks));
+            team.run(blocks, [&](int b) {
+                const int lo = deterministic_parallel_chunk_begin(n, b, blocks);
+                const int hi = deterministic_parallel_chunk_end(n, b, blocks);
+                unsigned bad = 0;
+                if (!table) {
+                    for (int i = lo; i < hi; ++i) {
+                        const unsigned offset = static_cast<unsigned>(raw[i]) - minimum;
+                        bad |= offset > width;
+                        codes[i] = static_cast<int>(offset);
+                    }
+                } else {
+                    for (int i = lo; i < hi; ++i) {
+                        if (static_cast<unsigned>(raw[i]) - minimum > width) { bad = 1; break; }
+                        const int rank = table[raw[i] - col.shift];
+                        bad |= static_cast<unsigned>(rank) >= static_cast<unsigned>(col.levels);
+                        codes[i] = rank;
+                    }
+                }
+                invalid[b] = bad != 0;
+            });
+            const bool had_table = bool(col.table);
+            col.table.reset();
+            laps.lap(timings.remap);
+            if (std::find(invalid.begin(), invalid.end(), 1) != invalid.end()) return inconsistent();
+            if (offer->verify) {
+                const rp::internal::Team proof(team.threads(), {}, 8 * blocks);
+                const auto ref = compact_codes(fes[d], proof, blocks);
+                if (ref.levels != col.levels || ref.min_id != col.minimum ||
+                    ref.max_id != col.maximum || ref.codes != presized) return inconsistent();
+                ++verified;
+            }
+            out = CompactCodes{std::move(presized), col.levels, col.minimum, col.maximum};
+            if (had_table) ++tables;
+            else ++direct;
+            return true;
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
+};
+#endif
 
 // XHDFE_SHARED_FE_CODING: "0" makes the attempt's certificate number the
 // identifiers again, as before phase 2 of the Stata-path plan (design note
@@ -503,6 +863,20 @@ bool reduced_pcg_joint_applies(const HdfeOptions& options, double accept_trigger
     return reduced_pcg_joint_effective(options) && reduced_pcg_chat_stop_applies(options, accept_trigger) &&
            joint_tolerance_ok(effective_tolerance(options));
 }
+
+bool reduced_pcg_joint_null_enabled() { return joint_null_switch(); }
+
+#if RPCG_RHS_GROUPS
+bool reduced_pcg_rhs_groups_enabled(bool& requested) { return rhs_groups_enabled(requested); }
+#endif
+
+bool reduced_pcg_fixed_loops_enabled() { return fixed_loops_switch(); }
+
+bool reduced_pcg_joint_blocks_enabled() { return joint_blocks_switch(); }
+
+bool reduced_pcg_narrow_enabled() { return narrow_switch(); }
+
+bool reduced_pcg_weights_enabled() { return weights_switch(); }
 
 std::uint64_t reduced_pcg_joint_hook_word() {
     // "JOINT" in the high bytes; the force flag and the failing step in the low ones.
@@ -640,6 +1014,14 @@ bool ReducedPcgFinalKeep::publish(const char* fallback) noexcept {
     return true;
 }
 
+void reduced_pcg_restart_final_line() noexcept {
+    if (!final_deferred) return;
+    final_deferred = false;
+    final_printed = false;
+    final_fallback = nullptr;
+    final_kept_fields.clear();
+}
+
 void reduced_pcg_forget_observation() {
     accepted_team = 0;
     accepted_workers = 0;
@@ -722,6 +1104,31 @@ void record_runs(const rp::RunsState& s, int probes, bool accepted, const char* 
     using namespace optimisation;
     if (!current) return;
     const auto is = [](const char* a, const char* b) { return std::strcmp(a, b) == 0; };
+    if (s.interval2) {
+        const auto& r = s.intervals;
+        optimisation::tuning("interval2_compressed_products", r.compressed_products, Automatic);
+        optimisation::tuning("interval2_rejected_products", r.rejected_products, Automatic);
+        optimisation::tuning("interval2_full_search_products", r.full_search_products, Automatic);
+        if (r.compressed_products > 0) {
+            optimisation::start(Feature::Runs);
+            if (accepted) {
+                accept(Feature::Runs, static_cast<double>(r.compressed_products));
+                if (r.rejected_products > 0) state(Feature::Runs, None, "partial_numeric_fallback", FullOperator);
+            }
+            else reject(Feature::Runs, failure, Refit);
+        } else if (!is(r.scope, "none")) {
+            gate(Feature::Runs, false, r.scope, cells);
+        } else if (is(r.reason, "alloc") || r.rejected_products > 0) {
+            optimisation::start(Feature::Runs);
+            reject(Feature::Runs, r.rejected_products > 0 ? "numeric" : r.reason, cells);
+        } else if (is(r.reason, "ready")) {
+            gate(Feature::Runs, true);
+            state(Feature::Runs, NotTriggered, "unused", cells);
+        } else {
+            gate(Feature::Runs, false, r.reason, cells);
+        }
+        return;
+    }
     if (s.applied) {
         optimisation::start(Feature::Runs);
         if (accepted) accept(Feature::Runs, static_cast<double>(s.compressed_products));
@@ -745,10 +1152,173 @@ void record_runs(const rp::RunsState& s, int probes, bool accepted, const char* 
 
 // S1: what the joint attempt hands back to absorb_reduced_pcg (round 02, Astra).
 struct JointAttempt {
+#if RPCG_LINUX_CYCLIC
+    bool physical_blocks = false;
+#endif
     bool retry = false;      // discarded whole: the tier runs once more without S1, from the original data
     bool transient = false;  // S1 met a failure a fresh fit might not meet (memory, exception): no cache entry
     const char* reason = nullptr;  // package G (G3): why it was discarded, for the optimisation log
+#if RPCG_DIRECT_BAND
+    bool allow_direct = true;
+    bool used_direct = false;
+    int direct_steps = 0;
+#endif
+#if RPCG_GROUNDED_BAND
+    bool allow_ground = false;
+    bool ground_attempted = false;
+#endif
 };
+
+#ifdef HDFE_USE_CUDA
+// ReducedPcgOutcome::device_products: the products of a weighted attempt on the card. The recurrence and the joint factor
+// hand over rows of their own; these two slices are the ones the card reads and writes.
+class DeviceProducts final : public rp::ProductDevice {
+public:
+    void prepare(const rp::internal::Geometry& g, const rp::internal::Team& team, int lanes, std::size_t budget,
+                 std::size_t held) override {
+        operator_.reset();  // before the rows it has page-locked
+        if (g.C_op == 0) return;
+        lanes_ = lanes;
+        count_ = static_cast<std::size_t>(g.m) * static_cast<std::size_t>(lanes);
+        rows_.allocate(2U * count_);
+        reduced_cuda::Options options;
+        options.lanes = lanes;
+        options.host_budget = budget;
+        options.host_reserved = held;
+        options.run = [&team](int parts, const std::function<void(int)>& body) { team.run(parts, body); };
+        auto made = std::make_unique<reduced_cuda::Operator>(reduced_cuda::view_of(g), options, nullptr);
+        made->register_host(rows_.data(), 2U * count_);
+        made->begin_group(lanes);  // every lane: those without a column hold zeros
+        operator_ = std::move(made);
+    }
+    bool apply(const rp::internal::Team& team, int lanes, const double* in, double* out) override {
+        if (!operator_ || lanes != lanes_) return false;
+        copy(team, in, rows_.data());
+        operator_->apply(rows_.data(), rows_.data() + count_);
+        copy(team, rows_.data() + count_, out);
+        ++calls_;
+        return true;
+    }
+    int calls() const noexcept { return calls_; }
+
+private:
+    void copy(const rp::internal::Team& team, const double* from, double* to) const {
+        constexpr std::size_t unit = 16384;
+        team.run(static_cast<int>((count_ + unit - 1U) / unit), [&](int u) {
+            const std::size_t first = static_cast<std::size_t>(u) * unit;
+            std::memcpy(to + first, from + first, std::min(unit, count_ - first) * sizeof(double));
+        });
+    }
+
+    rp::internal::Buffer<double> rows_;
+    std::unique_ptr<reduced_cuda::Operator> operator_;  // after rows_: it lets go of them first
+    std::size_t count_ = 0;
+    int lanes_ = 0;
+    int calls_ = 0;
+};
+#endif
+
+#if RPCG_LINUX_CYCLIC
+// Only the solver sees the positional worker codes. The certificate, cluster
+// mapping and every subsequent attempt keep the original compact codes.
+struct PhysicalBlocks {
+    rp::internal::Buffer<int> ordinal;
+    const int* columns[3] = {};
+    const int* const* original = nullptr;
+    std::size_t reserved = 0;
+
+    const char* prepare(rp::Problem& p, rp::Config& cfg, const rp::internal::Team& team, int blocks) {
+        if (!cfg.direct_band || !cfg.ground_band || !cfg.periodic_search || p.effects ||
+            p.weights || p.k != 3 || p.eliminated != 0 || cfg.device) return "scope";
+        const int L = p.levels[0], firms = p.levels[1], q = p.levels[2];
+        if (q < 2 || q > 64 || firms < 2*q || firms > L || firms >= p.n ||
+            static_cast<long long>(L)*q != p.n) return "shape";
+        const int* const key = p.codes[0];
+        const int* const firm = p.codes[1];
+        const int* const year = p.codes[2];
+        const int parts = std::min(L, blocks);
+        std::atomic<unsigned> flags{0};
+        team.run(parts, [&](int b) {
+            const int begin = static_cast<int>(rp::internal::part_begin(L,b,parts));
+            const int end = static_cast<int>(rp::internal::part_begin(L,b+1,parts));
+            unsigned bits = 0;
+            for (int l=begin; l<end; ++l) {
+                const int start = l*q;
+                const int id = key[start];
+                bits |= id != l;
+                for (int j=0; j<q; ++j) {
+                    const int i = start+j;
+                    if (key[i] != id || year[i] != j || (i>=firms && firm[i] != firm[i-firms])) {
+                        bits |= 2;
+                        break;
+                    }
+                }
+                if (bits & 2) break;
+            }
+            flags.fetch_or(bits, std::memory_order_relaxed);
+        });
+        const auto shape = flags.load(std::memory_order_relaxed);
+        if (shape & 2) return "layout";
+        if (shape == 0) return "identity";
+
+        // Check each leader once. Duplicates would split one true worker into
+        // two effects. Check the first cycle of firms in a disjoint bit range.
+        using Word = std::atomic<unsigned long long>;
+        const std::size_t words = (static_cast<std::size_t>(L)+firms+63)/64;
+        const std::size_t bytes = sizeof(int)*static_cast<std::size_t>(p.n);
+        if (bytes+words*sizeof(Word)+4096 > cfg.memory_budget) return "memory";
+        try {
+            std::unique_ptr<Word[]> seen(new Word[words]);
+            team.run(parts,[&](int b) {
+                const auto end = static_cast<std::size_t>(rp::internal::part_begin(words,b+1,parts));
+                for (std::size_t j=rp::internal::part_begin(words,b,parts); j<end; ++j)
+                    seen[j].store(0,std::memory_order_relaxed);
+            });
+            auto first = [&](int id, int limit, std::size_t base) {
+                if (static_cast<unsigned>(id) >= static_cast<unsigned>(limit)) return false;
+                const std::size_t k = base+id;
+                const auto bit = 1ULL << (k%64);
+                return (seen[k/64].fetch_or(bit,std::memory_order_relaxed)&bit)==0;
+            };
+            team.run(parts,[&](int b) {
+                const int begin = static_cast<int>(rp::internal::part_begin(L,b,parts));
+                const int end = static_cast<int>(rp::internal::part_begin(L,b+1,parts));
+                for (int l=begin;l<end;++l) {
+                    if (!first(key[l*q],L,0) || (l<firms && !first(firm[l],firms,L))) {
+                        flags.fetch_or(4,std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            });
+            if (flags.load(std::memory_order_relaxed)&4) return "duplicate";
+            ordinal.allocate(p.n);
+        } catch (const std::bad_alloc&) {
+            return "memory";
+        }
+        team.run(parts,[&](int b) {
+            const int begin = static_cast<int>(rp::internal::part_begin(L,b,parts));
+            const int end = static_cast<int>(rp::internal::part_begin(L,b+1,parts));
+            for (int l=begin;l<end;++l) std::fill_n(ordinal.data()+l*q,q,l);
+        });
+        original=p.codes;
+        columns[0]=ordinal.data();
+        columns[1]=firm;
+        columns[2]=year;
+        reserved=bytes;
+        cfg.memory_budget-=reserved;
+        p.codes=columns;
+        return "applied";
+    }
+
+    void restore(rp::Problem& p, rp::Config& cfg) noexcept {
+        if (!original) return;
+        p.codes=original;
+        original=nullptr;
+        cfg.memory_budget+=reserved;
+        ordinal.release();
+    }
+};
+#endif
 
 // The attempt itself. Whatever it throws, the setup included, reaches the
 // handlers of absorb_reduced_pcg below. Invariant: a value is returned if and
@@ -757,15 +1327,25 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     const Eigen::Ref<const Eigen::VectorXd>& y,
     const Eigen::Ref<const Eigen::MatrixXd>& X,
     const std::vector<Eigen::VectorXi>& fes,
+    const Eigen::VectorXd* weights,
     const HdfeOptions& options,
     double accept_trigger,
     ReducedPcgOutcome* outcome,
     int& declined_iterations,
     bool joint,
     JointAttempt* joint_info,
+    [[maybe_unused]] bool allow_compact,
     bool allow_split = true,
     rp::RunsState* runs = nullptr,
-    bool allow_runs = false) {
+    bool allow_runs = false,
+    bool* ssor_bypassed = nullptr,
+    AutomaticSsorTrial* automatic_ssor = nullptr,
+    bool allow_cpu_sort = true) {
+#ifdef HDFE_STATA_RETAINED_FE
+    // Consume even on the earliest setup exception or a declined attempt.
+    RetainedAttempt retained(fes, static_cast<int>(y.size()), options, outcome, allow_compact);
+#endif
+    bool ssor_trial = ssor_bypassed != nullptr;
     const auto start = std::chrono::steady_clock::now();
     // S1: whether the attempt was asked to use it (`joint` turns false if its engine cannot be created).
     const bool joint_requested = joint;
@@ -792,9 +1372,16 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     std::ostringstream lines;
     lines.precision(10);
     rp::Report report;
+#if RPCG_LINUX_CYCLIC
+    const bool panel = (k == 2 || k == 3) && panel_switch(kPanel);
+    const bool audit_panel = panel && trace > 0 && panel_switch(kPanelAudit);
+#endif
     // S1: the joint factor of this attempt (only when `joint`); it lives as long as the attempt so
     // that the trace can read it after a decline.
     std::unique_ptr<rp::escalation::FactorEscalation> escalation;
+#ifdef HDFE_USE_CUDA
+    std::unique_ptr<DeviceProducts> device;  // ReducedPcgOutcome::device_products
+#endif
     // Package D: the finer blocks this fit asks for (automatic or a factor from 1
     // to 8), and the repetition on the coarse blocks after a memory decline.
     const int fine_request = reduced_pcg_apply_fine_request(options);
@@ -804,6 +1391,9 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     // the trigger, when the switch is on and the trigger is the threshold in force.
     const double chat_stop = reduced_pcg_chat_stop_applies(options, accept_trigger) ? 0.1 * accept_trigger : 0.0;
     double compact_seconds = 0.0, certificate_seconds = 0.0;
+    // Level 1 alone has a fixed set of phases. The CPU profiler also
+    // requests the setup breakdown at level 1.
+    CompactTimings compact_timings{trace >= 2 || (trace > 0 && sparse_rank::profile_enabled())};
     int eliminated = -1;
     bool runs_judged = false;  // package F: the static admission of the runs product has been decided
     std::vector<int> levels(static_cast<std::size_t>(k), 0);
@@ -812,9 +1402,10 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     const auto record_partitions = [&](bool accepted, const char* failure) noexcept {
         using namespace optimisation;
         if (!current) return;
-        // What an accepted attempt used in place of a step that did not act: the full operator over the cells, unless
-        // the short-effect split served the search products; its own row (Split) then says so.
-        const Alternative cells = accepted && report.split_applies == 0 ? FullOperator : NoAlternative;
+        // The full operator served the search products unless the split or the two-effect interval product did.
+        const long long split_products = report.split_applies + report.ssor.products;
+        const bool interval_products = runs != nullptr && runs->intervals.compressed_products > 0;
+        const Alternative cells = accepted && split_products == 0 && !interval_products ? FullOperator : NoAlternative;
         if (retry.ran) {
             optimisation::start(Feature::Fine);
             reject(Feature::Fine, "memory", Coarse);
@@ -825,14 +1416,21 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
                 optimisation::start(Feature::Fine);
                 reject(Feature::Fine, "alloc", Coarse);
             }
-            if (report.hinted_applies > 0) {
+            if (report.hinted_applies > 0
+#if defined(XHDFE_PERIODIC_PCG_SEARCH) && RPCG_HINTED_SEGMENT_KERNEL
+                || report.periodic_products > 0
+#endif
+#if RPCG_PERIODIC_VERIFICATION
+                || report.periodic_verification_products > 0
+#endif
+            ) {
                 optimisation::start(Feature::Fine);
                 if (!accepted) reject(Feature::Fine, failure);
                 else if (report.apply_fine_used > 1) accept(Feature::Fine, report.apply_fine_used);
                 else (*current)[Feature::Fine].effective = 1.0;
             }
         }
-        if (report.split_reason != rp::kSplitOff) {
+        if (report.split_reason != rp::kSplitOff && !report.ssor.auto_selected) {
             const auto code = report.split_reason;
             const auto why = rp::split_reason_name(code);
             const bool admitted = code == rp::kSplitUsed || code == rp::kSplitUnused ||
@@ -841,14 +1439,18 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             if (code == rp::kSplitUnused) state(Feature::Split, NotTriggered, "unused", cells);
             else if (admitted) {
                 optimisation::start(Feature::Split);
-                if (accepted && report.split_applies > 0) accept(Feature::Split, report.split_applies);
+                if (accepted && split_products > 0) accept(Feature::Split, split_products);
                 else reject(Feature::Split, code == rp::kSplitUsed ? failure : why,
                             accepted ? FullOperator : NoAlternative);
             } else if (accepted) {
                 state(Feature::Split, Ineligible, why, FullOperator);
             }
         }
-        if (report.escalation.probes > 0) {
+        if (report.escalation.probes > 0
+#if RPCG_DIRECT_BAND
+            || report.escalation.direct.groups > 0
+#endif
+        ) {
             optimisation::start(Feature::Joint);
             if (accepted && report.escalation.applications > 0) {
                 accept(Feature::Joint, report.escalation.applications);
@@ -859,17 +1461,20 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             } else {
                 // Package F (round 17, Q1): an accepted attempt whose search products went through the runs did not
                 // continue on the full operator; the truth about its products is in event=runs.
-                const bool runs_applied = runs != nullptr && runs->applied;
+                const bool runs_applied = runs != nullptr && runs->used();
                 state(Feature::Joint, NotTriggered, report.escalation.probe_decision,
                       runs_applied ? NoAlternative : cells);
             }
         }
         // The regressor has written why when it kept the runs out (allow_runs).
-        if (runs != nullptr && allow_runs) {
+        if (report.ssor.auto_selected) {
+            state(Feature::Joint, NotTriggered, "ssor_auto");
+            state(Feature::Runs, NotTriggered, "ssor_auto");
+        } else if (runs != nullptr && allow_runs) {
             if (runs_judged) record_runs(*runs, report.escalation.probes, accepted, failure, cells);
             else state(Feature::Runs, NotTriggered, "not_reached");
         }
-        if (escalation) {
+        if (escalation && !report.ssor.auto_selected) {
             fold_joint_teams(*escalation, accepted, report.escalation.applications > 0, report.escalation.built,
                              failure, cells);
         }
@@ -886,7 +1491,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     };
     auto phases = [&]() {
         if (trace <= 0) return;
-        const double iterate = report.split_seconds > 0.0
+        const double iterate = report.split_seconds > 0.0 && !ssor_trial && !report.ssor.auto_selected
             ? std::max(0.0, report.iterate_seconds - report.split_seconds) : report.iterate_seconds;
         const std::pair<const char*, double> phase[] = {
             {"codes", compact_seconds},           {"geometry", report.geometry_seconds},
@@ -895,6 +1500,61 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             {"certificate", certificate_seconds}};
         for (const auto& entry : phase)
             lines << "xhdfe reduced_pcg event=phase name=" << entry.first << " seconds=" << entry.second << '\n';
+        const std::pair<const char*, double> setup[] = {
+            {"codes_presize", compact_timings.presize},
+            {"codes_range", compact_timings.range},
+            {"codes_zero", compact_timings.zero},
+            {"codes_mark", compact_timings.mark},
+            {"codes_count", compact_timings.count},
+            {"codes_ranks", compact_timings.ranks},
+            {"codes_remap", compact_timings.remap},
+            {"codes_sparse_index", compact_timings.sparse_index},
+            {"codes_sparse_remap", compact_timings.sparse_remap},
+            {"codes_sorted", compact_timings.sorted},
+            {"geometry_small_diagonal", report.small_diagonal_seconds},
+            {"split_cell_count", report.split_pair.cell_count},
+            {"split_cell_fill", report.split_pair.cell_fill},
+            {"split_transpose_count", report.split_pair.transpose_count},
+            {"split_transpose_fill", report.split_pair.transpose_fill},
+            {"ssor_pair_count", report.ssor.pair_count_seconds},
+            {"ssor_expand", report.ssor.expand_seconds},
+            {"ssor_degree_order", report.ssor.degree_order_seconds},
+            {"ssor_coloring", report.ssor.coloring_seconds},
+            {"ssor_color_order", report.ssor.color_order_seconds},
+            {"ssor_neighbours", report.ssor.neighbours_seconds},
+            {"ssor_schedule", report.ssor.schedule_seconds},
+            {"ssor_pivots", report.ssor.pivots_seconds},
+            {"ssor_scale", report.ssor.scale_seconds},
+            {"ssor_workspace", report.ssor.workspace_seconds}};
+        for (const auto& entry : setup)
+            if (compact_timings.enabled && entry.second > 0.0)
+                lines << "xhdfe reduced_pcg event=phase name=" << entry.first << " seconds=" << entry.second << '\n';
+#if defined(XHDFE_PERIODIC_PCG_SEARCH) && RPCG_HINTED_SEGMENT_KERNEL
+#if RPCG_LINUX_CYCLIC
+        if (panel || report.periodic_segments || report.periodic_products || report.periodic_detection_seconds != 0.0)
+#endif
+        {
+            lines << "xhdfe reduced_pcg event=periodic_search period=" << report.periodic_segments
+                  << " applications=" << report.periodic_products
+                  << " detection_seconds=" << report.periodic_detection_seconds << '\n';
+        }
+#endif
+#if RPCG_PERIODIC_VERIFICATION
+        const char* product_names[] = {"search", "replace", "energy"};
+        for (int i = 0; i < 3; ++i) {
+            const auto& pass = report.joint_products[i];
+            lines << "xhdfe reduced_pcg event=verification_product kind=" << product_names[i]
+                  << " calls=" << pass.calls << " periodic=" << pass.periodic << " seconds=" << pass.seconds
+                  << " words=" << pass.words << " mismatches=" << pass.mismatches
+                  << " audit_failures=" << pass.audit_failures
+#ifdef XHDFE_SOLVE_CERT
+                  << " five=" << pass.five << " degree=" << pass.degree << " min_tail=" << pass.min_tail
+                  << " max_tail=" << pass.max_tail << " old_words=" << pass.old_words
+                  << " old_mismatches=" << pass.old_mismatches
+#endif
+                  << '\n';
+        }
+#endif
         if (report.split_seconds > 0.0)
             lines << "xhdfe reduced_pcg event=phase name=split_build seconds=" << report.split_seconds << '\n';
     };
@@ -909,6 +1569,11 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
               << " groups=" << report.groups << " lanes=" << report.lanes << " bytes=" << report.bytes
               << " budget=" << budget
               << " team=" << threads << " blocks=" << blocks << " companion=" << (companion_enabled() ? 1 : 0);
+        if (report.single_small_applies > 0)
+            lines << " single_small_applies=" << report.single_small_applies;
+#ifdef HDFE_USE_CUDA
+        if (device) lines << " device_products=" << device->calls();
+#endif
         if (chat_stop > 0.0) lines << " chat_stop=" << chat_stop;
         // Only when the fit's request is not 1: with it at 1 the line is that of
         // 2.34.2. The factor asked for ("auto", then the factor the automatic
@@ -948,8 +1613,16 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         for (int c = 0; c < static_cast<int>(report.columns.size()); ++c) {
             const rp::ColumnReport& col = report.columns[static_cast<std::size_t>(c)];
             lines << "xhdfe reduced_pcg event=column col=" << c << " iterations=" << col.iterations
-                  << " first_tau_pass=" << col.first_tau_pass << " reason=" << rp::stop_name(col.stop)
-                  << " tau=" << col.tau << " chat=" << col.chat << " s_rel=" << col.s_rel
+                  << " first_tau_pass=" << col.first_tau_pass << " reason=" << rp::stop_name(col.stop);
+            bool no_tau = report.ssor.products > 0;
+#if RPCG_DIRECT_BAND
+            const auto& er = report.escalation;
+            no_tau = no_tau || (er.direct.groups > 0 && c < static_cast<int>(er.columns.size()) &&
+                                er.columns[static_cast<std::size_t>(c)].escalated);
+#endif
+            if (no_tau) lines << " tau=not_evaluated";
+            else lines << " tau=" << col.tau;
+            lines << " chat=" << col.chat << " s_rel=" << col.s_rel
                   << " formed_checks=" << col.formed_checks;
             if (rel != nullptr) lines << " rel=" << (*rel)[static_cast<std::size_t>(c)];
             if (joint && c < static_cast<int>(report.escalation.columns.size())) {
@@ -971,6 +1644,9 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         const bool engine_failed = escalation->status() == rp::escalation::Status::Failed &&
                                    (std::strcmp(escalation->reason(), "memory") == 0 ||
                                     std::strcmp(escalation->reason(), "exception") == 0);
+#if RPCG_DIRECT_BAND
+        if (er.direct.transient) return true;
+#endif
         return std::strcmp(er.probe_decision, "memory") == 0 || engine_failed ||
                (er.failed && std::strcmp(er.failure, "memory") == 0);
     };
@@ -988,6 +1664,57 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         const rp::EscalationReport& er = report.escalation;
         const auto& u = escalation->units();
         const auto& s = escalation->sizes();
+#if RPCG_BAND_ASSEMBLY
+        const auto& band = escalation->band_report();
+#if RPCG_LINUX_CYCLIC
+        if (panel || band.assembled || band.q || band.cycle || band.step || band.structural_order ||
+            band.values_team || band.values_workers || band.detection_seconds != 0.0 ||
+            std::strcmp(band.reason, "scope") != 0)
+#endif
+        {
+        lines << "xhdfe reduced_pcg event=joint_band reason=" << band.reason << " assembled=" << band.assembled
+              << " calendar=" << band.q << " cycle=" << band.cycle << " start_step=" << band.step
+              << " structural_order=" << band.structural_order << " values_team=" << band.values_team
+              << " values_workers=" << band.values_workers << " detection_seconds=" << band.detection_seconds
+              << " factor_status=" << rp::escalation::status_name(escalation->status()) << '\n';
+        }
+#endif
+#if RPCG_DIRECT_BAND
+        const auto& direct = er.direct;
+        if (direct.admissions || direct.refused || direct.groups)
+            lines << "xhdfe reduced_pcg event=joint_direct policy=fixed_geometry"
+                  << " k=" << (direct.groups > 0 ? 0 : -1)
+                  << " admissions=" << direct.admissions << " groups=" << direct.groups
+                  << " active_columns=" << direct.active_columns << " jacobi_steps=" << direct.jacobi_steps
+                  << " diameter=" << direct.diameter << " envelope=" << direct.envelope
+                  << " count_units=" << direct.count_units << " geometry_units=" << direct.geometry_units
+                  << " seg_work=" << direct.seg_work << " seg_sum=" << direct.seg_sum
+                  << " count_seconds=" << direct.count_seconds << " build_seconds=" << direct.build_seconds
+                  << " u_budget_spendable=" << (direct.groups > 0 ? u.paid : 0)
+                  << " refusal_step=" << rp::escalation_step_name(static_cast<rp::EscalationStep>(direct.refusal_step))
+                  << " reason=" << (direct.reason[0] ? direct.reason : "none")
+                  << " failure=" << er.failure << '\n';
+#endif
+#if RPCG_GROUNDED_BAND
+        if (er.direct.ground_attempted || (joint_info && joint_info->ground_attempted)) {
+            const int d = escalation->ground_firms();
+            lines << "xhdfe reduced_pcg event=ground_basis nullity=" << (d > 0 ? d + 1 : 0)
+                  << " stride=" << d << " ground_units=" << escalation->ground_units()
+#if RPCG_KERNEL_RIDGE
+                  << " kernel_ridge=" << (d > 0 ? escalation->delta() : 0.0)
+                  << " projected_solve_units=" << (d > 0 && escalation->status() == rp::escalation::Status::Built ?
+                      u.solve - s.lanes * (4ULL * s.nnz_l + 6ULL * s.live) : 0)
+#endif
+                  << " factor_ridge=" << (d > 0 ? 0.0 : escalation->delta())
+                  << " verdict_ridge=" << escalation->delta() << " normalized_diag="
+                  << (d > 0 ? 1.0 : 1.0 + escalation->delta()) << " anchor_year=" << (d > 0 ? 0 : -1)
+                  << " reason=" << (er.direct.reason[0] ? er.direct.reason : "none")
+                  << " anchor_firm_positions=";
+            for (int j = 0; j < d; ++j) lines << (j > 0 ? "," : "") << j;
+            if (d == 0) lines << "none";
+            lines << '\n';
+        }
+#endif
         lines << "xhdfe reduced_pcg event=joint decision=" << er.probe_decision << " probes=" << er.probes
               << " probe_k=" << er.probe_iteration << " rate=" << er.probe_rate << " remaining=" << er.probe_remaining
               << " seg_work=" << er.seg_work << " seg_sum=" << er.seg_sum << " seg_over=" << (er.seg_over ? 1 : 0)
@@ -1006,7 +1733,8 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         if (trace >= 2)
             lines << " values_team=" << escalation->values_team() << " values_workers=" << escalation->values_workers()
                   << " values_areas=" << escalation->values_areas() << " values_units=" << escalation->values_units()
-                  << " values_bytes=" << escalation->values_bytes() << " values_room=" << escalation->values_room();
+                  << " values_bytes=" << escalation->values_bytes() << " values_room=" << escalation->values_room()
+                  << " values_numeric_skipped=" << (escalation->values_numeric_skipped() ? 1 : 0);
         // G2: the probe's and the pattern's teams, and the probe's three phases (trace level 2 only, as the G1's).
         if (trace >= 2) {
             const auto team_fields = [&](const char* pass, const rp::escalation::TeamReport& r) {
@@ -1057,6 +1785,9 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
               << " failure_column=" << er.failure_column << " failure_iteration=" << er.failure_iteration
               << " records=" << er.record_count << " records_dropped=" << er.records_dropped
               << " columns_lost=" << (er.columns_lost ? 1 : 0) << '\n';
+        if (er.null_classes > 0)
+            lines << "xhdfe reduced_pcg event=joint_null columns=" << er.null_lanes << " directions=" << er.null_classes
+                  << " build_seconds=" << er.null_seconds << '\n';
         for (int i = 0; i < er.record_count; ++i) {
             const rp::VerdictRecord& v = er.records[i];
             lines << "xhdfe reduced_pcg event=joint_verdict col=" << v.column << " k=" << v.iteration
@@ -1067,7 +1798,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         }
     };
     auto finish = [&](const std::string& fields) {
-        if (runs != nullptr && runs->applied) {
+        if (runs != nullptr && runs->used()) {
             // Package F (round 19, finding 4): only the accepted attempt with compressed products comes here (its
             // declines are discards, which print no final line); everything is built before anything is printed.
             std::string pending = trace > 0 ? lines.str() : std::string();
@@ -1087,6 +1818,9 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     // original data. Only the trace keeps what it did and why it was discarded.
     auto discard_joint = [&](const char* reason, double rel) -> std::optional<AbsorptionResult> {
         declined_iterations = report.iterations;
+#if RPCG_DIRECT_BAND
+        if (joint_info->used_direct) declined_iterations = std::max(declined_iterations, joint_info->direct_steps);
+#endif
         joint_info->retry = true;
         joint_info->reason = reason;  // a literal of the callers: it outlives the attempt
         if (std::strcmp(reason, "memory") == 0 || std::strcmp(reason, "exception") == 0 || s1_transient())
@@ -1112,6 +1846,9 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     auto joint_built = [&]() {
         return joint && joint_info != nullptr &&
                (report.escalation.built ||
+#if RPCG_GROUNDED_BAND
+                joint_info->ground_attempted ||
+#endif
                 (escalation && escalation->status() == rp::escalation::Status::Built));
     };
     // Package F (hypothesis 1; round 17, finding 1): an attempt that applied the runs product and does not end
@@ -1119,6 +1856,19 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     // as for any attempt (record_partitions), the structure is released, and the trace keeps what the attempt did,
     // with no final line. absorb_reduced_pcg then withdraws the attempt's acceptances (its inner Phase) and repeats
     // the tier of today once, from the original data. The iterations stay in the record (round 17, finding 2).
+    auto interval_line = [&]() {
+        if (trace <= 0 || runs == nullptr || !runs->interval2) return;
+        const auto& r = runs->intervals;
+        lines << "xhdfe reduced_pcg event=interval2 scope=" << r.scope << " reason=" << r.reason
+              << " levels=" << (levels.size() == 2 && eliminated >= 0 ? levels[1 - eliminated] : 0)
+              << " intervals=" << r.intervals << " complete=" << r.complete << " extra_bytes=" << r.extra_bytes
+              << " peak_bytes=" << r.peak_bytes
+              << " build_seconds=" << r.build_seconds << " compressed_products=" << r.compressed_products
+              << " full_search_products=" << r.full_search_products << " rejected_products=" << r.rejected_products
+              << " single_small_applies=" << report.single_small_applies
+              << " discarded=" << (runs->discarded ? 1 : 0) << " discard_reason=" << runs->discard_reason
+              << " discarded_iterations=" << runs->discarded_iterations << '\n';
+    };
     auto discard_runs = [&](const char* reason, double rel) -> std::optional<AbsorptionResult> {
         runs->discarded = true;
         runs->discard_reason = reason;
@@ -1134,7 +1884,8 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
                 phases();
                 column_lines(nullptr);
                 joint_lines();
-                lines << "xhdfe reduced_pcg event=runs " << rp::runs_trace_fields(*runs) << " rel=" << rel << '\n';
+                if (runs->interval2) interval_line();
+                else lines << "xhdfe reduced_pcg event=runs " << rp::runs_trace_fields(*runs) << " rel=" << rel << '\n';
                 std::cerr << lines.str();
                 lines.str("");
             } catch (...) {
@@ -1144,6 +1895,10 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
     };
     // The runs' line: where they were applied, or where the fit asked for them; any other fit keeps its trace.
     auto runs_line = [&]() {
+        if (runs != nullptr && runs->interval2) {
+            interval_line();
+            return;
+        }
         if (trace > 0 && runs != nullptr && (runs->applied || options.reduced_pcg_runs == ReducedPcgRequest::On))
             lines << "xhdfe reduced_pcg event=runs " << rp::runs_trace_fields(*runs) << '\n';
     };
@@ -1157,10 +1912,48 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             runs->admitted_report_saved = false;
         }
     };
+    auto ssor_line = [&](const char* action, const char* reason, double rel) noexcept {
+        if ((!ssor_trial && !automatic_ssor) || trace <= 0) return;
+        try {
+            std::ostringstream line;
+            line.precision(10);
+            line << "xhdfe reduced_pcg event=ssor action=" << action << " reason=" << reason
+                 << " mode=" << (automatic_ssor ? "auto" : "explicit")
+                 << " phase=" << report.ssor.reason << " edges=" << report.ssor.edges
+                 << " colors=" << report.ssor.colors << " extra_bytes=" << report.ssor.extra_bytes
+                 << " parallel_colors=" << report.ssor.parallel_colors
+                 << " serial_tail_rows=" << report.ssor.serial_tail_rows
+                 << " balanced_blocks=" << report.ssor.balanced_blocks
+                 << " threads=" << report.ssor.threads << " workers=" << report.ssor.workers
+                 << " iterations=" << report.ssor.iterations << " products=" << report.ssor.products
+                 << " confirmations=" << report.ssor.confirmations
+                 << " short_levels=" << report.ssor.short_levels
+                 << " sparse_border=" << report.ssor.sparse_border
+                 << " border_terms=" << report.ssor.border_terms
+                 << " build_seconds=" << report.ssor.build_seconds
+                 << " solve_seconds=" << report.ssor.solve_seconds
+                 << " confirm_seconds=" << report.ssor.confirm_seconds
+                 << " rel=" << rel << " seconds=" << since(start) << '\n';
+            std::cerr << line.str();
+        } catch (...) {
+        }
+    };
     // The outcome is recorded first, without allocating; the trace after it.
     auto decline = [&](const char* reason, double rel) -> std::optional<AbsorptionResult> {
-        if (runs != nullptr && runs->applied) return discard_runs(reason, rel);
+        if (runs != nullptr && runs->used()) return discard_runs(reason, rel);
         record_partitions(false, reason);
+#if RPCG_LINUX_CYCLIC
+        if (joint_info && joint_info->physical_blocks) return discard_joint(reason, rel);
+#endif
+        if (ssor_trial) {
+            ssor_line("fallback", reason, rel);
+            return std::nullopt;
+        }
+        if (automatic_ssor && automatic_ssor->selected) {
+            automatic_ssor->status = "auto_fallback";
+            ssor_line("fallback", reason, rel);
+            return std::nullopt;
+        }
         if (joint_built()) return discard_joint(reason, rel);
         declined_iterations = report.iterations;
         if (outcome != nullptr) {
@@ -1192,6 +1985,40 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         // 0.41-0.51 s at 173 M rows). The codes are formed as before. Team::run
         // does not carry exceptions out of its region: a failed allocation is
         // marked there and thrown here, where it was thrown before.
+#ifdef XHDFE_TIER_PRECODE
+        TierPrecode* precode = std::exchange(precode_tier, nullptr);
+        const bool use_precode = precode && stage == 0 && joint_requested && joint_info && joint_info->allow_ground &&
+            !ssor_trial && outcome && outcome->raw_stats && precode->team == threads && precode->matches(fes, n);
+        double precode_verify_seconds = 0.0;
+        if (use_precode) {
+            const auto proof_start = std::chrono::steady_clock::now();
+            if (precode->audit) {
+                const rp::internal::Team proof_team(threads, {}, 8 * blocks);
+                for (int b = 0; b < k; ++b) {
+                    const auto reference = compact_codes(fes[b], proof_team, blocks);
+                    std::size_t mismatches = 0;
+                    const bool valid = reference.levels == precode->levels[b] && reference.min_id == precode->min_id[b] &&
+                        reference.max_id == precode->max_id[b] && reference.codes.size() == precode->codes[b].size();
+                    if (valid) for (int i = 0; i < n; ++i) mismatches += reference.codes[i] != precode->codes[b][i];
+                    std::cerr << "cpu_profile label=precode_codes dim=" << b << " words=" << n << " levels=" << precode->levels[b]
+                              << " min=" << precode->min_id[b] << " max=" << precode->max_id[b]
+                              << " mismatches=" << (valid ? mismatches : static_cast<std::size_t>(n)) << '\n';
+                    if (!valid || mismatches) throw std::runtime_error("Precode differs from compact_codes");
+                }
+                precode_verify_seconds = since(proof_start);
+            }
+            for (int b = 0; b < k; ++b) {
+                compact[b] = CompactCodes{std::move(precode->codes[b]), precode->levels[b], precode->min_id[b], precode->max_id[b]};
+                levels[b] = compact[b].levels;
+                code_ptrs[b] = compact[b].codes.data();
+            }
+            precode->discard();
+            if (trace > 0 || precode->audit)
+                std::cerr << "cpu_profile label=precode_compact used=1 dims=" << k << " audit_seconds=" << precode_verify_seconds << '\n';
+        } else {
+            if (precode) precode->discard();
+#endif
+        rp::internal::ProfileLaps presize_laps(compact_timings.enabled);
         std::vector<std::vector<int>> presized(static_cast<std::size_t>(k));
         {
             std::vector<char> failed(static_cast<std::size_t>(k), 0);
@@ -1205,17 +2032,37 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             });
             if (std::find(failed.begin(), failed.end(), 1) != failed.end()) throw std::bad_alloc();
         }
+        presize_laps.lap(compact_timings.presize);
+        // The weighted device recurrence has a temporary CPU backend override.
+        // Leave that call, the precode reference and mixed-network coding alone.
+        const bool cpu_sort = allow_cpu_sort && options.comparable_intent &&
+            options.tolerance_mode == ToleranceMode::ReghdfeComparable && !options.weighted_cpu_route &&
+            outcome && !outcome->device_products && !outcome->keep_effects;
         for (int b = 0; b < k; ++b) {
-            compact[static_cast<std::size_t>(b)] =
-                compact_codes(fes[static_cast<std::size_t>(b)], team, blocks, &presized[static_cast<std::size_t>(b)]);
-            levels[static_cast<std::size_t>(b)] = compact[static_cast<std::size_t>(b)].levels;
-            code_ptrs[static_cast<std::size_t>(b)] = compact[static_cast<std::size_t>(b)].codes.data();
+            const auto d = static_cast<std::size_t>(b);
+#ifdef HDFE_STATA_RETAINED_FE
+            if (!retained.apply(fes, d, n, team, blocks, presized[d], compact_timings, compact[d]))
+#endif
+                compact[d] = compact_codes(fes[d], team, blocks, &presized[d], &compact_timings, cpu_sort);
+            levels[d] = compact[d].levels;
+            code_ptrs[d] = compact[d].codes.data();
         }
+#ifdef HDFE_STATA_RETAINED_FE
+        retained.offer.reset();
+#endif
         compact_seconds = since(t0);
+#ifdef XHDFE_TIER_PRECODE
+        }
+        if (use_precode) compact_seconds = since(t0) - precode_verify_seconds;
+#endif
         eliminated = 0;
         for (int b = 1; b < k; ++b)
             if (levels[static_cast<std::size_t>(b)] > levels[static_cast<std::size_t>(eliminated)]) eliminated = b;
 
+#ifdef XHDFE_TIER_RAW_STATS
+        TierRawStats* raw = outcome != nullptr && stage == 0 ? outcome->raw_stats : nullptr;
+        if (raw) raw->start_attempt();
+#endif
         AbsorptionResult result;
         result.y_tilde.resize(n);
         result.X_tilde.resize(n, p);
@@ -1228,6 +2075,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             residuals[static_cast<std::size_t>(j) + 1U] = result.X_tilde.col(j).data();
         }
 
+        double weight_ratio = 1.0;
         rp::Problem problem;
         problem.n = n;
         problem.k = k;
@@ -1237,22 +2085,71 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         problem.cols = cols;
         problem.columns = columns.data();
         problem.residuals = residuals.data();
+        if (weights != nullptr) {
+            problem.weights = weights->data();
+            problem.weight_scale = tier_weight_scale(*weights, team, blocks, weight_ratio);
+            if (!(problem.weight_scale > 0.0)) return decline("weights", -1.0);
+        }
+        rp::Effects effects;
+        if (outcome != nullptr && outcome->keep_effects) {
+            result.fe_alpha_y.resize(static_cast<std::size_t>(k));
+            result.fe_alpha_X.resize(static_cast<std::size_t>(k));
+            for (int b = 0; b < k; ++b) {
+                Eigen::VectorXd& of_y = result.fe_alpha_y[static_cast<std::size_t>(b)];
+                Eigen::MatrixXd& of_X = result.fe_alpha_X[static_cast<std::size_t>(b)];
+                of_y.resize(levels[static_cast<std::size_t>(b)]);
+                of_X.resize(levels[static_cast<std::size_t>(b)], p);
+                effects.of.push_back(of_y.data());
+                for (int j = 0; j < p; ++j) effects.of.push_back(of_X.col(j).data());
+            }
+            problem.effects = &effects;
+        }
 
         HdfeOptions mlsmr_view = options;
         mlsmr_view.absorption_method = AbsorptionMethod::Mlsmr;
+        mlsmr_view.weight_spread = 0.0;  // weights far apart: the passes below, not MLSMR's lower floor
         rp::Config config;
+        config.profile_setup = compact_timings.enabled;
+#if HDFE_POST_ABSORB_ENABLED
+        PostAbsorbCertificate post_certificate;
+#endif
+#if RPCG_PERIODIC_VERIFICATION
+        config.profile_products = trace > 0;
+        const char* product_audit = std::getenv("XHDFE_PERIODIC_VERIFY_AUDIT");
+        config.audit_products = product_audit && std::strcmp(product_audit, "1") == 0;
+#endif
         config.threads = threads;
         config.blocks = blocks;
+        config.fixed_loops = fixed_loops_switch();
         config.atol = mlsmr_parity_tolerance(mlsmr_view);
         config.btol = config.atol;
         config.trigger = accept_trigger;
         config.companion = companion_enabled();
         config.chat_stop = chat_stop;
+#ifdef HDFE_USE_CUDA
+        if (outcome != nullptr && outcome->device_products && weights != nullptr) {
+            device = std::make_unique<DeviceProducts>();
+            config.device = device.get();
+            config.fixed_loops = false;
+        }
+#endif
+        // The floor of MLSMR in this mode. The moments are read against the weighted norm of what is left, which the
+        // heavy rows dominate: at 1e-9 the directions that only light rows determine stay 1e-9 sqrt(max w / min w) away
+        // (24dec2026: half the units weighing 2^24 left standard errors 6e-7 away).
+        if (weights != nullptr) config.moment_stop = std::max(config.atol, 64.0 * std::numeric_limits<double>::epsilon());
+        if (weights != nullptr && chat_stop > 0.0)
+            (weight_ratio > kPlainWeights ? config.weighted_passes : config.passes_on_demand) = kWeightedPasses;
         config.prefetch_cells = prefetch_cells_switch(config.prefetch_cells);
         config.apply_fine = fine_request;  // rp::kApplyFineAuto for the automatic request
         config.max_iter = std::max(1, std::min(1500, options.max_iter));
-        // The columns and the identifiers of the fit (rp::admission_budget).
-        config.memory_budget = rp::admission_budget(n, cols, k);
+        // The columns and the identifiers of the fit (rp::admission_budget, rp::cpu_admission_budget).
+        config.narrow_groups = narrow_switch();
+        config.memory_budget = config.narrow_groups ? rp::cpu_admission_budget(n, cols, k, weights != nullptr)
+                                                    : rp::admission_budget(n, cols, k);
+#ifdef XHDFE_TIER_FUSED_GRAM
+        if (outcome != nullptr && stage == 0) config.fused_gram = outcome->fused_gram;
+        if (config.fused_gram) config.fused_gram->discard();
+#endif
         budget = config.memory_budget;
         config.hooks = hooks;
         config.force_decline_geometry = stage == 1;
@@ -1274,7 +2171,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         if (joint) {
             try {
                 // P1: the product's prices of the gate at the values admission.
-                escalation.reset(new rp::escalation::FactorEscalation(rp::escalation::product_constants()));
+                escalation.reset(new rp::escalation::FactorEscalation(joint_constants()));
                 escalation->set_team(threads, hooks);  // G1: the values pass on the attempt's team
             } catch (const std::bad_alloc&) {
                 // Round 02 (Astra): the tier runs without S1, as without the switch; the fit writes no cache entry.
@@ -1285,21 +2182,125 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         }
         if (joint) {
             const JointTestHooks& test = joint_test_hooks();
+            if (stage == 0 && !test.any) escalation->enable_cpu_order_forecast();
             config.escalation = escalation.get();
             config.escalation_tol = effective_tolerance(options);
+            config.joint_null = joint_null_switch() && effective_gpu_backend() == GpuBackend::Cpu;
             config.test_joint_force = test.force;
             config.test_joint_fail = test.fail_at;
             config.test_joint_memory_after_build = test.memory_after_build;
             config.test_joint_count_fail = test.count_fail;
         }
-        config.split_short = allow_split && k == 3 && (!joint_requested || joint) &&
+        config.split_short = allow_split && weights == nullptr && k == 3 && (!joint_requested || joint) &&
                              !options.retain_fixed_effects && reduced_pcg_split_effective(options);
+        config.use_ssor = ssor_trial;
+#if RPCG_RHS_GROUPS
+        // allow_runs excludes configured caches, mobility profiles and the
+        // savefe projection. Leave the weighted device's CPU override alone.
+        bool rhs_requested = false;
+#if RPCG_FULL_DIAGONAL
+        bool diagonal_requested = false;
+#endif
+        if (allow_runs && allow_split && !ssor_trial && !config.split_short && !config.companion &&
+            options.auto_intent && options.comparable_intent && options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+            !options.retain_fixed_effects && !options.weighted_cpu_route && !options.reduced_pcg_ssor &&
+            !weights && outcome && !outcome->device_products && !outcome->keep_effects &&
+            k >= 2 && (k <= 4 || RPCG_FULL_DIAGONAL) && effective_gpu_backend() == GpuBackend::Cpu) {
+            if (k <= 4) config.rhs_groups = rhs_groups_enabled(rhs_requested);
+            const bool profile = trace > 0 ? compact_timings.enabled : sparse_rank::profile_enabled();
+            if (k <= 4) config.rhs_groups_trace = profile;
+#if RPCG_FULL_DIAGONAL
+            // Coverage depends only on the geometry, independently of the
+            // RHS width, number of effects and grouped-RHS request.
+            if (const auto* diagonal_controls = full_diagonal_controls()) {
+                config.full_diagonal = true;
+                config.full_diagonal_trace = profile;
+                const auto* setting = diagonal_controls->find(kFullDiagonal);
+                if (setting && (setting->origin == RuntimeOrigin::Option || setting->origin == RuntimeOrigin::StataGlobal)) {
+                    optimisation::observe_setting(setting);
+                    diagonal_requested = true;
+                    config.full_diagonal = setting->value == "1";
+                }
+#if RPCG_LINUX_CYCLIC
+                // Private balanced-panel experiment. Inherit all the CPU,
+                // delivery, cache and arithmetic exclusions of the RHS path.
+                if (config.full_diagonal && config.rhs_groups && k == 2 && eliminated == 0 &&
+                    stage == 0 && !joint_test_hooks().any && !config.device && !problem.effects &&
+                    chat_stop > 0.0 && levels[1] == 10 && static_cast<long long>(levels[0])*10 == n) {
+                    const char* mode = runtime_value("XHDFE_ABSORPTION_CACHE_MODE");
+                    if (panel && mode && std::strcmp(mode,"off")==0) {
+                        config.balanced = 7;
+                        config.balanced_trace = trace>0;
+                        config.balanced_audit=audit_panel;
+                    }
+                }
+#endif
+            }
+#endif
+        }
+#endif
+#if RPCG_REDUCED_ORIGIN
+        config.origin_shift = joint && allow_runs && stage == 0 && !ssor_trial &&
+            !options.retain_fixed_effects && !options.reduced_pcg_ssor && !joint_test_hooks().any &&
+            options.tolerance_mode == ToleranceMode::ReghdfeComparable && effective_gpu_backend() == GpuBackend::Cpu &&
+            chat_stop > 0.0 && std::getenv("XHDFE_TEST_REDUCED_PCG_RUNS_FAIL") == nullptr;
+        config.origin_trace = trace > 0;
+#endif
+        config.auto_ssor = automatic_ssor && joint && !config.split_short && !config.companion;
+        if (config.auto_ssor) {
+            config.auto_ssor_selected = &automatic_ssor->selected;
+            config.auto_ssor_test = automatic_ssor->test_failure;
+        }
+#if defined(XHDFE_STATA_BUILD_CPU)
+        bool setup_requested = false;
+        if (config.use_ssor || config.auto_ssor) {
+            config.ssor_setup = ssor_setup_enabled(options, outcome, setup_requested);
+            config.ssor_setup_trace = trace >= 2 || sparse_rank::profile_enabled();
+        }
+#endif
+#if defined(XHDFE_PERIODIC_PCG_SEARCH) && RPCG_HINTED_SEGMENT_KERNEL
+        config.periodic_search = config.escalation != nullptr && k == 3 && stage == 0 && !options.retain_fixed_effects &&
+            weights == nullptr &&
+            options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+            effective_gpu_backend() == GpuBackend::Cpu;
+#if RPCG_LINUX_CYCLIC
+        // A cheap rejection only. exact_incidence_period verifies all rows and
+        // the transpose. detect_band then proves the cyclic topology and step.
+        if (config.periodic_search) {
+            const char* mode = runtime_value("XHDFE_ABSORPTION_CACHE_MODE");
+            const int firms = levels[1], q = levels[2];
+            config.periodic_search = panel &&
+                mode && std::strcmp(mode, "off") == 0 && eliminated == 0 &&
+                // The first savefe projection clears retain_fixed_effects.
+                // Its delivery flag survives, and allow_runs also excludes
+                // secondary projections, active caches and mobility profiles.
+                allow_runs && outcome && !outcome->device_products &&
+                !outcome->keep_effects && !problem.effects &&
+                options.auto_intent && options.comparable_intent && !options.weighted_cpu_route &&
+                joint_info && joint_info->allow_direct && joint_info->allow_ground &&
+                !joint_test_hooks().any && !config.split_short && !config.use_ssor &&
+                !options.reduced_pcg_ssor && !config.runs && !config.companion &&
+                !config.on_iteration && chat_stop > 0.0 && q >= 2 && q <= 64 &&
+                firms >= 2*q && static_cast<long long>(levels[0])*q == n;
+            if (config.periodic_search) {
+                const int period = firms / std::gcd(firms, q);
+                config.periodic_search = levels[0] / q >= period &&
+                    std::equal(code_ptrs[1], code_ptrs[1] + q, code_ptrs[1] + period*q);
+                config.pair_pass = !config.periodic_search && q == 10;
+                config.pair_trace = trace > 0;
+                config.parallel_proof = config.periodic_search && panel_switch(kParallelProof);
+                config.proof_trace = trace > 0;
+                config.proof_audit = audit_panel;
+            }
+        }
+#endif
+#endif
         if (optimisation::current) {
             using namespace optimisation;
             const auto& split = (*current)[Feature::Split];
             if (split.request == 0.0) off(Feature::Split);
             else if (!config.split_short) {
-                gate(Feature::Split, false, !allow_split ? "joint_restart" :
+                gate(Feature::Split, false, !allow_split ? "joint_restart" : weights != nullptr ? "weights" :
                      options.retain_fixed_effects ? "savefe" : k != 3 ? "fe_count" : "joint_unavailable");
             }
             if (engine_creation_failed) {
@@ -1310,27 +2311,127 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         // Package F (hypothesis 1): the static admission of the runs product; only then does the recurrence take
         // run_group_runs (Config::runs), whose late admission waits for the probe's "budget".
         if (runs != nullptr) {
-            runs->scope = rp::runs_static_scope(allow_runs, joint, chat_stop, k, cols, config.split_short,
-                                                options.max_iter, config.max_iter);
-            runs_judged = true;
-            if (std::strcmp(runs->scope, "none") == 0) {
-                const rp::RunsTestFail& hook = rp::runs_test_fail();  // tests only
-                runs->fail = hook.fail;
-                runs->fail_after = hook.after;
-                runs->fail_alloc = hook.alloc;
-                config.runs = runs;
+#if RPCG_SHORT_INTERVALS
+            if (k == 2) {
+                runs->interval2 = true;
+                auto& interval = runs->intervals;
+                const rp::RunsTestFail& hook = rp::runs_test_fail();
+                const long long reserve = std::min<long long>(1500, std::max(0, options.max_iter));
+                interval.scope = !allow_runs ? "allow_runs"
+                    : options.retain_fixed_effects ? "savefe"
+                    : options.tolerance_mode != ToleranceMode::ReghdfeComparable ? "tolerance_mode"
+                    : effective_gpu_backend() != GpuBackend::Cpu ? "backend"
+                    : !(chat_stop > 0.0) ? "chat_stop"
+                    : cols != 3 ? "columns"
+                    : config.split_short || config.use_ssor || config.companion ? "scope"
+                    : static_cast<long long>(options.max_iter) < config.max_iter + reserve ? "maxiter"
+                    : stage != 0 || joint_test_hooks().any || (joint_requested && !joint) ? "test_or_joint"
+                    : hook.fail != rp::RunsFail::None && hook.fail != rp::RunsFail::Certificate &&
+                        hook.fail != rp::RunsFail::Trigger ? "test_hook"
+                    : "none";
+                runs_judged = true;
+                if (std::strcmp(interval.scope, "none") == 0) {
+                    interval.test_fail_alloc = hook.alloc;
+                    runs->fail = hook.fail;
+                    config.intervals = &interval;
+                }
+            } else
+#endif
+            {
+                runs->scope = rp::runs_static_scope(allow_runs, joint, chat_stop, k, cols, config.split_short,
+                                                    options.max_iter, config.max_iter);
+                runs_judged = true;
+                if (std::strcmp(runs->scope, "none") == 0) {
+                    const rp::RunsTestFail& hook = rp::runs_test_fail();  // tests only
+                    runs->fail = hook.fail;
+                    runs->fail_after = hook.after;
+                    runs->fail_alloc = hook.alloc;
+                    config.runs = runs;
+                }
             }
         }
         // S1 (round 02, Astra): no repetition on the coarse blocks once the joint factor existed; the memory decline
         // then discards the attempt and the tier runs once more without S1, from the original data. Package F (round
         // 17, finding 3): nor once the runs product was applied, a veto read before anything else.
+#if RPCG_BAND_ASSEMBLY
+        if (escalation != nullptr)
+            escalation->allow_band(config.periodic_search && !config.split_short && !config.use_ssor &&
+                                   config.runs == nullptr && !config.companion);
+#endif
+#if RPCG_DIRECT_BAND
+        if (joint_info && joint_info->allow_direct && config.periodic_search && !config.split_short &&
+            !config.use_ssor && !options.reduced_pcg_ssor && !config.runs && !config.companion &&
+            !joint_test_hooks().any) {
+            const char* cache = runtime_value("XHDFE_ABSORPTION_CACHE_MODE");
+            config.direct_band = cache && std::strcmp(cache, "off") == 0;
+            config.direct_started = &joint_info->used_direct;
+            config.direct_steps = &joint_info->direct_steps;
+#if RPCG_GROUNDED_BAND
+            config.ground_band = config.direct_band && joint_info->allow_ground;
+            config.ground_attempted = &joint_info->ground_attempted;
+#endif
+        }
+#endif
+#if HDFE_POST_ABSORB_ENABLED
+        bool certificate_flag_found = false;
+        if (post_absorb_enabled() && rp::internal::periodic_prep_enabled() && config.ground_band &&
+            config.fused_gram && use_precode && raw && X.outerStride() == n && X.innerStride() == 1 &&
+            raw->matches(y.data(), X.data(), n, X.cols()) && shared_fe_coding_enabled() &&
+            !ordinary_audit_enabled() && audit_flag("XHDFE_CERTIFICATE_TEAM", true, &certificate_flag_found)) {
+            bool same_codes = true;
+            for (const auto& c : compact)
+                same_codes = same_codes && sparse_rank::indexer_numbers_by_rank(n, c.min_id, c.max_id, c.levels);
+            if (same_codes) config.post_certificate = &post_certificate;
+        }
+#endif
+#if RPCG_LINUX_CYCLIC
+        PhysicalBlocks physical;
+        if (config.direct_band && config.ground_band) {
+            const auto begin = std::chrono::steady_clock::now();
+            const char* reason = physical.prepare(problem,config,team,blocks);
+            if (physical.original) {
+                config.physical_blocks = joint_info->physical_blocks = true;
+                budget = config.memory_budget;
+            }
+            if (trace > 0) std::fprintf(stderr,
+                "xhdfe reduced_pcg event=physical_blocks reason=%s bytes=%zu seconds=%.9g\n",
+                reason,physical.reserved,since(begin));
+        }
+#endif
         auto allow_coarse = [&](const rp::Report& first) {
-            if (runs != nullptr && runs->applied) return false;
+#if RPCG_LINUX_CYCLIC
+            if (config.physical_blocks) return false;
+#endif
+            if (ssor_trial || first.ssor.auto_selected) return false;
+            if (automatic_ssor && first.ssor.auto_considered) automatic_ssor->status = "auto_rejected";
+            if (runs != nullptr && runs->used()) return false;
             if (!escalation) return true;
             earlier_transient = earlier_transient || s1_transient_of(first);
             return !(first.escalation.built || escalation->status() == rp::escalation::Status::Built);
         };
         report = rp::solve_with_coarse_retry(problem, config, retry, [&]() {
+#if RPCG_LINUX_CYCLIC
+            physical.restore(problem,config);
+#endif
+            config.auto_ssor = false;
+#if RPCG_LINUX_CYCLIC
+            config.balanced = 0;
+#endif
+#if RPCG_RHS_GROUPS
+            config.rhs_groups = false;
+            config.rhs_groups_trace = false;
+#endif
+#if RPCG_FULL_DIAGONAL
+            config.full_diagonal = false;
+            config.full_diagonal_trace = false;
+#endif
+#if RPCG_REDUCED_ORIGIN
+            config.origin_shift = false;
+#endif
+#ifdef XHDFE_TIER_FUSED_GRAM
+            if (config.fused_gram) config.fused_gram->discard();
+            config.fused_gram = nullptr;
+#endif
             if (outcome != nullptr) {
                 outcome->fine_retry = true;
                 outcome->fine_retry_factor = retry.first_factor;
@@ -1341,15 +2442,24 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             // Package F (round 17, finding 3): the repetition on the coarse blocks runs as today, without the runs
             // (allow_coarse refuses it once a compressed product was applied).
             config.runs = nullptr;
+            config.intervals = nullptr;
             if (runs != nullptr) runs->release();
+#if RPCG_DIRECT_BAND
+            config.direct_band = false;
+#if HDFE_POST_ABSORB_ENABLED
+            config.post_certificate = nullptr;
+            post_certificate.discard("coarse_retry");
+#endif
+#endif
             // S1: the repetition on the coarse blocks (only when no factor existed) starts with an engine of its own
             // (solve_with_coarse_retry copies the config after this call). Round 03 (Astra): published first; if the
             // engine cannot be created the repetition runs without S1 and the fit writes no cache entry.
             if (escalation) {
                 try {
                     if (joint_test_hooks().second_engine_fail) throw std::bad_alloc();  // tests only
-                    escalation.reset(new rp::escalation::FactorEscalation(rp::escalation::product_constants()));
+                    escalation.reset(new rp::escalation::FactorEscalation(joint_constants()));
                     escalation->set_team(threads, hooks);
+                    if (stage == 0 && !joint_test_hooks().any) escalation->enable_cpu_order_forecast();
                     config.escalation = escalation.get();
                 } catch (const std::bad_alloc&) {
                     escalation.reset();
@@ -1359,7 +2469,31 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
                 }
             }
         }, allow_coarse);
+#if RPCG_LINUX_CYCLIC
+        physical.restore(problem,config);
+        if (config.physical_blocks && report.solved &&
+            (!report.escalation.direct.ground_attempted || report.escalation.direct.groups == 0 ||
+             report.escalation.direct.refused || report.escalation.failed || report.escalation.reopened))
+            return decline("physical_direct", -1.0);
+#endif
         solve_returned = true;
+#if defined(XHDFE_STATA_BUILD_CPU)
+        if (config.ssor_setup_trace && report.ssor.colors > 0)
+            std::fprintf(stderr, "xhdfe reduced_pcg event=ssor_setup path=%s wide=%d colors=%d\n",
+                         report.ssor.setup_used ? "byte" : "int", int(report.ssor.setup_wide), report.ssor.colors);
+#endif
+        if (automatic_ssor && report.ssor.auto_considered) {
+            automatic_ssor->status = "auto_rejected";
+            if (!report.ssor.auto_selected) ssor_line("bypass", report.ssor.reason, -1.0);
+        }
+        if (ssor_trial && report.ssor.normal_route) {
+            // Propagate the ordinary result even on a stall. Retrying here would
+            // repeat the entire ordinary attempt and its iteration budget.
+            *ssor_bypassed = true;
+            if (outcome != nullptr) outcome->ssor_status = report.ssor.reason;
+            ssor_line("bypass", report.ssor.reason, -1.0);
+            ssor_trial = false;
+        }
         // Package F (round 19, finding 6): the record's count of completed iterations is the report's once solve()
         // has returned (the joint factor's continuation, when S1 took over, runs outside run_group_runs' loop).
         if (runs != nullptr) runs->last_k = std::max(runs->last_k, report.iterations);
@@ -1377,13 +2511,40 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         if (escalation) escalation->free_factor();  // the factor and its workspace, before the certificate
         if (runs != nullptr) runs->release();         // package F: the runs and their workspace, likewise
         if (!report.solved) return decline(rp::decline_name(report.decline), -1.0);
+#ifdef HDFE_USE_CUDA
+        if (device && device->calls() == 0) return decline("no_gpu_work", -1.0);
+#endif
+        if ((ssor_trial || report.ssor.auto_selected) && report.ssor.products == 0)
+            return decline("no_products", -1.0);
         if (stage == 3) return decline("forced", -1.0);
+
+        if (problem.effects != nullptr) {
+            if (effects.columns == cols) {
+                result.fe_group_ids.resize(static_cast<std::size_t>(k));  // the certificate may take the codes over
+                std::vector<char> failed(static_cast<std::size_t>(k), 0);
+                team.run(k, [&](int b) {
+                    try {
+                        result.fe_group_ids[static_cast<std::size_t>(b)] = compact[static_cast<std::size_t>(b)].codes;
+                    } catch (...) {
+                        failed[static_cast<std::size_t>(b)] = 1;
+                    }
+                });
+                if (std::find(failed.begin(), failed.end(), 1) != failed.end()) throw std::bad_alloc();
+            } else {  // a path that does not hand them over: the caller recovers the effects
+                result.fe_alpha_y.clear();
+                result.fe_alpha_X.clear();
+            }
+        }
 
         result.iterations = report.iterations;
         result.converged = true;
         result.fe_levels = levels;  // distinct ids per effect, in the input order (feeds the DoF)
         HdfeOptions certificate_options = options;
         certificate_options.parallel_observer = &observer;
+        certificate_options.certify_weighted_tier = weights != nullptr;
+#if HDFE_CERTIFICATE_COMPACT_STATA
+        bool compact_requested = false, compact_used = false;
+#endif
         t0 = std::chrono::steady_clock::now();
         if (shared_fe_coding_enabled()) {
             // The geometry and the solver's workspace are gone: the certificate may
@@ -1394,21 +2555,42 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
                 CompactCodes& c = compact[static_cast<std::size_t>(b)];
                 tier_codes[static_cast<std::size_t>(b)] = TierFeCodes{&c.codes, c.levels, c.min_id, c.max_id};
             }
-            certify_tier_absorption(y, X, fes, certificate_options, result, tier_codes);
+#ifdef XHDFE_TIER_RAW_STATS
+            if (raw && X.outerStride() == n && raw->matches(y.data(), X.data(), n, X.cols()) && config.fused_gram &&
+                config.fused_gram->groups == 2 && !retry.ran && !report.apply_fine_alloc_failed &&
+                report.iterations == 1 && report.escalation.direct.groups == 2 && report.escalation.direct.ground_attempted &&
+                report.escalation.reopened == 0 && report.periodic_segments > 0) {
+                certify_tier_raw_stats(y, X, fes, certificate_options, result, tier_codes, *raw
+#if HDFE_POST_ABSORB_ENABLED
+                    , config.post_certificate
+#endif
+                    );
+            } else
+#endif
+#if HDFE_CERTIFICATE_COMPACT_STATA
+            if (allow_compact && !weights && certificate_compact_scope(options, outcome)) {
+                compact_used = certify_tier_cpu_compact(y, X, fes, certificate_options, result, tier_codes,
+                                                       certificate_compact_enabled(compact_requested));
+            } else
+#endif
+            certify_tier_absorption(y, X, fes, certificate_options, result, tier_codes, weights);
         } else {
-            certify_absorption_result(y, X, fes, nullptr, certificate_options, {}, result);
+            certify_absorption_result(y, X, fes, weights, certificate_options, {}, result);
         }
         certificate_seconds = since(t0);
-        const double rel = result.abs_residual_rel;
+        // With weights, also the certificate counted by rows, as the regressor's retry reads it.
+        const double rel = std::max(result.abs_residual_rel, result.weighted_level_rel);
         if (stage == 4) return decline("forced", rel);
         const bool certified = result.converged && result.precision_certified &&
-                               hdfe::detail::ieee_finite(rel);
+                               result.weighted_gs_moments_met && hdfe::detail::ieee_finite(rel);
         if (!certified) return decline("certificate", rel);
         if (!(rel <= accept_trigger)) return decline("trigger", rel);
+        if (report.ssor.auto_selected && automatic_ssor && automatic_ssor->test_failure == 3)
+            return decline("certificate", rel);
         // Package F, tests only (XHDFE_TEST_REDUCED_PCG_RUNS_FAIL=certificate|trigger): the refusals after compressed
         // products.
-        if (runs != nullptr && runs->applied && runs->fail == rp::RunsFail::Certificate) return decline("certificate", rel);
-        if (runs != nullptr && runs->applied && runs->fail == rp::RunsFail::Trigger) return decline("trigger", rel);
+        if (runs != nullptr && runs->used() && runs->fail == rp::RunsFail::Certificate) return decline("certificate", rel);
+        if (runs != nullptr && runs->used() && runs->fail == rp::RunsFail::Trigger) return decline("trigger", rel);
 
         // The attempt's team as it stands at the decision, before the
         // trace-only work below; published last, to the fit through
@@ -1428,7 +2610,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
                 single.X_tilde = Eigen::MatrixXd(n, 0);
                 single.converged = true;
                 const Eigen::VectorXd original = c == 0 ? Eigen::VectorXd(y) : Eigen::VectorXd(X.col(c - 1));
-                certify_absorption_result(original, empty, fes, nullptr, certificate_options, {}, single);
+                certify_absorption_result(original, empty, fes, weights, certificate_options, {}, single);
                 per_column[static_cast<std::size_t>(c)] = single.abs_residual_rel;
             }
         }
@@ -1441,6 +2623,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
         fields.precision(10);
         fields << "status=accepted reason=none iterations=" << report.iterations << " rel=" << rel;
         finish(fields.str());
+        if (ssor_trial || report.ssor.auto_selected) ssor_line("accepted", "none", rel);
         // Nothing below can throw: the publication and the accepted outcome
         // come last, so that a failure above is a decline with nothing published.
         accepted_team = std::max(accepted_team, decided_team);
@@ -1449,17 +2632,75 @@ std::optional<AbsorptionResult> attempt_reduced_pcg(
             outcome->status = 1;
             outcome->reason = "none";
             outcome->iterations = report.iterations;
+            outcome->ssor_products = report.ssor.products;
+            if (ssor_trial) outcome->ssor_status = "used";
             if (joint_requested) outcome->joint_transient = s1_transient();
         }
+        if (report.ssor.auto_selected && automatic_ssor) automatic_ssor->status = "auto_used";
+#ifdef XHDFE_TIER_FUSED_GRAM
+        if (config.fused_gram)
+            config.fused_gram->publish(!retry.ran && !report.apply_fine_alloc_failed &&
+                                      report.iterations == 1 && report.escalation.direct.groups == 2 &&
+                                      report.escalation.direct.active_columns == cols &&
+                                      report.escalation.reopened == 0 && report.periodic_segments > 0);
+#endif
+#ifdef XHDFE_TIER_RAW_STATS
+        if (raw) raw->accepted = raw->norms_used && raw->sums_used;
+#endif
         record_partitions(true, "none");
+#if RPCG_LINUX_CYCLIC
+        if (report.panel_applied || report.periodic_products || report.escalation.direct.groups)
+            optimisation::setting_used(kPanel);
+        if (report.proof_applied) optimisation::setting_used(kParallelProof);
+        if (audit_panel && (report.proof_applied || report.calendar_checked)) optimisation::setting_used(kPanelAudit);
+#endif
+#if defined(XHDFE_STATA_BUILD_CPU)
+        if (setup_requested && report.ssor.setup_used && report.ssor.products > 0)
+            optimisation::setting_used(kSsorSetup);
+#endif
+#if RPCG_RHS_GROUPS
+        // Only the accepted solve reports use. An earlier attempt may have
+        // completed the RHS and then failed the iteration or certificate.
+        if (rhs_requested && report.rhs_groups_used) optimisation::setting_used(kRhsGroups);
+#endif
+#if RPCG_FULL_DIAGONAL
+        if (diagonal_requested && report.full_diagonal_used) optimisation::setting_used(kFullDiagonal);
+#endif
+#if HDFE_CERTIFICATE_COMPACT_STATA
+        if (compact_requested && compact_used) optimisation::setting_used(kCertificateCompact);
+#endif
+#ifdef HDFE_STATA_RETAINED_FE
+        retained.accepted = true;
+        if (retained.requested && (retained.direct || retained.tables)) optimisation::setting_used(retained_fe::key);
+#endif
         return result;
+#ifdef HDFE_STATA_RETAINED_FE
+    } catch (const retained_fe::VerificationFailure&) {
+        throw;
+#endif
     } catch (const std::bad_alloc&) {
         restore_admitted_report();  // package F (round 19, finding 2)
         return decline("memory", -1.0);
+#ifdef HDFE_USE_CUDA
+    } catch (const reduced_cuda::Error& error) {
+        restore_admitted_report();
+        if (device) report.iterations = std::max(report.iterations, device->calls());  // solve() never returned its report
+        return decline(error.kind() == reduced_cuda::ErrorKind::Memory   ? "memory"
+                       : error.kind() == reduced_cuda::ErrorKind::Pinned ? "pinned"
+                       : error.kind() == reduced_cuda::ErrorKind::Fatal  ? "exception" : "gpu_unavailable", -1.0);
+#endif
     } catch (const std::exception&) {
         restore_admitted_report();
         return decline("exception", -1.0);
     }
+}
+
+// A repeated attempt reports afresh; what the fit asked of it stays.
+void start_again(ReducedPcgOutcome& outcome) {
+    const bool keep_effects = outcome.keep_effects, device_products = outcome.device_products;
+    outcome = ReducedPcgOutcome{};
+    outcome.keep_effects = keep_effects;
+    outcome.device_products = device_products;
 }
 
 // The tier's attempts of today: S1 where it applies, and its one repetition without S1. Package F: `runs`, when
@@ -1469,12 +2710,19 @@ std::optional<AbsorptionResult> absorb_reduced_pcg_attempts(
     const Eigen::Ref<const Eigen::VectorXd>& y,
     const Eigen::Ref<const Eigen::MatrixXd>& X,
     const std::vector<Eigen::VectorXi>& fes,
+    const Eigen::VectorXd* weights,
     const HdfeOptions& options,
     double accept_trigger,
     ReducedPcgOutcome* outcome,
     bool allow_joint,
     rp::RunsState* runs,
-    bool allow_runs) {
+    bool allow_runs,
+    bool allow_compact,
+    AutomaticSsorTrial* automatic_ssor = nullptr
+#if RPCG_GROUNDED_BAND
+    , bool allow_ground = true
+#endif
+    ) {
     // Iterations of the attempt as its last decline recorded them.
     int declined_iterations = 0;
     try {
@@ -1488,28 +2736,146 @@ std::optional<AbsorptionResult> absorb_reduced_pcg_attempts(
             if (row.request == 0.0) off(Feature::Joint);
             else gate(Feature::Joint, joint, allow_joint ? "stop_rule_or_scope" : "savefe");
         }
+        if (!joint && weights == nullptr && options.reduced_pcg_ssor && runs == nullptr &&
+            !reduced_pcg_runs_effective(options) && allow_joint && fes.size() == 3 &&
+            !options.retain_fixed_effects && reduced_pcg_split_effective(options) &&
+            options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+            accept_trigger == 1.0e-11 && reduced_pcg_chat_stop_applies(options, accept_trigger) &&
+            forced_decline_stage() == 0) {
+            optimisation::ReplaceableAttempt trial;
+            std::optional<AbsorptionResult> experimental;
+            bool bypassed = false;
+            try {
+                experimental = attempt_reduced_pcg(y, X, fes, weights, options, accept_trigger, outcome, declined_iterations,
+                                                  false, nullptr, allow_compact, true, nullptr, false, &bypassed);
+#ifdef HDFE_STATA_RETAINED_FE
+            } catch (const retained_fe::VerificationFailure&) {
+                throw;
+#endif
+            } catch (const std::exception&) {
+                if (bypassed) throw;
+                if (reduced_pcg_trace_level() > 0)
+                    std::cerr << "xhdfe reduced_pcg event=ssor action=fallback reason=setup_exception\n";
+            }
+            if (experimental || bypassed) return experimental;
+            trial.replace("ssor", optimisation::FullOperator);
+            if (outcome != nullptr) start_again(*outcome);
+            auto regular = attempt_reduced_pcg(y, X, fes, weights, options, accept_trigger, outcome, declined_iterations,
+                                               false, nullptr, allow_compact);
+            if (outcome != nullptr) {
+                outcome->split_transient = true;
+                outcome->ssor_status = "fallback";
+            }
+            return regular;
+        }
         if (!joint)
-            return attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations, false, nullptr,
-                                       true, runs, allow_runs);
+            return attempt_reduced_pcg(y, X, fes, weights, options, accept_trigger, outcome, declined_iterations, false, nullptr,
+                                       allow_compact, true, runs, allow_runs, nullptr, nullptr, /*exclude savefe projection*/ allow_joint);
         JointAttempt info;
+#if RPCG_LINUX_CYCLIC
+        const auto initial_ssor = automatic_ssor ? *automatic_ssor : AutomaticSsorTrial{};
+#endif
+#if RPCG_GROUNDED_BAND
+        info.allow_ground = allow_ground;
+#endif
         std::optional<AbsorptionResult> result;
         // Package G (G3): what the joint attempt accepts in the optimisation log (the sparse index of its codes,
         // for example) leaves it before the repetition without S1; an attempt that stands keeps it.
         optimisation::ReplaceableAttempt joint_attempt;
         try {
-            result = attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations, true, &info,
-                                         true, runs, allow_runs);
+            result = attempt_reduced_pcg(y, X, fes, weights, options, accept_trigger, outcome, declined_iterations, true, &info,
+                                         allow_compact, true, runs, allow_runs, nullptr, automatic_ssor);
         } catch (...) {
             if (!info.retry) throw;  // the handlers below, as without S1
             info.transient = true;   // the discard was asked for: the repetition still runs
         }
         if (!info.retry) return result;
         joint_attempt.replace(info.reason != nullptr ? info.reason : "exception", optimisation::FullOperator);
+#if RPCG_LINUX_CYCLIC
+        if (info.physical_blocks) {
+            if (automatic_ssor) *automatic_ssor = initial_ssor;
+            if (outcome) start_again(*outcome);
+            if (reduced_pcg_trace_level() > 0) std::fprintf(stderr,
+                "xhdfe reduced_pcg event=physical_retry reason=%s steps=%d target=original\n",
+                info.reason ? info.reason : "exception", info.direct_steps);
+            auto regular = absorb_reduced_pcg_attempts(y,X,fes,weights,options,accept_trigger,outcome,
+                allow_joint,runs,allow_runs,allow_compact,automatic_ssor,false);
+            if (outcome) {
+                outcome->joint_transient = outcome->joint_transient || info.transient;
+                if (!regular) outcome->iterations += info.direct_steps;
+            }
+            return regular;
+        }
+#endif
+#if RPCG_GROUNDED_BAND
+        if (info.ground_attempted) {
+            const int discarded = info.direct_steps;
+            const bool transient = info.transient ||
+                (outcome != nullptr && (outcome->fine_retry || outcome->fine_alloc_failed));
+            if (outcome != nullptr) start_again(*outcome);
+            if (reduced_pcg_trace_level() > 0) {
+                try {
+                    std::cerr << "xhdfe reduced_pcg event=ground_retry reason="
+                              << (info.reason ? info.reason : "exception") << " discarded_steps=" << discarded
+                              << " transient=" << transient << " target=direct_ridge\n";
+                } catch (...) {
+                }
+            }
+            // The previous plugin's route, including its own existing fallback.
+            // The explicit false prevents a new grounded attempt.
+            auto regular = absorb_reduced_pcg_attempts(y, X, fes, weights, options, accept_trigger, outcome,
+                                                       allow_joint, runs, allow_runs, allow_compact, nullptr, false);
+            if (outcome != nullptr) {
+                outcome->joint_transient = outcome->joint_transient || transient;
+                if (!regular) outcome->iterations += discarded;
+            }
+            if (optimisation::current)
+                (*optimisation::current)[optimisation::Feature::Joint].fallback = optimisation::FullOperator;
+            return regular;
+        }
+#endif
+#if RPCG_DIRECT_BAND
+        if (info.used_direct) {
+            const int discarded = info.direct_steps;
+            const bool transient = info.transient ||
+                (outcome != nullptr && (outcome->fine_retry || outcome->fine_alloc_failed));
+            if (outcome != nullptr) start_again(*outcome);
+            if (reduced_pcg_trace_level() > 0) {
+                try {
+                    std::cerr << "xhdfe reduced_pcg event=joint_direct_retry reason="
+                              << (info.reason ? info.reason : "exception") << " discarded_steps=" << discarded
+                              << " transient=" << transient << " target=joint_probe\n";
+                } catch (...) {
+                }
+            }
+            JointAttempt ordinary;
+            ordinary.allow_direct = false;
+            optimisation::ReplaceableAttempt ordinary_attempt;
+            try {
+                result = attempt_reduced_pcg(y, X, fes, weights, options, accept_trigger, outcome, declined_iterations,
+                                             true, &ordinary, allow_compact, true, runs, allow_runs);
+            } catch (...) {
+                if (!ordinary.retry) throw;
+                ordinary.transient = true;
+            }
+            if (outcome != nullptr) outcome->joint_transient = outcome->joint_transient || transient;
+            if (optimisation::current)
+                (*optimisation::current)[optimisation::Feature::Joint].fallback = optimisation::FullOperator;
+            if (!ordinary.retry) {
+                if (!result && outcome != nullptr) outcome->iterations += discarded;
+                return result;
+            }
+            ordinary_attempt.replace(ordinary.reason ? ordinary.reason : "exception", optimisation::FullOperator);
+            ordinary.transient = ordinary.transient || transient;
+            ordinary.direct_steps = discarded;
+            info = ordinary;
+        }
+#endif
         // Round 03 (Astra): a transient fallback of the discarded attempt's partition (the finer blocks not
         // reserved, or the repetition on the coarse blocks) keeps the fit out of the cache as well.
         const bool fine_transient = outcome != nullptr && (outcome->fine_retry || outcome->fine_alloc_failed);
         if (outcome != nullptr) {
-            *outcome = ReducedPcgOutcome{};
+            start_again(*outcome);
             outcome->joint_transient = info.transient || fine_transient;  // kept through the repetition
         }
         if (reduced_pcg_trace_level() > 0) {
@@ -1521,8 +2887,8 @@ std::optional<AbsorptionResult> absorb_reduced_pcg_attempts(
         }
         declined_iterations = 0;
         // A discarded joint continuation repeats the original tier with the full operator.
-        auto fallback = attempt_reduced_pcg(y, X, fes, options, accept_trigger, outcome, declined_iterations,
-                                            false, nullptr, /*allow_split=*/false);
+        auto fallback = attempt_reduced_pcg(y, X, fes, weights, options, accept_trigger, outcome, declined_iterations,
+                                            false, nullptr, allow_compact, /*allow_split=*/false);
         if (fallback && optimisation::current) {
             auto& log = *optimisation::current;
             log[optimisation::Feature::Joint].fallback = optimisation::FullOperator;
@@ -1531,6 +2897,10 @@ std::optional<AbsorptionResult> absorb_reduced_pcg_attempts(
                 log[optimisation::Feature::Runs].fallback = optimisation::FullOperator;
         }
         return fallback;
+#ifdef HDFE_STATA_RETAINED_FE
+    } catch (const retained_fe::VerificationFailure&) {
+        throw;
+#endif
     } catch (const std::bad_alloc&) {
         return decline_last_resort(outcome, "memory", declined_iterations);
     } catch (const std::exception&) {
@@ -1540,24 +2910,26 @@ std::optional<AbsorptionResult> absorb_reduced_pcg_attempts(
 
 }  // namespace
 
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-std::optional<AbsorptionResult> absorb_reduced_pcg(
+static std::optional<AbsorptionResult> absorb_reduced_pcg_route(
     const Eigen::Ref<const Eigen::VectorXd>& y,
     const Eigen::Ref<const Eigen::MatrixXd>& X,
     const std::vector<Eigen::VectorXi>& fes,
+    const Eigen::VectorXd* weights,
     const HdfeOptions& options,
     double accept_trigger,
     ReducedPcgOutcome* outcome,
     bool allow_joint,
-    bool allow_runs) {
+    bool allow_runs,
+    AutomaticSsorTrial* automatic_ssor) {
+    // At entry allow_runs excludes configured caches, profiles and the
+    // savefe projection. Keep that admission separate from the runs switch
+    // and from repetitions without the compressed operator.
+    const bool allow_compact = allow_runs;
     // Package F, hypothesis 1: switched off for the fit, or kept out by the regressor (which has written why in the
     // optimisation log): the attempts without the runs, exactly.
-    if (!allow_runs || !reduced_pcg_runs_effective(options))
-        return absorb_reduced_pcg_attempts(y, X, fes, options, accept_trigger, outcome, allow_joint, nullptr, false);
+    if (!allow_runs || weights != nullptr || !reduced_pcg_runs_effective(options))
+        return absorb_reduced_pcg_attempts(y, X, fes, weights, options, accept_trigger, outcome,
+                                           allow_joint, nullptr, false, allow_compact, automatic_ssor);
     // The record of the attempt is owned here, so that it outlives the attempt and any exception inside it. What the
     // attempt accepts in the optimisation log leaves it if the attempt is repeated without the runs (round 17,
     // finding 1; package G's class): the withdrawal of S1's attempt, inside, has run by then.
@@ -1566,12 +2938,13 @@ std::optional<AbsorptionResult> absorb_reduced_pcg(
     std::optional<AbsorptionResult> result;
     bool escaped = false;
     try {
-        result = absorb_reduced_pcg_attempts(y, X, fes, options, accept_trigger, outcome, allow_joint, &runs, allow_runs);
+        result = absorb_reduced_pcg_attempts(y, X, fes, weights, options, accept_trigger, outcome,
+                                            allow_joint, &runs, allow_runs, allow_compact, automatic_ssor);
     } catch (...) {
-        if (!runs.applied) throw;  // no compressed product: the handlers of today's callers
+        if (!runs.used()) throw;  // no compressed product: the handlers of today's callers
         escaped = true;
     }
-    if (!runs.applied || result) return result;
+    if (!runs.used() || result) return result;
     // The attempt applied the runs product and did not end accepted: discarded whole (marked by its own decline, or
     // here after an exception), its acceptances withdrawn once, the outcome reset in full (keeping runs_transient
     // to the end), and the tier of today repeated once from the original data, with S1 available and no runs.
@@ -1586,26 +2959,103 @@ std::optional<AbsorptionResult> absorb_reduced_pcg(
     runs.release();
     runs_attempt.replace(runs.discard_reason, optimisation::Refit);
     if (outcome != nullptr) {
-        *outcome = ReducedPcgOutcome{};
+        start_again(*outcome);
         outcome->runs_transient = true;
     }
     if (reduced_pcg_trace_level() > 0) {
         try {
-            std::cerr << "xhdfe reduced_pcg event=runs_retry reason=" << runs.discard_reason
+            std::cerr << "xhdfe reduced_pcg event=" << (runs.interval2 ? "interval2_retry" : "runs_retry")
+                      << " reason=" << runs.discard_reason
                       << " discarded_iterations=" << runs.discarded_iterations << " compressed_products="
-                      << runs.compressed_products << '\n';
+                      << (runs.interval2 ? runs.intervals.compressed_products : runs.compressed_products) << '\n';
         } catch (...) {
         }
     }
     try {
-        auto repeated = absorb_reduced_pcg_attempts(y, X, fes, options, accept_trigger, outcome, allow_joint, nullptr,
-                                                    false);
+        auto repeated = absorb_reduced_pcg_attempts(y, X, fes, weights, options, accept_trigger, outcome, allow_joint, nullptr,
+                                                    false, allow_compact);
         if (outcome != nullptr) outcome->runs_transient = true;
         return repeated;
     } catch (...) {
         if (outcome != nullptr) outcome->runs_transient = true;
         throw;
     }
+}
+
+static bool automatic_ssor_allowed(const HdfeOptions& options, std::size_t effects,
+                                    double accept_trigger, bool allow_joint, bool allow_runs, bool keeps_effects) {
+    // The regressor admits the ordinary tier only after checking the effective
+    // sample and its weights, slopes and instruments. allow_runs keeps every
+    // configured cache/profile and the savefe projection out of this selector.
+    // Weights, more effects and the saved effects of the tier alone (keeps_effects)
+    // enter since 24dec2026.
+    if (automatic_ssor_request() != AutomaticSsorRequest::DefaultAlternatives ||
+        !allow_joint || !allow_runs || effects < 3 || (options.retain_fixed_effects && !keeps_effects) ||
+        options.reduced_pcg_ssor || options.tolerance_mode != ToleranceMode::ReghdfeComparable ||
+        accept_trigger != 1.0e-11 || effective_gpu_backend() != GpuBackend::Cpu ||
+        !reduced_pcg_joint_applies(options, accept_trigger) || reduced_pcg_split_effective(options) ||
+        !reduced_pcg_runs_effective(options) || forced_decline_stage() != 0 ||
+        options.max_iter < 3000 || joint_test_hooks().any ||
+        std::getenv("XHDFE_TEST_REDUCED_PCG_RUNS_FAIL") != nullptr)
+        return false;
+#ifdef XHDFE_TIER_PRECODE
+    if (precode_tier != nullptr) return false;  // the existing reader owns the input codes
+#endif
+    // Only the built-in alternatives may be superseded, even when an explicit
+    // setting asks for the same value as its default.
+    for (const char* name : {"XHDFE_REDUCED_PCG", "XHDFE_REDUCED_PCG_JOINT", "XHDFE_REDUCED_PCG_SPLIT",
+                             "XHDFE_REDUCED_PCG_RUNS", "XHDFE_REDUCED_PCG_COMPANION", "XHDFE_REDUCED_PCG_CHAT_STOP"})
+        if (runtime_value(name) != nullptr) return false;
+    return true;
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+std::optional<AbsorptionResult> absorb_reduced_pcg(
+    const Eigen::Ref<const Eigen::VectorXd>& y,
+    const Eigen::Ref<const Eigen::MatrixXd>& X,
+    const std::vector<Eigen::VectorXi>& fes,
+    const HdfeOptions& options,
+    double accept_trigger,
+    ReducedPcgOutcome* outcome,
+    bool allow_joint,
+    bool allow_runs,
+    const Eigen::VectorXd* weights) {
+    if (!automatic_ssor_allowed(options, fes.size(), accept_trigger, allow_joint, allow_runs,
+                                outcome != nullptr && outcome->keep_effects))
+        return absorb_reduced_pcg_route(y, X, fes, weights, options, accept_trigger, outcome, allow_joint, allow_runs, nullptr);
+
+    AutomaticSsorTrial automatic;
+    const char* test = std::getenv("XHDFE_TEST_REDUCED_PCG_SSOR_AUTO");
+    if (test && std::strcmp(test, "build") == 0) automatic.test_failure = 1;
+    if (test && std::strcmp(test, "solve") == 0) automatic.test_failure = 2;
+    if (test && std::strcmp(test, "certificate") == 0) automatic.test_failure = 3;
+    const ReducedPcgOutcome input = outcome ? *outcome : ReducedPcgOutcome{};
+    optimisation::ReplaceableAttempt trial;
+    std::optional<AbsorptionResult> result;
+    try {
+        result = absorb_reduced_pcg_route(y, X, fes, weights, options, accept_trigger, outcome, allow_joint, allow_runs, &automatic);
+    } catch (const std::exception&) {
+        if (!automatic.selected) throw;
+    }
+    if (!result && automatic.selected) {
+        trial.replace("ssor_auto", optimisation::FullOperator);
+        if (outcome) *outcome = input;
+#ifdef XHDFE_TIER_RAW_STATS
+        if (input.raw_stats) input.raw_stats->start_attempt();
+#endif
+#ifdef XHDFE_TIER_FUSED_GRAM
+        if (input.fused_gram) input.fused_gram->discard();
+#endif
+        if (reduced_pcg_trace_level() > 0) std::cerr << "xhdfe reduced_pcg event=ssor action=retry mode=auto\n";
+        automatic.status = "auto_fallback";
+        result = absorb_reduced_pcg_route(y, X, fes, weights, options, accept_trigger, outcome, allow_joint, allow_runs, nullptr);
+    }
+    if (outcome) outcome->ssor_status = automatic.status;
+    return result;
 }
 
 }  // namespace detail

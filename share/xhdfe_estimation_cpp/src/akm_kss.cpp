@@ -2322,6 +2322,14 @@ AkmKssResult akm_kss_decompose(const Eigen::VectorXd& y,
         options.sigma_centering == SigmaCentering::PersonYear;
     const bool projection_inference = person_year_centering &&
         (options.compute_se || options.eigen_diagnostics);
+    if (options.compute_se && !person_year_centering) {
+        if (options.se_nsim < 2) {
+            throw std::runtime_error("se_nsim must be >= 2 for simulated component SEs");
+        }
+        if (options.eigen_diagnostics && options.eig_trace_nsim < 1) {
+            throw std::runtime_error("eig_trace_nsim must be >= 1 for eigen diagnostics");
+        }
+    }
     if (person_year_centering &&
         (options.se_sigma_lowess || (Z != nullptr && Z->cols() > 0))) {
         throw std::runtime_error(
@@ -4009,7 +4017,7 @@ AkmKssResult akm_kss_decompose(const Eigen::VectorXd& y,
                 std::vector<Eigen::VectorXd> t_c2f(static_cast<std::size_t>(TB));
                 std::vector<const Eigen::VectorXd*> twp, tfp;
                 std::vector<char> okv;
-                for (int s0 = 0; s0 < nsim_tr; s0 += TB) {
+                for (int s0 = 0; s0 < nsim_tr;) {
                     const int B = std::min(TB, nsim_tr - s0);
                     twp.resize(static_cast<std::size_t>(B));
                     tfp.resize(static_cast<std::size_t>(B));
@@ -4068,6 +4076,7 @@ AkmKssResult akm_kss_decompose(const Eigen::VectorXd& y,
                         }
                         acc += tr_s;
                     }
+                    s0 += B;
                 }
                 }();
                 return acc / static_cast<double>(nsim_tr);
@@ -4549,7 +4558,7 @@ AkmKssResult akm_kss_decompose(const Eigen::VectorXd& y,
                 std::vector<int> lane_im(static_cast<std::size_t>(SB));
                 std::vector<const Eigen::VectorXd*> twp, tfp;
                 std::vector<char> okv;
-                for (int s0 = 0; s0 < nsim; s0 += SB) {
+                for (int s0 = 0; s0 < nsim;) {
                     const int B = std::min(SB, nsim - s0);
                     int nl = B;
                     // --- per-sim draws + scatters (legacy sequences) -------
@@ -4696,6 +4705,7 @@ AkmKssResult akm_kss_decompose(const Eigen::VectorXd& y,
                     // completed-simulation count so elapsed time and ETA
                     // describe the full unit of work seen by the user.
                     vprog.tick("SE sims", s0 + B, nsim, se_sims_t0);
+                    s0 += B;
                 }
                 }();
             } else {
@@ -4806,11 +4816,18 @@ AkmKssResult akm_kss_decompose(const Eigen::VectorXd& y,
             }
             svar /= static_cast<double>(nsim - 1);
             const double se_numer = 4.0 * SUM - svar;
-            se_out = std::sqrt(std::max(0.0, se_numer)) / NTd;
-            if (se_numer < 0.0) {
+            if (!hdfe::detail::ieee_finite(se_numer)) {
+                se_out = kNaN;
                 res.notes += std::string("warning: simulated variance estimate for ") +
                              kSeCompName[comp] +
-                             " was negative; its component SE was truncated to zero. ";
+                             " was non-finite; its component SE is missing. ";
+            } else {
+                se_out = std::sqrt(std::max(0.0, se_numer)) / NTd;
+                if (se_numer < 0.0) {
+                    res.notes += std::string("warning: simulated variance estimate for ") +
+                                 kSeCompName[comp] +
+                                 " was negative; its component SE was truncated to zero. ";
+                }
             }
 
             if (do_ci) {

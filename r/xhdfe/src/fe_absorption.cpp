@@ -1,5 +1,18 @@
 #include "n1_graph_preconditioner.hpp"
 #include "fe_absorption.hpp"
+#ifdef XHDFE_TIER_RAW_STATS
+#include "tier_raw_stats.hpp"
+#include "post_absorb.hpp"
+#endif
+#ifdef XHDFE_SOLVE_CERT
+#include "certificate_pair.hpp"
+#endif
+#if defined(XHDFE_PERIODIC_PREP) && defined(XHDFE_SOLVE_CERT) && defined(HDFE_USE_OPENMP) && defined(_WIN64) &&     defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ == 13 && __GNUC_MINOR__ == 2
+#define HDFE_CERT_TRIPLE_ENABLED 1
+#include "certificate_triple.hpp"
+#else
+#define HDFE_CERT_TRIPLE_ENABLED 0
+#endif
 #include "group_forward_certificate.hpp"
 #include "weighted_two_by_two.hpp"
 #include "additive_cell_projection.hpp"
@@ -418,6 +431,118 @@ double deterministic_sumsq_raw(
         }, observer);
 }
 
+// The sum of squares and the sum of each column, in that order, with deterministic_sumsq_raw's loops, its blocks and
+// their order: both read a block before the next one, so that each column crosses the memory once.
+// With weights also the sum of w x^2, into weighted_squares.
+void raw_squares_and_sums(const double* const* column, int columns, Eigen::Index n, int threads, double* totals,
+                          ParallelWorkObserver* observer, const double* weights = nullptr,
+                          double* weighted_squares = nullptr) {
+    const int chunks = deterministic_chunk_count(n);
+    std::fill(totals, totals + 2 * columns, 0.0);
+    if (weights) std::fill(weighted_squares, weighted_squares + columns, 0.0);
+    if (chunks == 0) {
+        return;
+    }
+    const int tasks = chunks * columns;
+    std::vector<double> partial(2U * static_cast<std::size_t>(tasks));
+    std::vector<double> weighted(weights ? static_cast<std::size_t>(tasks) : 0U);
+    int local_threads = 1;
+#ifdef HDFE_USE_OPENMP
+    local_threads = std::max(1, threads > 0 ? threads : omp_get_max_threads());
+#else
+    (void)threads;
+#endif
+    ParallelWorkObserver* region_observer = observer_if_needed(observer, local_threads, tasks);
+    if (region_observer) {
+        region_observer->begin_region(local_threads);
+    }
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel for schedule(static) num_threads(local_threads)
+#endif
+    for (int task = 0; task < tasks; ++task) {
+        if (region_observer) {
+            region_observer->observe_work();
+        }
+        const double* const data = column[task / chunks];
+        const Eigen::Index begin = deterministic_chunk_begin(n, task % chunks, chunks);
+        const Eigen::Index end = deterministic_chunk_end(n, task % chunks, chunks);
+        double squares = 0.0;
+        for (Eigen::Index i = begin; i < end; ++i) {
+            const double value = data[i];
+            squares += value * value;
+        }
+        double sum = 0.0;
+        for (Eigen::Index i = begin; i < end; ++i) {
+            sum += data[i];
+        }
+        partial[2U * static_cast<std::size_t>(task)] = squares;
+        partial[2U * static_cast<std::size_t>(task) + 1U] = sum;
+        if (weights) {
+            double total = 0.0;
+            for (Eigen::Index i = begin; i < end; ++i) {
+                total += (weights[i] * data[i]) * data[i];
+            }
+            weighted[static_cast<std::size_t>(task)] = total;
+        }
+    }
+    if (region_observer) {
+        region_observer->end_region();
+    }
+    for (int task = 0; task < tasks; ++task) {
+        totals[2 * (task / chunks)] += partial[2U * static_cast<std::size_t>(task)];
+        totals[2 * (task / chunks) + 1] += partial[2U * static_cast<std::size_t>(task) + 1U];
+        if (weights) weighted_squares[task / chunks] += weighted[static_cast<std::size_t>(task)];
+    }
+}
+
+// deterministic_chunked_sum over [0, n) for several bodies at once, body(which, i): a member of the team forms every sum
+// of a block before it goes to the next one, with that function's loop and its order of the blocks (the same bits).
+template <typename Index, typename Body>
+void deterministic_chunked_sums(Index n, int count, int threads, const Body& body, double* totals,
+                                ParallelWorkObserver* observer) {
+    const int chunks = deterministic_chunk_count(n);
+    std::fill(totals, totals + count, 0.0);
+    if (chunks == 0 || count <= 0) {
+        return;
+    }
+    std::vector<double> partial(static_cast<std::size_t>(chunks) * static_cast<std::size_t>(count));
+    int local_threads = 1;
+#ifdef HDFE_USE_OPENMP
+    local_threads = std::max(1, threads > 0 ? threads : omp_get_max_threads());
+#else
+    (void)threads;
+#endif
+    ParallelWorkObserver* region_observer = observer_if_needed(observer, local_threads, chunks);
+    if (region_observer) {
+        region_observer->begin_region(local_threads);
+    }
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel for schedule(static, 1) num_threads(local_threads)
+#endif
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        if (region_observer) {
+            region_observer->observe_work();
+        }
+        const Index begin = deterministic_chunk_begin(n, chunk, chunks);
+        const Index end = deterministic_chunk_end(n, chunk, chunks);
+        for (int which = 0; which < count; ++which) {
+            double local = 0.0;
+            for (Index i = begin; i < end; ++i) {
+                local += body(which, i);
+            }
+            partial[static_cast<std::size_t>(chunk) * static_cast<std::size_t>(count) + static_cast<std::size_t>(which)] = local;
+        }
+    }
+    if (region_observer) {
+        region_observer->end_region();
+    }
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        for (int which = 0; which < count; ++which) {
+            totals[which] += partial[static_cast<std::size_t>(chunk) * static_cast<std::size_t>(count) + static_cast<std::size_t>(which)];
+        }
+    }
+}
+
 GpuBackend parse_gpu_backend(const char* raw) {
     if (!raw) {
         return GpuBackend::Cpu;
@@ -521,7 +646,11 @@ double krylov_parity_tolerance(const HdfeOptions& options) {
         (options.absorption_method == AbsorptionMethod::Lsmr ||
          options.absorption_method == AbsorptionMethod::Mlsmr);
     if (tol > 0.0 && parity_mode && ordinary_krylov) {
-        return std::min(tol, 1.0e-11);
+        // Both stop on the weighted norm of what is left, which the heavy rows dominate. With weights of several scales
+        // inside the same levels, the directions that light rows alone determine stay up to sqrt(max w / min w) times
+        // further away: at 1e-11, half the units weighing 2^24 left standard errors 1e-3 away in 2 of 120 panels, and at
+        // 1e-14 none, up to 2^28 (24dec2026).
+        return std::min(tol, options.weight_spread > kPlainWeightSpread ? 1.0e-14 : 1.0e-11);
     }
     return tol;
 }
@@ -635,6 +764,8 @@ struct FeIndexer {
 };
 
 #ifdef HDFE_USE_CUDA
+std::vector<double> level_row_factors(const FeIndexer& idx, const double* masses, int n, int threads);
+
 #if defined(_MSC_VER)
 __declspec(noinline)
 #elif defined(__GNUC__) && !defined(__clang__)
@@ -654,9 +785,15 @@ void certify_cuda_absorption_from_indexers(
     AbsorptionResult& result) {
     const int n = static_cast<int>(y.size());
     std::vector<GpuFeCertificateView> views(indexers.size());
+    const bool by_rows = options.cuda_finish && weights != nullptr && slopes.empty() && !result.mlsmr_used;
+    std::vector<std::vector<double>> row_factors(by_rows ? indexers.size() : 0);
     for (std::size_t dim = 0; dim < indexers.size(); ++dim) {
         const FeIndexer& indexer = indexers[dim];
         GpuFeCertificateView& view = views[dim];
+        if (by_rows) {
+            row_factors[dim] = level_row_factors(indexer, fe_inputs[dim].weight_sums, n, options.num_threads);
+            view.row_factors = row_factors[dim].data();
+        }
         view.group_ids = indexer.group_ids.data();
         view.group_ids_size = indexer.group_ids.size();
         view.group_ptr = indexer.group_ptr.empty()
@@ -1551,6 +1688,56 @@ Eigen::VectorXd compute_weight_sums(const FeIndexer& idx,
     return sums;
 }
 
+// The weights and the rows of every level in one pass over the rows: `masses` has the bits of
+// compute_weight_sums(idx, weight_ptr, false, n, threads), and `rows` counts exactly.
+struct LevelMasses {
+    Eigen::VectorXd masses, rows;
+};
+
+LevelMasses compute_level_masses(const FeIndexer& idx, const double* weight_ptr, int n, int threads) {
+    LevelMasses out;
+    const int team = std::max(1, threads);
+    if (indexer_has_contiguous_groups(idx, n)) {
+        out.masses = compute_weight_sums(idx, weight_ptr, false, n, team);
+        out.rows = compute_weight_sums(idx, nullptr, true, n, team);
+        return out;
+    }
+    const int levels = idx.num_groups;
+    const int chunks = deterministic_scatter_chunk_count(n, levels);
+    const int* const ids = idx.group_ids.data();
+    std::vector<std::unique_ptr<double[]>> parts(static_cast<std::size_t>(chunks));
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel for schedule(dynamic, 1) num_threads(team)
+#endif
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        std::unique_ptr<double[]> local(new double[2U * static_cast<std::size_t>(levels)]());
+        const int begin = deterministic_chunk_begin(n, chunk, chunks);
+        const int end = deterministic_chunk_end(n, chunk, chunks);
+        for (int i = begin; i < end; ++i) {
+            double* const level = local.get() + 2U * static_cast<std::size_t>(ids[i]);
+            level[0] += weight_ptr[i];
+            level[1] += 1.0;
+        }
+        parts[static_cast<std::size_t>(chunk)] = std::move(local);
+    }
+    out.masses.resize(levels);
+    out.rows.resize(levels);
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel for schedule(static) num_threads(levels > 4096 ? team : 1)
+#endif
+    for (int level = 0; level < levels; ++level) {
+        double mass = 0.0, rows = 0.0;
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            const double* const part = parts[static_cast<std::size_t>(chunk)].get() + 2U * static_cast<std::size_t>(level);
+            mass += part[0];
+            rows += part[1];
+        }
+        out.masses[level] = mass;
+        out.rows[level] = rows;
+    }
+    return out;
+}
+
 Eigen::VectorXd compute_weight_sums_from_groups(const int* group_ids,
                                                 int n,
                                                 int num_groups,
@@ -1816,6 +2003,74 @@ void deterministic_group_owner_scatter(
         process_group(group, partial);
     }
 }
+
+// A scatter over fixed row chunks that keeps, per chunk, only the levels the
+// chunk holds. The dense form keeps one vector of all the levels per chunk and
+// clears and adds chunks x levels numbers in every application, although a
+// chunk of a few thousand rows holds few of the levels of a large effect.
+// Here each row knows the place of its level among those of its chunk. The
+// partial sums are the same (rows in ascending order from +0.0) and reach the
+// level in the same chunk order. A level that a chunk does not hold received
+// +0.0 from it, and a total that starts at +0.0 is never -0.0, so leaving that
+// addition out changes no bit.
+struct CompactChunkScatter {
+    std::vector<int> first;  //!< chunk c holds level[first[c]] .. level[first[c + 1] - 1]
+    std::vector<int> level;
+    std::vector<int> slot;   //!< per row, its level among those of its chunk
+    int widest = 0;          //!< most levels in one chunk
+
+    bool ready() const noexcept { return !first.empty(); }
+
+    // Taken only where the dense form visits at least twice as many levels as
+    // the chunks hold and never with more memory than the `stores` dense
+    // stores it replaces; otherwise the dense form stays. The choice depends
+    // on the data alone.
+    void prepare(const int* group_ids, int n, int groups, int chunks, int stores) {
+        first.clear();
+        const std::size_t dense = static_cast<std::size_t>(chunks) * static_cast<std::size_t>(groups);
+        if (n <= 0 || groups <= 0 || chunks <= 1 ||
+            static_cast<std::size_t>(n) / 2U >= dense * static_cast<std::size_t>(std::max(1, stores))) {
+            return;
+        }
+        std::vector<int> begin(static_cast<std::size_t>(chunks) + 1U, 0);
+        std::vector<int> held;
+        std::vector<int> place(static_cast<std::size_t>(n));
+        std::vector<int> seen(static_cast<std::size_t>(groups), -1);
+        std::vector<int> at(static_cast<std::size_t>(groups));
+        held.reserve(static_cast<std::size_t>(n) / 4U + 1U);
+        int most = 0;
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            const int end = deterministic_chunk_end(n, chunk, chunks);
+            int count = 0;
+            for (int i = deterministic_chunk_begin(n, chunk, chunks); i < end; ++i) {
+                const int g = group_ids[i];
+                if (seen[static_cast<std::size_t>(g)] != chunk) {
+                    seen[static_cast<std::size_t>(g)] = chunk;
+                    at[static_cast<std::size_t>(g)] = count++;
+                    held.push_back(g);
+                }
+                place[static_cast<std::size_t>(i)] = at[static_cast<std::size_t>(g)];
+            }
+            begin[static_cast<std::size_t>(chunk) + 1U] = static_cast<int>(held.size());
+            most = std::max(most, count);
+            if (2U * held.size() > dense) {
+                return;
+            }
+        }
+        if ((static_cast<std::size_t>(n) + held.size()) * sizeof(int) >
+            dense * static_cast<std::size_t>(std::max(1, stores)) * sizeof(double)) {
+            return;
+        }
+        first = std::move(begin);
+        level = std::move(held);
+        slot = std::move(place);
+        widest = most;
+    }
+
+    std::size_t owned_bytes() const noexcept {
+        return (first.size() + level.size() + slot.size()) * sizeof(int);
+    }
+};
 
 double demean_y_only_groups(Eigen::VectorXd& y,
                             const int* group_ids,
@@ -4827,6 +5082,8 @@ void slope_project_inplace(Eigen::VectorXd& y,
     const int* group_ptr = ws.csr.group_ptr.data();
     const int* obs_index = ws.csr.obs_index.data();
     const double det_tol_base = 1e-12;
+    // The term's own intercept, or the one a plain effect of the same FE lends it.
+    const bool include_intercept = ws.include_intercept;
 
     ws.alpha_y.setZero();
     ws.gamma_y.setZero();
@@ -4906,7 +5163,7 @@ void slope_project_inplace(Eigen::VectorXd& y,
             // not on the column being solved.
             double det = 0.0;
             bool full_rank = false;
-            if (slope.include_intercept) {
+            if (include_intercept) {
                 if (sw > 0.0) {
                     det = sw * szz - sz * sz;
                     const double scale = sw * szz;
@@ -4918,7 +5175,7 @@ void slope_project_inplace(Eigen::VectorXd& y,
 
             double alpha = 0.0;
             double gamma = 0.0;
-            if (slope.include_intercept) {
+            if (include_intercept) {
                 if (sw > 0.0) {
                     if (full_rank) {
                         alpha = (szz * sy - sz * szy) / det;
@@ -4936,7 +5193,7 @@ void slope_project_inplace(Eigen::VectorXd& y,
             for (int j = 0; j < cols; ++j) {
                 double ax = 0.0;
                 double gx = 0.0;
-                if (slope.include_intercept) {
+                if (include_intercept) {
                     if (sw > 0.0) {
                         if (full_rank) {
                             ax = (szz * sx[j] - sz * szx[j]) / det;
@@ -5120,9 +5377,13 @@ int cap_threads_by_fe_shape_gated(int requested,
 // one gather/scatter pass instead of one per term, and typically in fewer
 // sweeps. The per-group Gram matrix is iteration-invariant, so its
 // rank-revealing Cholesky factor is computed once up front.
+// A plain effect of that FE, as in absorb(g g#c.x), lends its intercept to the
+// slopes and is not swept: apart, [1] and [x] are nearly parallel when x has a
+// large mean (a calendar year), and alternating between them takes thousands
+// of sweeps or never stops.
 // Kill switch: XHDFE_MIXED_FUSE_SLOPES=0 restores the per-term sweeps.
 struct FusedSlopeWorkspace {
-    std::vector<std::size_t> member_dims;  // absorbed dims folded into this unit
+    std::vector<std::size_t> member_dims;  // slope dims folded into this unit
     std::vector<const double*> zs;         // slope value arrays, member order
     bool include_intercept = false;
     int basis = 0;                         // (intercept ? 1 : 0) + zs.size()
@@ -5149,6 +5410,7 @@ bool mixed_fuse_slopes_enabled() {
 FusedSlopeWorkspace prepare_fused_slope_workspace(
     const std::vector<std::size_t>& member_dims,
     const std::vector<const HeterogeneousSlopeTerm*>& slope_lookup,
+    bool plain_intercept,
     const GroupCSR& csr,
     int num_groups,
     const double* weight_ptr,
@@ -5156,6 +5418,7 @@ FusedSlopeWorkspace prepare_fused_slope_workspace(
     int cols,
     int threads) {
     FusedSlopeWorkspace ws;
+    ws.include_intercept = plain_intercept;
     ws.member_dims = member_dims;
     ws.csr = &csr;
     ws.num_groups = num_groups;
@@ -7578,11 +7841,72 @@ private:
 // Adopted from the wider D1 table (70 fits, 46 kept with three draws per
 // synthetic cell): kappa read at each checkpoint with M = 30 leaves 5 of 24
 // discarded sweeps, none kept, with the smallest margin to a kept fit 11.3.
+// A weighted fit (23dec2026) reads the same rule on the certificate of its own
+// weighted operator: level sums of w v and ||D||^2 = K * sum w^2.
+//
+// How the sweep of a weighted fit ends (options.weighted_sweep_finish). Its stop
+// leaves the certificate above the trigger nearly always, so that the retry
+// solves the fit a second time, from the original data, after all the sweeps.
+// Here either solver may give the answer, both held to the trigger, and the sweep
+// goes on or gives way, whichever is cheaper; counts and residuals alone decide.
+// The main phase reads its certificate once in every kFinishPeriod iterations, a
+// whole cycle of the accelerations (the certificate falls right after the end of
+// each cycle, not evenly inside it), and predicts from its decay the iterations
+// left until it reaches the trigger. The solve leaves when they pass
+// kFinishMlsmrCost, about what MLSMR costs in iterations of the sweep. A sweep
+// that reaches its stop above the trigger goes on (hold) until the certificate is
+// there, or will be after the polish, for at most kFinishMlsmrCost more
+// iterations: then it stops, and the retry replaces it.
+// A long sweep is a slow one, whose error is many times its certificate. Hence
+// only a sweep whose stop comes within kFinishLongest iterations goes on; a later
+// stop stays the end of the sweep, and the retry has the last word, as without
+// this option.
+// The constants come from 69 weighted fits of 11 data sets (23dec2026): MLSMR cost
+// what 27 to 558 iterations cost, half of them between 59 and 120; any
+// kFinishMlsmrCost from 40 to 72 gives the same total time within 3 per cent, and
+// that total is 2 per cent above the best choice for every fit. In 2000 sweeps that
+// went on, most of them of designs made to be hard, the largest error of a
+// coefficient was 8e-12 for stops within 200 iterations and 8e-9 beyond them.
+// The certificate read here is the larger of two: abs_residual_rel and its count
+// by rows (AbsorptionResult::weighted_level_rel). Under the first alone, one weight
+// 2^20 times the others left standard errors 2e-6 away (24dec2026).
+//
+// A sweep that no retry follows (options.weighted_rows: a method asked by name,
+// partial_out, a tolerance above the default) has the same reading at its own stop.
+// Within kAloneSlow iterations it stops there, as ever, where the reading is within the
+// effective tolerance or in no column shows more than the certificate does. Otherwise
+// the light rows may not be solved yet, and it goes on until they are (hold_alone): with
+// one weight 2^12 times the others, such sweeps were refused or left standard errors up
+// to 7e-5 away.
+// A sweep that the iterations left cannot bring there stops at once, and is refused.
 constexpr double kEarlyRoutingTrigger = 1.0e-11;          // the retry's trigger
 constexpr double kEarlyRoutingMargin = 30.0;              // M
 constexpr bool kEarlyRoutingKappaEachCheckpoint = true;   // false: kappa read once
 constexpr int kEarlyRoutingMinRemaining = 4;              // m_min
 constexpr int kEarlyRoutingFirstCheckpoint = 8;
+constexpr int kFinishPeriod = 12;                         // three grand accelerations, one in 4 iterations
+constexpr int kFinishFirst = 13;                          // the first reading, one iteration after a cycle
+constexpr double kFinishMlsmrCost = 56.0;
+constexpr int kFinishLongest = 200;
+constexpr int kAloneSlow = 50;                            // hold_alone
+constexpr int kPolishSweeps = 6;                          // plain sweeps after the stop of a sweep loop
+constexpr double kPolishMargin = 1.5;                     // the decay slows down during the polish
+
+std::vector<double> level_row_factors(const double* rows, const double* masses, int levels) {
+    std::vector<double> factors(static_cast<std::size_t>(levels), 0.0);
+    for (int level = 0; level < levels; ++level) {
+        if (masses[level] > 0.0) factors[static_cast<std::size_t>(level)] = rows[level] / masses[level];
+    }
+    return factors;
+}
+
+// What turns the moment of each level into its weighted mean times its rows
+// (weighted_level_rel); 0 for a level without weight. `masses`: its sums of weights.
+std::vector<double> level_row_factors(const FeIndexer& idx, const double* masses, int n, int threads) {
+    const Eigen::VectorXd rows = compute_weight_sums(
+        idx, nullptr, true, n, std::min(std::max(1, threads), deterministic_scatter_chunk_count(n, idx.num_groups)));
+    return level_row_factors(rows.data(), masses, idx.num_groups);
+}
 
 class EarlyRouting {
 public:
@@ -7593,7 +7917,16 @@ public:
                  const double* weights,
                  const HdfeOptions& options,
                  int threads)
-        : active_(active && weights == nullptr && !indexers.empty() && y.size() > 0),
+        : active_((active || options.weighted_sweep_finish || options.weighted_rows || options.sweep_limit > 0) &&
+                  !indexers.empty() && y.size() > 0),
+          leaves_(active),
+          limit_(options.sweep_limit),
+          alone_(weights != nullptr && options.weighted_rows && !options.weighted_sweep_finish),
+          finishes_(alone_ || (weights != nullptr && options.weighted_sweep_finish)),
+          by_rows_(finishes_),
+          target_(0.95 * (alone_ ? std::min(options.tol, 1.0e-9)
+                                 : std::min(kEarlyRoutingTrigger, 8.0 * std::min(options.tol, 1.0e-9)))),
+          weights_(weights),
           y_(y),
           X_(X),
           indexers_(indexers),
@@ -7628,14 +7961,43 @@ public:
         }
     }
 
+    // The sums of weights of the groups of `dim`, which the sweeps hold.
+    void level_masses(std::size_t dim, const double* masses) {
+        if (active_ && by_rows_) {
+            masses_.resize(indexers_.size(), nullptr);
+            masses_[dim] = masses;
+        }
+    }
+
     // A new phase of a sweep loop, or a conjugate-gradient stage: only the
     // main phase (or the only one) and a stage entered at a direct gate
     // decide.
-    void phase(bool decides) {
-        deciding_ = active_ && decides;
+    // `ends`: the phase's own stop ends the solve (the main phase, and the first
+    // phase of a two-stage solve), so that hold() may put it off.
+    void phase(bool decides) { phase(decides, decides); }
+    void phase(bool decides, bool ends) {
+        deciding_ = active_ && (leaves_ || limit_ > 0) && decides;
+        holding_ = active_ && ends && finishes_;
         ring_.fill(std::numeric_limits<double>::quiet_NaN());
+        deadline_ = next_ = read_ = readings_ = 0;
+        read_certificate_ = 0.0;
+    }
+    // A conjugate-gradient stage in place of the sweeps: it keeps the rule of
+    // every other fit, as the constants of weighted_sweep_finish are a sweep's.
+    void conjugate_gradient() {
+        finishes_ = false;
+        phase(true);
     }
     bool deciding() const { return deciding_; }
+    bool holding() const { return holding_; }
+    int deadline() const { return deadline_; }
+
+    bool checks(int iter) const {
+        return finishes_
+            ? iter >= kFinishFirst && (iter - kFinishFirst) % kFinishPeriod == 0
+            : checkpoint(iter);
+    }
+    bool keeps(int iter) const { return finishes_ || records(iter); }
 
     static bool checkpoint(int iter) {
         return iter >= kEarlyRoutingFirstCheckpoint && (iter & (iter - 1)) == 0;
@@ -7649,12 +8011,24 @@ public:
     }
     void record(int iter, double r) { ring_[static_cast<std::size_t>(iter) & 15U] = r; }
 
-    // At checkpoint `iter`, after the stop test and outside any divergence
-    // state; `value(i, k)` reads the iterate (column k, k = 0 being y).
-    // True to leave.
+    // After the stop test of iteration `iter`; `value(i, k)` reads the iterate
+    // (column k, k = 0 being y). True to leave: past options.sweep_limit, or by
+    // the prediction at a checkpoint, outside any divergence state (`steady`).
+    template <class Value>
+    bool leave_now(int iter, double tol, bool steady, Value value) {
+        if (limit_ > 0 && iter > limit_) {
+            rule_ = 3;
+            prediction_ = certificate(value);
+            return true;
+        }
+        return leaves_ && steady && checks(iter) && decide(iter, tol, value);
+    }
+
+    // The prediction at checkpoint `iter`: true to leave.
     template <class Value>
     bool decide(int iter, double tol, Value value) {
-        const int window = iter == kEarlyRoutingFirstCheckpoint ? 4 : 8;
+        const int window = finishes_ ? std::min(kFinishPeriod, iter - 1)
+            : iter == kEarlyRoutingFirstCheckpoint ? 4 : 8;
         const double r = ring_[static_cast<std::size_t>(iter) & 15U];
         const double earlier = ring_[static_cast<std::size_t>(iter - window) & 15U];
         if (!(tol > 0.0) || !(r > tol) || !(earlier > 0.0) ||
@@ -7664,6 +8038,9 @@ public:
         const double q = std::pow(r / earlier, 1.0 / window);
         if (!(q > 0.0)) {
             return false;
+        }
+        if (finishes_) {
+            return cheaper_elsewhere(iter, r, q, tol, certificate(value));
         }
         const double remaining = q < 1.0 ? std::ceil(std::log(tol / r) / std::log(q))
                                          : std::numeric_limits<double>::infinity();
@@ -7687,9 +8064,83 @@ public:
         return true;
     }
 
+    // weighted_sweep_finish at the solve's own stop, outside any divergence state: true
+    // to go on. The solve stops when its certificate is at the trigger, or will be
+    // after the plain sweeps that follow the stop: `polish(decay)` counts them, and
+    // decay is what one of them does to the certificate, read from `before`, the
+    // iterate one plain sweep earlier (nullptr where every iteration is one). Else
+    // it goes on to where the decay so far reaches the trigger, and from there to
+    // the checks of the main phase (`cycles`). It never starts where the iterations
+    // left of `budget` could then be too few for the MLSMR that would replace it.
+    template <class Value, class Before, class Polish>
+    bool hold(int iter, int budget, bool cycles, Value value, Before before, Polish polish) {
+        if (deadline_ > 0 && iter < next_) {
+            return true;
+        }
+        if (alone_) {
+            return hold_alone(iter, budget, cycles, value);
+        }
+        if (deadline_ == 0 &&
+            (iter > kFinishLongest || budget - iter < 2 * static_cast<int>(kFinishMlsmrCost))) {
+            return false;
+        }
+        const double now = certificate(value);
+        if (!hdfe::detail::ieee_finite(now) || now <= target_) {
+            return false;
+        }
+        const bool own_stop = deadline_ == 0;
+        if (own_stop) {
+            deadline_ = iter + static_cast<int>(kFinishMlsmrCost);
+        }
+        const double since = read_ > 0 ? std::pow(now / read_certificate_, 1.0 / (iter - read_)) : 0.0;
+        double decay = since > 0.0 ? since : 1.0;
+        if constexpr (!std::is_same_v<Before, std::nullptr_t>) {
+            const double previous = certificate(before);
+            decay = previous > now ? now / previous : 1.0;
+        }
+        const int sweeps = polish(decay);
+        const double polished = decay < 1.0 ? now * std::pow(decay, sweeps) : now;
+        const bool enough = kPolishMargin * polished <= target_;
+        double needed = 1.0;
+        if (!enough) {
+            double q = since;
+            if (read_ == 0) {  // no earlier certificate: the decay of the steps
+                const int window = std::min(kFinishPeriod, iter - 1);
+                const double earlier = window > 0 ? ring_[static_cast<std::size_t>(iter - window) & 15U] : 0.0;
+                const double r = ring_[static_cast<std::size_t>(iter) & 15U];
+                q = earlier > 0.0 && r > 0.0 && hdfe::detail::ieee_finite(earlier) && hdfe::detail::ieee_finite(r)
+                        ? std::pow(r / earlier, 1.0 / window) : 0.0;
+            }
+            needed = q >= 1.0 ? 1.0e9
+                   : q > 0.0 ? std::max(1.0, std::ceil(std::log(target_ / now) / std::log(q))) : 1.0;
+        }
+        const bool stops = enough || needed > static_cast<double>(deadline_ - iter) ||
+            (limit_ > 0 && iter + needed > limit_);
+        if (!stops) {
+            next_ = iter + static_cast<int>(needed);
+            if (cycles) {
+                int check = iter + 1;
+                while (!checks(check)) ++check;
+                next_ = own_stop ? std::min(next_, check) : check;
+            }
+        }
+        if (early_routing_trace_enabled()) {
+            std::ostringstream line;
+            line << "xhdfe early_routing_trace event=hold iter=" << iter << " cert=" << now << " decay=" << decay
+                 << " sweeps=" << sweeps << " polished=" << polished << " needed=" << needed
+                 << " next=" << (stops ? 0 : next_) << '\n';
+            std::cerr << line.str();
+        }
+        if (!cycles || checks(iter)) {
+            read_ = iter;
+            read_certificate_ = now;
+        }
+        return !stops && next_ <= deadline_;
+    }
+
     // The accelerator hands its iterate to a conjugate-gradient stage.
     bool leave_at_handoff() {
-        if (!active_) {
+        if (!active_ || !leaves_) {
             return false;
         }
         rule_ = 2;
@@ -7697,19 +8148,101 @@ public:
     }
 
 private:
+    // hold() where no retry follows. A sweep that shrinks what is left by q leaves an error of its reading over 1 - q, so
+    // the readings after the first go down to (1 - q) times the tolerance, and to a tenth of it at least. The decay is the
+    // mean one since the solve's own stop: an accelerated sweep does not fall evenly. A stop after more than
+    // kAloneSlow iterations, whose decay is slow, waits for the second reading.
+    template <class Value>
+    bool hold_alone(int iter, int budget, bool cycles, Value value) {
+        const double now = certificate(value);
+        double target = target_, needed = 0.0;
+        if (deadline_ == 0) {
+            // The weights hide nothing: the stop, and the limit (8 times the tolerance), of a sweep without weights.
+            if (iter <= kAloneSlow && hidden_ <= target_ && now <= 8.0 * target_) return false;
+            deadline_ = budget;
+            read_ = iter;
+            read_certificate_ = now;
+        } else {
+            const double decay = now < read_certificate_ ? std::log(read_certificate_ / now) / (iter - read_) : 0.0;
+            target *= std::min(0.1, -std::expm1(-decay));
+            if (++readings_ >= 3) needed = decay > 0.0 ? std::log(now / target) / decay : 1.0e9;
+        }
+        if (!hdfe::detail::ieee_finite(now) || (now <= target && (readings_ > 0 || iter <= kAloneSlow))) {
+            return false;
+        }
+        next_ = iter + kFinishPeriod;
+        if (cycles) {
+            next_ = iter + 1;
+            while (!checks(next_)) ++next_;
+        }
+        const bool goes_on = next_ < budget && iter + needed <= budget;
+        if (early_routing_trace_enabled()) {
+            std::ostringstream line;
+            line << "xhdfe early_routing_trace event=hold_alone iter=" << iter << " cert=" << now << " target=" << target
+                 << " needed=" << needed << " next=" << (goes_on ? next_ : 0) << '\n';
+            std::cerr << line.str();
+        }
+        return goes_on;
+    }
+
+    // weighted_sweep_finish at a checkpoint: `now` is the certificate of the iterate, r
+    // its step and q the decay of the step per iteration, which stands for the
+    // certificate's until there is an earlier reading. The solve also leaves when it
+    // would reach the trigger only after kFinishLongest.
+    bool cheaper_elsewhere(int iter, double r, double q, double tol, double now) {
+        if (!hdfe::detail::ieee_finite(now)) {
+            return false;
+        }
+        if (read_ > 0) {
+            q = now < read_certificate_ ? std::pow(now / read_certificate_, 1.0 / (iter - read_)) : 1.0;
+        }
+        const double needed = now <= target_ ? 0.0
+            : q < 1.0 ? std::log(target_ / now) / std::log(q) : 1.0e9;
+        const bool leaves = needed > kFinishMlsmrCost ||
+            (needed > 0.0 && iter + needed > kFinishLongest);
+        if (early_routing_trace_enabled()) {
+            std::ostringstream line;
+            line << "xhdfe early_routing_trace event=finish iter=" << iter << " r=" << r << " q=" << q
+                 << " cert=" << now << " needed=" << needed << " leaves=" << (leaves ? 1 : 0) << '\n';
+            std::cerr << line.str();
+        }
+        read_ = iter;
+        read_certificate_ = now;
+        if (!leaves) {
+            return false;
+        }
+        rule_ = 1;
+        prediction_ = now / r * q * tol;
+        kappa_ = now / r;
+        rate_ = q;
+        return true;
+    }
+
     // abs_residual_rel of the iterate `value` reads, as
     // certify_absorption_result computes it on the ordinary route: max over
     // columns of ||D' v_col|| / (||D|| ||original col||), with the
-    // dominant-origin scale in reghdfe-comparable mode. Fixed logical chunks
-    // throughout, so the value does not depend on the team size.
+    // dominant-origin scale in reghdfe-comparable mode; with weighted_sweep_finish
+    // the larger of it and weighted_level_rel, as the retry reads them. Fixed logical
+    // chunks throughout, so the value does not depend on the team size. NaN, that is
+    // no decision, when there is no memory for its sums.
     template <class Value>
     double certificate(Value value) {
+        try {
+            return computed_certificate(value);
+        } catch (const std::bad_alloc&) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+    }
+
+    template <class Value>
+    double computed_certificate(Value value) {
         const int n = static_cast<int>(y_.size());
         const int lanes = 1 + static_cast<int>(X_.cols());
         if (original_norm_.empty()) {
             denominators(n, lanes);
         }
         std::vector<long double> residual(static_cast<std::size_t>(lanes), 0.0L);
+        std::vector<long double> by_rows(static_cast<std::size_t>(lanes), 0.0L);
         for (std::size_t dim = 0; dim < indexers_.size(); ++dim) {
             const FeIndexer& idx = indexers_[dim];
             const int groups = idx.num_groups;
@@ -7718,6 +8251,22 @@ private:
             }
             level_sums(n, groups, lanes, idx.group_ids.data(), group_ptr_[dim],
                        obs_index_[dim], value);
+            if (by_rows_) {
+                if (factors_[dim].empty()) {
+                    factors_[dim] = level_row_factors(idx, masses_.at(dim), n, threads_);
+                }
+                const double* factor = factors_[dim].data();
+                for (int k = 0; k < lanes; ++k) {
+                    by_rows[static_cast<std::size_t>(k)] += static_cast<long double>(
+                        deterministic_chunked_sum<int>(
+                            groups, threads_, [&](int group) {
+                                const double sum = factor[group] *
+                                    sums_[static_cast<std::size_t>(group) * static_cast<std::size_t>(lanes) +
+                                          static_cast<std::size_t>(k)];
+                                return sum * sum;
+                            }, options_.parallel_observer));
+                }
+            }
             for (int k = 0; k < lanes; ++k) {
                 residual[static_cast<std::size_t>(k)] += static_cast<long double>(
                     deterministic_chunked_sum<int>(
@@ -7730,20 +8279,31 @@ private:
             }
         }
         double worst = 0.0;
+        hidden_ = 0.0;
         for (int k = 0; k < lanes; ++k) {
             const double absolute = std::sqrt(static_cast<double>(
                 std::max(0.0L, residual[static_cast<std::size_t>(k)])));
             const double scale = operator_norm_ * original_norm_[static_cast<std::size_t>(k)];
-            if (scale > 0.0) {
-                worst = std::max(worst, absolute / scale);
-            } else if (absolute > 0.0) {
-                worst = std::numeric_limits<double>::max();
+            const double plain = scale > 0.0 ? absolute / scale
+                : absolute > 0.0 ? std::numeric_limits<double>::max() : 0.0;
+            worst = std::max(worst, plain);
+            const double column = original_norm_[static_cast<std::size_t>(k)];
+            if (by_rows_ && column > 0.0) {
+                const double left = std::sqrt(deterministic_chunked_sum<int>(n, threads_, [&](int row) {
+                    const double v = value(row, k);
+                    return v * v;
+                }, options_.parallel_observer));
+                const double rows = std::sqrt(static_cast<double>(by_rows[static_cast<std::size_t>(k)])) /
+                    (std::sqrt(static_cast<double>(indexers_.size()) * n) * rows_norm(column, left));
+                worst = std::max(worst, rows);
+                if (!(rows <= kAlikeWeightSpread * plain)) hidden_ = std::max(hidden_, rows);
             }
         }
         return worst;
     }
 
     void denominators(int n, int lanes) {
+        factors_.resize(indexers_.size());
         original_norm_.assign(static_cast<std::size_t>(lanes), 0.0);
         for (int k = 0; k < lanes; ++k) {
             const double* raw = k == 0 ? y_.data() : X_.col(k - 1).data();
@@ -7772,8 +8332,11 @@ private:
             original_norm_[static_cast<std::size_t>(k)] =
                 std::sqrt(static_cast<double>(std::max(0.0L, norm_sq)));
         }
-        // Unit weights: ||D||^2 = sum over dimensions of the row count.
-        operator_norm_ = std::sqrt(static_cast<double>(indexers_.size()) * static_cast<double>(n));
+        // ||D||^2: the sum over dimensions of the row count, or of the squared weights.
+        const double mass = weights_ == nullptr
+            ? static_cast<double>(n)
+            : deterministic_sumsq_raw(weights_, n, threads_, options_.parallel_observer);
+        operator_norm_ = std::sqrt(static_cast<double>(indexers_.size()) * mass);
     }
 
     // Level sums of one dimension for every column, each group reduced in a
@@ -7796,8 +8359,9 @@ private:
                 const int end = group_ptr[group + 1];
                 for (int position = group_ptr[group]; position < end; ++position) {
                     const int row = obs_index != nullptr ? obs_index[position] : position;
+                    const double w = weights_ != nullptr ? weights_[row] : 1.0;
                     for (int k = 0; k < lanes; ++k) {
-                        total[k] += value(row, k);
+                        total[k] += w * value(row, k);
                     }
                 }
             }
@@ -7813,8 +8377,9 @@ private:
             const int end = deterministic_chunk_end(n, chunk, chunks);
             for (int row = deterministic_chunk_begin(n, chunk, chunks); row < end; ++row) {
                 double* total = mine + static_cast<std::size_t>(group_ids[row]) * width;
+                const double w = weights_ != nullptr ? weights_[row] : 1.0;
                 for (int k = 0; k < lanes; ++k) {
-                    total[k] += value(row, k);
+                    total[k] += w * value(row, k);
                 }
             }
         }
@@ -7834,8 +8399,27 @@ private:
     }
 
     bool active_ = false;
+    bool leaves_ = false;
+    int limit_ = 0;
+    bool alone_ = false;             // options.weighted_rows without a retry to follow
+    bool finishes_ = false;
+    bool by_rows_ = false;           // the certificate is also counted by rows (weighted_level_rel)
+    std::vector<const double*> masses_;
+    std::vector<std::vector<double>> factors_;
+    // hold(): the trigger, or the limit of the certificate where that is lower;
+    // 5 % less, as the certificate computed after the solve differs in rounding.
+    double target_ = 0.0;
     bool deciding_ = false;
+    bool holding_ = false;
+    int deadline_ = 0;               // hold(): the last iteration it may ask for
+    int next_ = 0;                   // hold(): the next iteration it reads
+    int read_ = 0;                   // weighted_sweep_finish: the last reading of the certificate; hold_alone: the first
+    double read_certificate_ = 0.0;
+    int readings_ = 0;               // hold_alone: those after the first
+    double hidden_ = 0.0;            // of the last reading: the count by rows, where it is above kAlikeWeightSpread times
+                                     // the certificate of the column
     // The absorber's own parameters (the original inputs), valid for the solve.
+    const double* weights_ = nullptr;
     const Eigen::Ref<const Eigen::VectorXd>& y_;
     const Eigen::Ref<const Eigen::MatrixXd>& X_;
     const std::vector<FeIndexer>& indexers_;
@@ -8262,9 +8846,53 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
         if (use_csr[dim]) {
             early.group_order(dim, csr[dim].group_ptr.data(), csr[dim].obs_index.data());
         }
+        early.level_masses(dim, workspaces[dim].weight_sums_const.data());
     }
-    // Marks the result of a solve that leaves early; the caller returns it.
+    // For early.hold: the plain sweeps that the polish at the end will run after a
+    // stop here, when each one multiplies the group means by `decay`.
+    const auto polish_ahead = [&](double decay) {
+        double largest = 0.0;
+        for (const auto& workspace : workspaces) {
+            largest = std::max(largest, max_abs_means(workspace));
+        }
+        int sweeps = 0;
+        for (const double tol = limited_polish_tolerance(options); sweeps < kPolishSweeps && largest > tol;
+             largest *= decay) {
+            ++sweeps;
+        }
+        return sweeps;
+    };
+    auto publish_capture = [&]() {
+        result.fe_group_ids.resize(indexers.size());
+        for (std::size_t dim = 0; dim < indexers.size(); ++dim) {
+            result.fe_group_ids[dim] = indexers[dim].group_ids;
+        }
+        result.fe_weight_sums.resize(indexers.size());
+        for (std::size_t dim = 0; dim < indexers.size(); ++dim) {
+            result.fe_weight_sums[dim] = workspaces[dim].weight_sums_const;
+        }
+        result.sweep_order_used.clear();
+        result.sweep_order_used.reserve(sweep_order.size());
+        for (const std::size_t dim : sweep_order) {
+            result.sweep_order_used.push_back(static_cast<int>(dim));
+        }
+        if (store_alphas && alpha_result.enabled) {
+            result.fe_alpha_y = alpha_result.y;
+            result.fe_alpha_X = alpha_result.X;
+            result.fe_means.clear();
+        } else {
+            result.fe_means.resize(indexers.size());
+            for (std::size_t dim = 0; dim < indexers.size(); ++dim) {
+                result.fe_means[dim] = workspaces[dim].y_sums;
+            }
+        }
+    };
+    // Marks the result of a solve that leaves early; the caller returns it. One
+    // that captured the effects hands them over: their recovery starts there.
     auto mark_left = [&](int iterations) {
+        if (options.retain_fixed_effects) {
+            publish_capture();
+        }
         result.iterations = iterations;
         result.converged = false;
         result.precision_certified = false;
@@ -8801,9 +9429,8 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                         if (EarlyRouting::records(it)) {
                             early.record(it, std::sqrt(stats.d1sq) / std::max(1.0, prev_norm));
                         }
-                        if (EarlyRouting::checkpoint(it) && !accel_suspended &&
-                            accel_restart_count == 0 &&
-                            early.decide(it, honest_tol, [&](int i, int k) {
+                        if (early.leave_now(it, honest_tol, !accel_suspended && accel_restart_count == 0,
+                                            [&](int i, int k) {
                                 return gx[static_cast<Eigen::Index>(i) * Sp + k];
                             })) {
                             packed_early_left = true;
@@ -9224,8 +9851,7 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                         if (EarlyRouting::records(iter)) {
                             early.record(iter, update_error);
                         }
-                        if (EarlyRouting::checkpoint(iter) &&
-                            early.decide(iter, options.tol, [&](int i, int k) {
+                        if (early.leave_now(iter, options.tol, true, [&](int i, int k) {
                                 return cur[static_cast<Eigen::Index>(i) * Sp + k];
                             })) {
                             packed_early_left = true;
@@ -9567,6 +10193,7 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
         early.phase(true);
         const bool tracing = trace.on();
         const bool deciding = early.deciding();
+        const bool holding = early.holding();
         for (int iter = 0; iter < accel_iter_budget; ++iter) {
             const bool do_check =
                 (check_interval == 1 || iter < check_interval || iter % check_interval == 0);
@@ -9592,8 +10219,20 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                             });
             }
 
-            if (honest_mode &&
-                std::sqrt(stats.d1sq) <= honest_tol * std::max(1.0, prev_norm)) {
+            if (holding) {
+                early.record(iter + 1, std::sqrt(stats.d1sq) / std::max(1.0, prev_norm));
+            }
+            bool stops = honest_mode &&
+                std::sqrt(stats.d1sq) <= honest_tol * std::max(1.0, prev_norm);
+            if (stops && holding && !accel_suspended && iter + 1 < accel_iter_budget &&
+                early.hold(iter + 1, accel_iter_budget, true, [&](int i, int k) {
+                    return k == 0 ? y_ggx[i] : X_ggx(i, k - 1);
+                }, [&](int i, int k) {
+                    return k == 0 ? y_gx[i] : X_gx(i, k - 1);
+                }, polish_ahead)) {
+                stops = false;
+            }
+            if (stops) {
                 result.y_tilde = std::move(y_ggx);
                 result.X_tilde = std::move(X_ggx);
                 if (store_alphas) {
@@ -9627,14 +10266,16 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
             // sweep, never while the safeguard acts.
             if (deciding) {
                 const int it = iter + 1;
-                if (EarlyRouting::records(it)) {
+                if (early.keeps(it)) {
                     early.record(it, std::sqrt(stats.d1sq) / std::max(1.0, prev_norm));
                 }
-                if (EarlyRouting::checkpoint(it) && !accel_suspended &&
-                    accel_restart_count == 0 &&
-                    early.decide(it, honest_tol, [&](int i, int k) {
+                if (early.leave_now(it, honest_tol, !accel_suspended && accel_restart_count == 0,
+                                    [&](int i, int k) {
                         return k == 0 ? y_gx[i] : X_gx(i, k - 1);
                     })) {
+                    if (store_alphas) {
+                        copy_alpha(alpha_result, alpha_gx);
+                    }
                     mark_left(it);
                     return result;
                 }
@@ -9772,7 +10413,9 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
         } else if (!enable_two_stage && !use_pathlike_cg) {
         trace.route("column_plain");
         trace.phase("main", 0);
+        early.phase(false, true);
         const bool tracing = trace.on();  // read once, before the loop
+        const bool holding = early.holding();
 	        double prev_norm = combined_norm(result.y_tilde, result.X_tilde);
 	        const int check_interval = std::max(1, options.convergence_check_interval);
 	        int last_check_iter = -1;
@@ -9829,14 +10472,28 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                                     return k == 0 ? result.y_tilde[i] : result.X_tilde(i, k - 1);
                                 });
                 }
-                if (step > 0 &&
-                    (rel_change / static_cast<double>(step)) < convergence_tol) {
+                bool stops = step > 0 &&
+                    (rel_change / static_cast<double>(step)) < convergence_tol;
+                if (stops && holding && iter + 1 < options.max_iter &&
+                    early.hold(iter + 1, options.max_iter, false, [&](int i, int k) {
+                        return k == 0 ? result.y_tilde[i] : result.X_tilde(i, k - 1);
+                    }, nullptr, polish_ahead)) {
+                    stops = false;
+                }
+                if (stops) {
                     result.iterations = iter + 1;
                     converged = true;
                     trace.stop(iter + 1, "change", [&](int i, int k) {
                         return k == 0 ? result.y_tilde[i] : result.X_tilde(i, k - 1);
                     });
                     break;
+                }
+                // The prediction reads the steps of the accelerated loops; here only options.sweep_limit acts.
+                if (early.leave_now(iter + 1, options.tol, false, [&](int i, int k) {
+                        return k == 0 ? result.y_tilde[i] : result.X_tilde(i, k - 1);
+                    })) {
+                    mark_left(iter + 1);
+                    return result;
                 }
             }
         }
@@ -9895,7 +10552,7 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
         if (use_pathlike_cg) {
             trace.route("column_pathlike_cg");
             trace.phase("cg", 0);
-            early.phase(true);
+            early.conjugate_gradient();
             const std::vector<std::size_t> cg_order{0, 1};
             use_symmetric = true;
             auto projection_sweep = [&](const Eigen::VectorXd& y_src,
@@ -10216,8 +10873,7 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                     if (EarlyRouting::records(iter)) {
                         early.record(iter, update_error);
                     }
-                    if (EarlyRouting::checkpoint(iter) &&
-                        early.decide(iter, options.tol, [&](int i, int k) {
+                    if (early.leave_now(iter, options.tol, true, [&](int i, int k) {
                             return k == 0 ? result.y_tilde[i] : result.X_tilde(i, k - 1);
                         })) {
                         mark_left(iter);
@@ -10296,8 +10952,10 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
             Eigen::MatrixXd X_gx = result.X_tilde;
             Eigen::MatrixXd X_ggx = X_gx;
 
+            // `budget`: what the phase may use when its stop is put off (early.hold).
             auto run_accel_phase = [&](const std::vector<std::size_t>& order,
                                        int max_iter,
+                                       int budget,
                                        int& iter_used,
                                        FeAlphaState* alpha_state) -> bool {
                 iter_used = 0;
@@ -10346,6 +11004,7 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                 // routing runs only when they are on.
                 const bool tracing = trace.on();
                 const bool deciding = early.deciding();
+                const bool holding = early.holding();
                 for (int iter = 0; iter < max_iter; ++iter) {
                     const bool do_check =
                         (check_interval == 1 || iter < check_interval || iter % check_interval == 0);
@@ -10372,9 +11031,22 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                                     });
                     }
 
-                    if (honest_mode &&
+                    if (holding) {
+                        early.record(iter + 1, std::sqrt(stats.d1sq) / std::max(1.0, prev_norm));
+                    }
+                    bool stops = honest_mode &&
                         std::sqrt(stats.d1sq) <=
-                            honest_tol * std::max(1.0, prev_norm)) {
+                            honest_tol * std::max(1.0, prev_norm);
+                    if (stops && holding && !accel_suspended && iter + 1 < budget &&
+                        early.hold(iter + 1, budget, true, [&](int i, int k) {
+                            return k == 0 ? y_ggx[i] : X_ggx(i, k - 1);
+                        }, [&](int i, int k) {
+                            return k == 0 ? y_gx[i] : X_gx(i, k - 1);
+                        }, polish_ahead)) {
+                        stops = false;
+                        max_iter = std::max(max_iter, std::min(budget, early.deadline()));
+                    }
+                    if (stops) {
                         result.y_tilde = y_ggx;
                         if (X_ggx.size() > 0) {
                             result.X_tilde = X_ggx;
@@ -10406,13 +11078,15 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                     // accelerated sweep, never while the safeguard acts.
                     if (deciding) {
                         const int it = iter + 1;
-                        if (EarlyRouting::records(it)) {
+                        if (early.keeps(it)) {
                             early.record(it, std::sqrt(stats.d1sq) / std::max(1.0, prev_norm));
                         }
-                        if (EarlyRouting::checkpoint(it) && !accel_suspended &&
-                            early.decide(it, honest_tol, [&](int i, int k) {
+                        if (early.leave_now(it, honest_tol, !accel_suspended, [&](int i, int k) {
                                 return k == 0 ? y_gx[i] : X_gx(i, k - 1);
                             })) {
+                            if (track_alpha) {
+                                copy_alpha(*alpha_state, alpha_gx);
+                            }
                             two_stage_early_left = true;
                             iter_used = it;
                             return false;
@@ -10565,10 +11239,10 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
             if (iter_warmup > 0 && remaining > 0) {
                 int phase_iters = 0;
                 trace.phase("warmup", total_iters);
-                early.phase(false);
+                early.phase(false, true);
                 converged =
-                    run_accel_phase(sweep_order, std::min(iter_warmup, remaining), phase_iters,
-                                    alpha_state);
+                    run_accel_phase(sweep_order, std::min(iter_warmup, remaining), remaining,
+                                    phase_iters, alpha_state);
                 total_iters += phase_iters;
                 remaining -= phase_iters;
             }
@@ -10576,8 +11250,8 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                 int phase_iters = 0;
                 trace.phase("two_fe", total_iters);
                 early.phase(false);
-                run_accel_phase(two_fe_order, std::min(iter_two_fe, remaining), phase_iters,
-                                alpha_state);
+                run_accel_phase(two_fe_order, std::min(iter_two_fe, remaining), remaining,
+                                phase_iters, alpha_state);
                 total_iters += phase_iters;
                 remaining -= phase_iters;
             }
@@ -10585,7 +11259,7 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
                 int phase_iters = 0;
                 trace.phase("main", total_iters);
                 early.phase(true);
-                converged = run_accel_phase(sweep_order, remaining, phase_iters, alpha_state);
+                converged = run_accel_phase(sweep_order, remaining, remaining, phase_iters, alpha_state);
                 total_iters += phase_iters;
                 remaining -= phase_iters;
                 if (two_stage_early_left) {
@@ -10706,7 +11380,6 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
 
     const auto polish_t0 = std::chrono::steady_clock::now();
     if (result.converged && !sweep_order.empty()) {
-        constexpr int kPolishSweeps = 6;
         const bool strict_tolerance = strict_residual_tolerance_mode(options);
         const int max_polish_sweeps =
             strict_tolerance ? std::max(0, options.max_iter - result.iterations)
@@ -10787,29 +11460,7 @@ AbsorptionResult absorb_fixed_effects(const Eigen::Ref<const Eigen::VectorXd>& y
               });
 
     if (options.retain_fixed_effects) {
-        result.fe_group_ids.resize(indexers.size());
-        for (std::size_t dim = 0; dim < indexers.size(); ++dim) {
-            result.fe_group_ids[dim] = indexers[dim].group_ids;
-        }
-        result.fe_weight_sums.resize(indexers.size());
-        for (std::size_t dim = 0; dim < indexers.size(); ++dim) {
-            result.fe_weight_sums[dim] = workspaces[dim].weight_sums_const;
-        }
-        result.sweep_order_used.clear();
-        result.sweep_order_used.reserve(sweep_order.size());
-        for (const std::size_t dim : sweep_order) {
-            result.sweep_order_used.push_back(static_cast<int>(dim));
-        }
-        if (store_alphas && alpha_result.enabled) {
-            result.fe_alpha_y = alpha_result.y;
-            result.fe_alpha_X = alpha_result.X;
-            result.fe_means.clear();
-        } else {
-            result.fe_means.resize(indexers.size());
-            for (std::size_t dim = 0; dim < indexers.size(); ++dim) {
-                result.fe_means[dim] = workspaces[dim].y_sums;
-            }
-        }
+        publish_capture();
     }
 
     cpu_profile_log_elapsed("abs_total", absorb_total_t0);
@@ -10846,6 +11497,18 @@ static bool cuda_slope_cg_accept_on(const HdfeOptions& options) {
     return on;
 }
 
+// A slow first solve with heterogeneous slopes on CUDA. The sweeps stop by the size of their step and the certificate
+// measures orthogonality to the effects; neither measures the error left in the directions in which the effects are
+// nearly collinear with each other. After hundreds of sweeps, ended by their own stop or handed to the block CG at
+// their iteration cap (cg_iter_cap, 1,000), such a solve could meet every target with relative errors of 2e-7 in the
+// clustered standard errors (29dec2026: about 3 fits in 100 of a panel of 260,262 rows). Past kSlowSweepIterations it
+// now gets the refinement of a first solve that misses the slope-block target. XHDFE_CUDA_SLOPE_SLOW_REFINE=0
+// publishes it, as 2.45.2 did.
+static bool cuda_slope_slow_refine_on() {
+    const auto request = runtime_cached([] { return opt::leading_zero_switch("XHDFE_CUDA_SLOPE_SLOW_REFINE"); });
+    return opt::env_tuning("XHDFE_CUDA_SLOPE_SLOW_REFINE", request.value, request.source);
+}
+
 static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
     const Eigen::Ref<const Eigen::VectorXd>& y,
     const Eigen::Ref<const Eigen::MatrixXd>& X,
@@ -10856,6 +11519,7 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
     const std::vector<HeterogeneousSlopeTerm>& slopes,
     const AbsorptionResult* cpu_seed) {
     ScopedAuditEnvironment audit_environment;
+    const bool profile_mixed = cpu_profile_enabled();
     // slopesolver(auto): the fit's hand-over, set by the regressor around its primary absorption; each call of this
     // absorber is one phase of the fit (the primary solve, then each refinement stage).
     SlopeAutoHandover* const slope_auto = slope_auto_handover_current();
@@ -10879,9 +11543,12 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
         return result;
     }
 
+    const auto copy_start = profile_mixed ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
     AbsorptionResult result;
     result.y_tilde = y;
     result.X_tilde = X;
+    if (profile_mixed) cpu_profile_log_elapsed("mixed_input_copy", copy_start);
 
     // Phase 5a: the indexers on the team, as at the sibling site of the MAP route
     // (team of min(num_threads, max threads) when a count is given, from 4194304
@@ -10929,6 +11596,8 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
                   << " team=" << indexer_threads << " ms=" << elapsed.count() << '\n';
     }
 
+    const auto setup_start = profile_mixed ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
     const std::vector<const HeterogeneousSlopeTerm*> slope_lookup =
         build_slope_lookup(slopes, indexers.size(), n);
 
@@ -11090,6 +11759,7 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
             result.gpu_attempted = true;
             result.gpu_absorption_converged = ok && gpu_result.converged;
             result.gpu_absorption_iterations = gpu_result.iterations;
+            result.cuda_out_of_memory = !ok && gpu_result.cuda_out_of_memory;
             result.converged = false;
             return result;
         }
@@ -11129,64 +11799,152 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
         }
     }
 
-    // Fuse slope dims that share one FE (identical group ids) into a single
-    // joint per-group projection (CPU sweeps only; the GPU path above keeps
-    // its per-term kernels and has already returned when it converged).
+    // Fuse the dims that share one FE (identical group ids) into a single
+    // joint per-group projection: its slopes, and the intercept of its plain
+    // dims (CPU sweeps only; the GPU path above keeps its per-term kernels and
+    // has already returned when it converged). A lone slope with a plain dim
+    // takes the projection of g##c.x.
     std::vector<int> fused_unit_of(indexers.size(), -1);
     std::vector<FusedSlopeWorkspace> fused_units;
+    std::vector<std::size_t> swept_as(indexers.size());  // the dim whose projection covers this one
+    std::iota(swept_as.begin(), swept_as.end(), std::size_t{0});
+    std::size_t joint_projections = 0;
     if (mixed_fuse_slopes_enabled()) {
         for (std::size_t d1 = 0; d1 < indexers.size(); ++d1) {
             if (!is_slope[d1] || fused_unit_of[d1] >= 0) {
                 continue;
             }
             std::vector<std::size_t> members{d1};
-            for (std::size_t d2 = d1 + 1; d2 < indexers.size(); ++d2) {
-                if (!is_slope[d2] || fused_unit_of[d2] >= 0) {
+            std::vector<std::size_t> plain;
+            for (std::size_t d2 = 0; d2 < indexers.size(); ++d2) {
+                if (swept_as[d2] != d2 || (is_slope[d2] && (d2 <= d1 || fused_unit_of[d2] >= 0))) {
                     continue;
                 }
                 if (indexers[d2].num_groups == indexers[d1].num_groups &&
                     indexers[d2].group_ids == indexers[d1].group_ids) {
-                    members.push_back(d2);
+                    (is_slope[d2] ? members : plain).push_back(d2);
                 }
             }
-            const int fused_basis =
-                static_cast<int>(members.size()) +
-                (std::any_of(members.begin(), members.end(),
-                             [&](std::size_t d) {
-                                 return slope_lookup[d]->include_intercept;
-                             })
-                     ? 1
-                     : 0);
-            if (members.size() < 2 || fused_basis > 8) {
+            if (members.size() < 2 && plain.empty()) {
                 continue;
             }
-            const int unit = static_cast<int>(fused_units.size());
-            for (const std::size_t d : members) {
-                fused_unit_of[d] = unit;
+            const bool intercept =
+                !plain.empty() || std::any_of(members.begin(), members.end(), [&](std::size_t d) {
+                    return slope_lookup[d]->include_intercept;
+                });
+            // Up to eight columns the joint projection is always formed. Above, its factors and
+            // coefficients, per column, may take at most four times the room of the rows.
+            const double basis = static_cast<double>(members.size() + (intercept ? 1 : 0));
+            if (basis > 8.0 &&
+                indexers[d1].num_groups * ((basis + 1.0) / 2.0 + num_cols + 1.0) > 4.0 * n) {
+                continue;
             }
-            fused_units.push_back(prepare_fused_slope_workspace(
-                members, slope_lookup, slope_workspaces[d1].csr,
-                indexers[d1].num_groups, weight_ptr, unit_weights, num_cols,
-                threads_by_dim[d1]));
+            // The factors and coefficients are indexed by int, up to basis * (basis + 1) before the
+            // division by two: from 46341 columns on, these terms keep their own sweeps.
+            if (basis * std::max(basis + 1.0, num_cols + 1.0) > std::numeric_limits<int>::max()) {
+                continue;
+            }
+            if (members.size() > 1) {
+                for (const std::size_t d : members) {
+                    fused_unit_of[d] = static_cast<int>(fused_units.size());
+                }
+                fused_units.push_back(prepare_fused_slope_workspace(
+                    members, slope_lookup, !plain.empty(), slope_workspaces[d1].csr,
+                    indexers[d1].num_groups, weight_ptr, unit_weights, num_cols,
+                    threads_by_dim[d1]));
+            } else {
+                slope_workspaces[d1].include_intercept = true;
+            }
+            for (const std::size_t d : members) swept_as[d] = d1;
+            for (const std::size_t d : plain) swept_as[d] = d1;
+            ++joint_projections;
         }
     }
-    // The fused unit is applied at its first position in the sweep order;
-    // remaining member positions are skipped.
-    std::vector<uint8_t> sweep_skip(indexers.size(), 0);
-    if (!fused_units.empty()) {
-        opt::start(OptFeature::SlopeFuse);
-        opt::accept(OptFeature::SlopeFuse, fused_units.size());
-        std::vector<uint8_t> unit_seen(fused_units.size(), 0);
-        for (const std::size_t dim : sweep_order) {
-            const int fu = fused_unit_of[dim];
-            if (fu < 0) {
-                continue;
-            }
-            if (unit_seen[static_cast<std::size_t>(fu)]) {
-                sweep_skip[dim] = 1;
+    // A slope without the effect of its own identifier, beside another effect, as in absorb(g#c.x h). When x has a large
+    // mean the two spaces nearly share the constant, and the sweeps converge along it in thousands of iterations, or not
+    // at all. The other effect contains the constant, so the projection of the slope can take it as well: neither the sum
+    // of the two spaces nor the fit changes. What the slope leaves of the constant is orthogonal to the slope.
+    const auto contains_constant = [&](std::size_t dim) {
+        const int unit = fused_unit_of[dim];
+        return !is_slope[dim] || (unit >= 0 ? fused_units[static_cast<std::size_t>(unit)].include_intercept
+                                            : slope_workspaces[dim].include_intercept);
+    };
+    std::vector<Eigen::VectorXd> constant_left(indexers.size());
+    std::vector<double> constant_left_sq(indexers.size(), 0.0);
+    for (std::size_t dim = 0; dim < indexers.size(); ++dim) {
+        if (swept_as[dim] != dim || contains_constant(dim)) continue;
+        bool own_effect = false;
+        bool other_effect = false;
+        for (std::size_t other = 0; other < indexers.size(); ++other) {
+            if (!contains_constant(swept_as[other])) continue;
+            const bool same_identifier = indexers[other].num_groups == indexers[dim].num_groups &&
+                                         indexers[other].group_ids == indexers[dim].group_ids;
+            (same_identifier ? own_effect : other_effect) = true;
+        }
+        if (own_effect || !other_effect) continue;
+        Eigen::VectorXd left = Eigen::VectorXd::Ones(n);
+        Eigen::MatrixXd none(n, 0);
+        for (int pass = 0; pass < 2; ++pass) {  // the second one removes the rounding of the first
+            const int unit = fused_unit_of[dim];
+            if (unit >= 0) {
+                fused_slope_project_inplace(left, none, fused_units[static_cast<std::size_t>(unit)], weight_ptr,
+                                            unit_weights, threads_by_dim[dim], true, nullptr, options.parallel_observer);
             } else {
-                unit_seen[static_cast<std::size_t>(fu)] = 1;
+                slope_project_inplace(left, none, *slope_lookup[dim], slope_workspaces[dim], weight_ptr, unit_weights,
+                                      threads_by_dim[dim], true, nullptr, options.parallel_observer);
             }
+        }
+        const auto weighted_sum = [&](const auto& term) {
+            return deterministic_chunked_sum<int>(n, threads, [&](int i) {
+                return unit_weights ? term(i) : weight_ptr[i] * term(i);
+            }, options.parallel_observer);
+        };
+        const double left_sq = weighted_sum([&](int i) { return left[i] * left[i]; });
+        // Only when the slope takes most of the constant: beside a centred x there is nothing to gain. A slope that is
+        // constant within each group leaves only rounding.
+        constexpr double kRounding = 64.0 * std::numeric_limits<double>::epsilon();
+        const double constant_sq = weighted_sum([](int) { return 1.0; });
+        if (!(left_sq < 0.5 * constant_sq && left_sq > kRounding * kRounding * constant_sq)) continue;
+        constant_left[dim] = std::move(left);
+        constant_left_sq[dim] = left_sq;
+    }
+    const auto take_constant = [&](Eigen::VectorXd& y_in, Eigen::MatrixXd& X_in, std::size_t dim, double* out_sumsq) {
+        const double* left = constant_left[dim].data();
+        const int team = std::max(1, threads_by_dim[dim]);
+        double total = 0.0;
+        for (int column = -1; column < num_cols; ++column) {
+            double* values = column < 0 ? y_in.data() : X_in.col(column).data();
+            const double along = deterministic_chunked_sum<int>(n, team, [&](int i) {
+                return (unit_weights ? left[i] : weight_ptr[i] * left[i]) * values[i];
+            }, options.parallel_observer) / constant_left_sq[dim];
+            ParallelWorkObserver* observer = observer_if_needed(options.parallel_observer, team, n);
+            if (observer) observer->begin_region(team);
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel num_threads(team)
+#endif
+            {
+                if (observer) observer->observe_work();
+#ifdef HDFE_USE_OPENMP
+#pragma omp for schedule(static)
+#endif
+                for (int i = 0; i < n; ++i) values[i] -= along * left[i];
+            }
+            if (observer) observer->end_region();
+            if (out_sumsq) total += deterministic_sumsq_raw(values, n, team, options.parallel_observer);
+        }
+        if (out_sumsq) *out_sumsq = total;
+    };
+    // A joint projection is applied at its first position in the sweep order;
+    // the positions of its other dims are skipped.
+    std::vector<uint8_t> sweep_skip(indexers.size(), 0);
+    if (joint_projections > 0) {
+        opt::start(OptFeature::SlopeFuse);
+        opt::accept(OptFeature::SlopeFuse, joint_projections);
+        std::vector<uint8_t> swept(indexers.size(), 0);
+        for (const std::size_t dim : sweep_order) {
+            uint8_t& seen = swept[swept_as[dim]];
+            sweep_skip[dim] = seen;
+            seen = 1;
         }
     }
     std::size_t sweep_first_applied = 0;
@@ -11206,21 +11964,25 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
 
     auto apply_dim = [&](Eigen::VectorXd& y_in,
                          Eigen::MatrixXd& X_in,
-                         std::size_t dim,
+                         std::size_t swept_dim,
                          double* out_sumsq) {
+        const std::size_t dim = swept_as[swept_dim];
         if (is_slope[dim]) {
             const int fu = fused_unit_of[dim];
+            const bool with_constant = constant_left_sq[dim] > 0.0;
+            double* slope_sumsq = with_constant ? nullptr : out_sumsq;
             if (fu >= 0) {
                 fused_slope_project_inplace(y_in, X_in,
                                             fused_units[static_cast<std::size_t>(fu)],
                                             weight_ptr, unit_weights,
-                                            threads_by_dim[dim], true, out_sumsq,
+                                            threads_by_dim[dim], true, slope_sumsq,
                                             options.parallel_observer);
-                return;
+            } else {
+                slope_project_inplace(y_in, X_in, *slope_lookup[dim], slope_workspaces[dim],
+                                      weight_ptr, unit_weights, threads_by_dim[dim], true,
+                                      slope_sumsq, options.parallel_observer);
             }
-            slope_project_inplace(y_in, X_in, *slope_lookup[dim], slope_workspaces[dim],
-                                  weight_ptr, unit_weights, threads_by_dim[dim], true,
-                                  out_sumsq, options.parallel_observer);
+            if (with_constant) take_constant(y_in, X_in, dim, out_sumsq);
         } else if (plain_use_csr[dim]) {
             demean_inplace_csr(y_in, X_in, plain_csr[dim], workspaces[dim], weight_ptr,
                                unit_weights, threads_by_dim[dim], true, out_sumsq, 1.0,
@@ -11270,6 +12032,9 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
                                   needs_reghdfe_update_check(resolved_mixed_convergence_criterion(options)));
     int slope_auto_iterations = 0;
 
+    if (profile_mixed) cpu_profile_log_elapsed("mixed_setup", setup_start);
+    const auto sweeps_start = profile_mixed ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
     bool converged = false;
     if (use_accel) {
         double prev_norm = use_cpu_seed ? original_initial_norm
@@ -11514,6 +12279,14 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
         }
     }
 
+    // The hand-over is synchronous inside the sweep loop. A rejected network
+    // attempt also belongs to this envelope, even if the sweeps continue.
+    if (profile_mixed) {
+        const bool network_attempted = slope_auto && slope_auto->fired &&
+                                       slope_auto->fire_phase == slope_auto->phases;
+        cpu_profile_log_elapsed(network_attempted ? "mixed_sweeps_including_network" : "mixed_sweeps",
+                                sweeps_start);
+    }
     if (slope_auto_iterations > 0) {
         // The network's result was accepted: the regressor publishes it and discards this iterate, which is left
         // unconverged and uncertified.
@@ -11535,13 +12308,52 @@ static AbsorptionResult absorb_fixed_effects_v6_mixed_impl(
     }
 
     if (result.converged && !sweep_order.empty()) {
+        const auto polish_start = profile_mixed ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
         constexpr int kPolishSweeps = 3;
         for (int polish = 0; polish < kPolishSweeps; ++polish) {
             run_sweep(result.y_tilde, result.X_tilde, nullptr);
         }
+        if (profile_mixed) cpu_profile_log_elapsed("mixed_polish", polish_start);
     }
 
     if (options.retain_fixed_effects) {
+        // The recovery also needs these decisions for separate and pure slopes.
+        if (joint_projections > 0) {
+            result.savefe_skipped_rows.resize(indexers.size());
+            for (std::size_t dim = 0; dim < indexers.size(); ++dim) {
+                // A lone slope with the intercept of a plain effect: the levels where it is constant.
+                const HeteroSlopeWorkspace& ws = slope_workspaces[dim];
+                if (!is_slope[dim] || fused_unit_of[dim] >= 0 || !ws.include_intercept ||
+                    slope_lookup[dim]->include_intercept) {
+                    continue;
+                }
+                for (int g = 0; g < ws.num_groups(); ++g) {
+                    double sw = 0.0;
+                    for (int p = ws.csr.group_ptr[g]; p < ws.csr.group_ptr[g + 1]; ++p) {
+                        sw += unit_weights ? 1.0 : weight_ptr[ws.csr.obs_index[p]];
+                    }
+                    const double scale = sw * ws.sum_zz[g];
+                    if (sw > 0.0 && (!ieee_finite(scale) || !ieee_finite(ws.sum_z[g] * ws.sum_z[g])))
+                        throw N1Failure("savefe: non-finite second moment for a shared intercept");
+                    if (sw > 0.0 && !(scale - ws.sum_z[g] * ws.sum_z[g] > 1e-12 * scale)) {
+                        result.savefe_skipped_rows[dim].push_back(ws.csr.obs_index[ws.csr.group_ptr[g]]);
+                    }
+                }
+            }
+            for (const auto& unit : fused_units) {
+                for (std::size_t j = 0; j < unit.member_dims.size(); ++j) {
+                    auto& skip = result.savefe_skipped_rows[unit.member_dims[j]];
+                    for (int g = 0; g < unit.num_groups; ++g) {
+                        // Dense IDs can have holes, e.g. after pruning a singleton.
+                        const int begin = unit.csr->group_ptr[g];
+                        if (begin == unit.csr->group_ptr[g + 1]) continue;
+                        const std::size_t slot = std::size_t(g) * unit.basis + unit.include_intercept + j;
+                        if (!unit.keep[slot]) skip.push_back(unit.csr->obs_index[begin]);
+                    }
+                }
+            }
+        }
         result.fe_group_ids.resize(indexers.size());
         result.fe_weight_sums.resize(indexers.size());
         result.fe_means.resize(indexers.size());
@@ -11630,7 +12442,8 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
                        : 0.0;
         };
         // 2.38.1: the work ledger of this continuation (HdfeOptions::slope_stage_work): what the CUDA path does
-        // beyond `iterations`, from the first solve on. Only the acceptance of a stalled CG stage's iterate reads it.
+        // beyond `iterations`, from the first solve on. The acceptance of a stalled CG stage's iterate and the
+        // refinement of a slow first solve (slow_primary) read it.
         long long slope_work_ledger = 0;
         HdfeOptions primary_options = options;
         primary_options.slope_stage_work = &slope_work_ledger;
@@ -11664,19 +12477,21 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
             std::fprintf(stderr,
                          "slope_stage_trace solve=%s stage=%d stage_tol=%.6e eff_tol=%.6e "
                          "cert_limit=%.6e block_target=%.6e stage_iterations=%d "
-                         "cumulative_iterations=%d max_iter=%d converged=%d certified=%d "
+                         "cumulative_iterations=%d omitted_work=%lld work=%lld max_iter=%d converged=%d certified=%d "
                          "block_checked=%d abs_residual_rel=%.6e block_residual_rel=%.6e "
                          "pure_fe_moments=%d target_met=%d adaptive_eligible=%d "
                          "explicit_refinement=%d gpu_attempted=%d gpu_used=%d gpu_status=%d "
-                         "cuda_tail=%s cg_restart_required=%d mode=%d criterion=%d from_auto=%d "
+                         "cuda_handoff=%d cuda_tail=%s cg_restart_required=%d mode=%d criterion=%d from_auto=%d "
                          "weights=%d regressors=%d seconds=%.6f decision=%s\n",
                          solve, stage, stage_tol, effective_absorption_tolerance(options),
-                         slope_public_limit, block_target, stage_iterations, cumulative,
+                         slope_public_limit, block_target, stage_iterations, cumulative, slope_work_ledger,
+                         cumulative + slope_work_ledger,
                          options.max_iter, r.converged ? 1 : 0, r.precision_certified ? 1 : 0,
                          r.slope_block_checked ? 1 : 0, r.abs_residual_rel,
                          r.slope_block_residual_rel, pure_fe_moments_accepted(r) ? 1 : 0,
                          target_met, adaptive, explicit_ref, r.gpu_attempted ? 1 : 0,
-                         r.gpu_used ? 1 : 0, r.gpu_status_code, cuda_tail_name(r.cuda_tail),
+                         r.gpu_used ? 1 : 0, r.gpu_status_code, r.cuda_it_handoff_reason,
+                         cuda_tail_name(r.cuda_tail),
                          r.cg_restart_required ? 1 : 0, static_cast<int>(options.tolerance_mode),
                          static_cast<int>(options.convergence_criterion),
                          options.from_auto ? 1 : 0, weights != nullptr ? 1 : 0,
@@ -11700,12 +12515,27 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
             return options.tolerance_mode == ToleranceMode::XhdfeFast ||
                    candidate.slope_block_residual_rel <= slope_continuation_target;
         };
-        const bool adaptive_eligible =
+        // The refinement of a slow first solve that met every target (cuda_slope_slow_refine_on), in the fits that the
+        // regressor marks (ScopedSlopeSlowRefine). Its work is what `iterations` counts and what it leaves out: a solve
+        // that the iteration cap handed to the block CG publishes the CG's few steps alone. The refinement starts only
+        // while that work leaves budget. A solve at 1e-10 or below is left alone: the refinement of a fit at the
+        // default tolerance ends there.
+        const long long primary_work = primary.iterations + slope_work_ledger;
+        const bool slow_primary =
+            slope_slow_refine_scope() && X.cols() > 0 &&
+            options.from_auto && options.convergence_criterion == ConvergenceCriterion::Auto &&
+            options.tolerance_mode == ToleranceMode::ReghdfeComparable && weights == nullptr &&
+            !options.retain_fixed_effects && options.tol > 1.0e-10 && primary.gpu_used &&
+            cuda_slope_slow_refine_on() && primary_work > kSlowSweepIterations &&
+            primary.converged && primary.precision_certified && slope_target_met(primary) &&
+            primary_work < options.max_iter;
+        if (slow_primary) opt::setting_used("XHDFE_CUDA_SLOPE_SLOW_REFINE");
+        const bool adaptive_eligible = slow_primary || (
             options.from_auto &&
             options.convergence_criterion == ConvergenceCriterion::Auto &&
             primary.converged &&
             (!primary.precision_certified || !slope_target_met(primary)) &&
-            options.tol > 0.0 && options.max_iter > primary.iterations;
+            options.tol > 0.0 && options.max_iter > primary.iterations);
         // An explicit criterion (convergence(reghdfe), norm_change, both) is
         // honoured as the stopping rule, but a result that fails the public
         // certificate is not returned and, before refusing, receives the one
@@ -11720,162 +12550,211 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
             primary.converged && !primary.precision_certified &&
             options.tol > 0.0 && options.max_iter > primary.iterations;
         const bool return_primary =
-            (primary.precision_certified && slope_target_met(primary)) ||
+            (!slow_primary && primary.precision_certified && slope_target_met(primary)) ||
             (!adaptive_eligible && !explicit_refinement);
         trace_slope_solve("primary", 0, options.tol, primary, primary.iterations,
                           primary.iterations, primary_seconds, slope_continuation_target,
                           slope_stage_trace ? (slope_target_met(primary) ? 1 : 0) : -1,
                           adaptive_eligible ? 1 : 0, explicit_refinement ? 1 : 0,
-                          return_primary ? "return-primary" : "continue");
+                          return_primary ? "return-primary" : slow_primary ? "continue-slow-primary" : "continue");
         if (return_primary) {
             return primary;
         }
-
-        constexpr double kSlopeContinuationFloor = 1.0e-15;
-        std::vector<double> stage_tolerances;
-        auto append_stage = [&](double candidate) {
-            candidate = std::max(kSlopeContinuationFloor, candidate);
-            const double prior = stage_tolerances.empty()
-                                     ? options.tol
-                                     : stage_tolerances.back();
-            if (candidate < prior &&
-                (stage_tolerances.empty() ||
-                 candidate != stage_tolerances.back())) {
-                stage_tolerances.push_back(candidate);
-            }
-        };
-        const double public_effective =
-            effective_absorption_tolerance(options);
-        append_stage(options.tol * 1.0e-2);
-        append_stage(public_effective * 1.0e-2);
-        append_stage(public_effective * 1.0e-4);
-        append_stage(public_effective * 1.0e-5);
-        append_stage(kSlopeContinuationFloor);
 
         const int primary_iterations = primary.iterations;
         int cumulative_iterations = primary_iterations;
         int completed_stages = 0;
         AbsorptionResult last = std::move(primary);
-        // 2.38.1: the acceptance of a stalled CG stage's iterate (cuda_slope_cg_accept_on), in automatic refinement
-        // only (adaptive_eligible; an explicit criterion keeps its own stopping rule), unweighted (the CG does not run
-        // with weights; the condition keeps a future weighted CG out). absorb_fixed_effects_cuda calls it only when
-        // the slow-mode stall rule stopped the CG. The iterate is accepted only when budget is left after all the work
-        // done (below), and the stage's certificate (the necessary checks every stage runs) and the slope-block target
-        // (slope_target_met: max(min(tol, 1e-9), 64 eps)) pass; it is then the stage's converged result: only the CG's
-        // own stopping rule at the internal stage tolerance is waived.
-        // The certificate does not check that the absorbed part lies in the effects' span; the restriction to the
-        // stall exit and tests/cuda_slope_handover_contract.py (dense OLS) cover that. Otherwise 2.38.0's restarts run.
-        const bool cg_accept = adaptive_eligible && !explicit_refinement && weights == nullptr &&
-                               options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
-                               cuda_slope_cg_accept_on(options);
-        if (cg_accept) opt::gate(OptFeature::SlopeCg, true);
-        // The rule first requires budget left after all the work done so far: the counted iterations before this
-        // stage, the ledger (what `iterations` leaves out, this attempt's sweeps included) and this attempt's counted
-        // CG iterations. Otherwise it declines and 2.38.0's budget guard decides (Astra round 02, 2dec2026).
-        const std::function<bool(AbsorptionResult&)> stage_accept = [&](AbsorptionResult& candidate) {
-            opt::start(OptFeature::SlopeCg);
-            const long long work = static_cast<long long>(cumulative_iterations) + slope_work_ledger +
-                                   std::max(0, candidate.iterations);
-            const bool budget_left = work < static_cast<long long>(options.max_iter);
-            bool accept = false;
-            if (budget_left) {
-                candidate.converged = true;
-                candidate.cg_restart_required = false;
-                // The stage's certificate, as certified() runs it, but in place: the certificate only reads the
-                // iterate's data, so an exception inside it leaves that data intact for the restarts that follow.
-                if (candidate.early_routing_left == 0) {
-                    certify_absorption_result(y, X, fes, weights, options, slopes, candidate);
+        // The one refinement stage of a slow first solve is optional. That solve, certified, stays in `last` and is
+        // returned when the stage does not converge, misses its checks or runs out of memory (first_solve_stands says
+        // which); what the stage contributed to the fit's record is then withdrawn. A device lost, or failed for another
+        // reason, fails the fit, as anywhere else.
+        const char* first_solve_stands = nullptr;
+        std::optional<opt::Contributions> before_refinement;
+        if (slow_primary) before_refinement.emplace();
+        try {
+            constexpr double kSlopeContinuationFloor = 1.0e-15;
+            std::vector<double> stage_tolerances;
+            auto append_stage = [&](double candidate) {
+                candidate = std::max(kSlopeContinuationFloor, candidate);
+                const double prior = stage_tolerances.empty()
+                                         ? options.tol
+                                         : stage_tolerances.back();
+                if (candidate < prior &&
+                    (stage_tolerances.empty() ||
+                     candidate != stage_tolerances.back())) {
+                    stage_tolerances.push_back(candidate);
                 }
-                accept = candidate.precision_certified && slope_target_met(candidate);
-            }
-            if (slope_stage_trace) {
-                const double nan = std::numeric_limits<double>::quiet_NaN();
-                std::fprintf(stderr,
-                             "slope_stage_trace cg_iterate stage=%d cg_exit=slow-mode-stalled work=%lld max_iter=%d "
-                             "abs_residual_rel=%.6e block_residual_rel=%.6e certified=%d target_met=%d decision=%s\n",
-                             completed_stages + 1, work, options.max_iter,
-                             budget_left ? candidate.abs_residual_rel : nan,
-                             budget_left ? candidate.slope_block_residual_rel : nan,
-                             budget_left ? (candidate.precision_certified ? 1 : 0) : -1,
-                             budget_left ? (slope_target_met(candidate) ? 1 : 0) : -1,
-                             !budget_left ? "restart-budget" : (accept ? "accept-cg-iterate" : "restart"));
-            }
-            if (accept) opt::accept(OptFeature::SlopeCg);
-            else opt::reject(OptFeature::SlopeCg, budget_left ? "certificate_or_slope_target" : "budget");
-            return accept;
-        };
-        for (const double stage_tolerance : stage_tolerances) {
-            const int remaining = options.max_iter - cumulative_iterations;
-            if (remaining <= 0) {
+            };
+            const double public_effective =
+                effective_absorption_tolerance(options);
+            append_stage(options.tol * 1.0e-2);
+            append_stage(public_effective * 1.0e-2);
+            append_stage(public_effective * 1.0e-4);
+            append_stage(public_effective * 1.0e-5);
+            append_stage(kSlopeContinuationFloor);
+
+            // 2.38.1: the acceptance of a stalled CG stage's iterate (cuda_slope_cg_accept_on), in automatic refinement
+            // only (adaptive_eligible; an explicit criterion keeps its own stopping rule), unweighted (the CG does not
+            // run with weights; the condition keeps a future weighted CG out). absorb_fixed_effects_cuda calls it only
+            // when the slow-mode stall rule stopped the CG. The iterate is accepted only when budget is left after all
+            // the work done (below), and the stage's certificate (the necessary checks every stage runs) and the
+            // slope-block target (slope_target_met: max(min(tol, 1e-9), 64 eps)) pass; it is then the stage's converged
+            // result: only the CG's own stopping rule at the internal stage tolerance is waived.
+            // The certificate does not check that the absorbed part lies in the effects' span; the restriction to the
+            // stall exit and tests/cuda_slope_handover_contract.py (dense OLS) cover that. Otherwise 2.38.0's restarts
+            // run.
+            const bool cg_accept = adaptive_eligible && !explicit_refinement && weights == nullptr &&
+                                   options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+                                   cuda_slope_cg_accept_on(options);
+            if (cg_accept) opt::gate(OptFeature::SlopeCg, true);
+            // The rule first requires budget left after all the work done so far: the counted iterations before this
+            // stage, the ledger (what `iterations` leaves out, this attempt's sweeps included) and this attempt's
+            // counted CG iterations. Otherwise it declines and 2.38.0's budget guard decides (Astra round 02,
+            // 2dec2026).
+            const std::function<bool(AbsorptionResult&)> stage_accept = [&](AbsorptionResult& candidate) {
+                opt::start(OptFeature::SlopeCg);
+                const long long work = static_cast<long long>(cumulative_iterations) + slope_work_ledger +
+                                       std::max(0, candidate.iterations);
+                const bool budget_left = work < static_cast<long long>(options.max_iter);
+                bool accept = false;
+                if (budget_left) {
+                    candidate.converged = true;
+                    candidate.cg_restart_required = false;
+                    // The stage's certificate, as certified() runs it, but in place: the certificate only reads the
+                    // iterate's data, so an exception inside it leaves that data intact for the restarts that follow.
+                    if (candidate.early_routing_left == 0) {
+                        certify_absorption_result(y, X, fes, weights, options, slopes, candidate);
+                    }
+                    accept = candidate.precision_certified && slope_target_met(candidate);
+                }
                 if (slope_stage_trace) {
+                    const double nan = std::numeric_limits<double>::quiet_NaN();
                     std::fprintf(stderr,
-                                 "slope_stage_trace decision=budget-exhausted-before-stage "
-                                 "next_stage_tol=%.6e completed_stages=%d "
-                                 "cumulative_iterations=%d max_iter=%d\n",
-                                 stage_tolerance, completed_stages, cumulative_iterations,
-                                 options.max_iter);
+                                 "slope_stage_trace cg_iterate stage=%d cg_exit=slow-mode-stalled work=%lld max_iter=%d "
+                                 "abs_residual_rel=%.6e block_residual_rel=%.6e certified=%d target_met=%d decision=%s\n",
+                                 completed_stages + 1, work, options.max_iter,
+                                 budget_left ? candidate.abs_residual_rel : nan,
+                                 budget_left ? candidate.slope_block_residual_rel : nan,
+                                 budget_left ? (candidate.precision_certified ? 1 : 0) : -1,
+                                 budget_left ? (slope_target_met(candidate) ? 1 : 0) : -1,
+                                 !budget_left ? "restart-budget" : (accept ? "accept-cg-iterate" : "restart"));
                 }
-                break;
-            }
-            HdfeOptions stage_options = options;
-            stage_options.tol = stage_tolerance;
-            stage_options.max_iter = remaining;
-            stage_options.from_auto = false;
-            const bool seed_cpu_continuation = !weights && !options.retain_fixed_effects &&
-                last.converged && !last.gpu_used && !last.gpu_attempted;
-            stage_options.slope_stage_accept = cg_accept ? &stage_accept : nullptr;
-            stage_options.slope_stage_work = &slope_work_ledger;
-            const auto stage_start = slope_trace_clock();
-            AbsorptionResult stage = seed_cpu_continuation
-                ? absorb_fixed_effects_v6_mixed_impl(
-                    y, X, fes, weights, stage_options, method, slopes, &last)
-                : absorb_fixed_effects_v6_mixed(
-                    y, X, fes, weights, stage_options, method, slopes);
-            if (slope_auto_handed_over()) {
-                return stage;  // as for the primary solve above
-            }
-            const double stage_seconds = slope_trace_seconds(stage_start);
-            const int stage_iterations = stage.iterations;
-            cumulative_iterations += stage_iterations;
-            ++completed_stages;
-            stage = certified(std::move(stage));
-            stage.iterations = cumulative_iterations;
-            stage.slope_accuracy_retry_stages = completed_stages;
-            stage.slope_accuracy_retry_iterations =
-                cumulative_iterations - primary_iterations;
-            stage.slope_internal_tolerance = stage_tolerance;
-            if (stage.gpu_attempted) {
-                stage.gpu_absorption_iterations = cumulative_iterations;
-            }
-            const bool accept_stage =
-                stage.converged && stage.precision_certified &&
-                (explicit_refinement || pure_fe_moments_accepted(stage) ||
-                 slope_target_met(stage));
-            trace_slope_solve(seed_cpu_continuation ? "stage-seeded" : "stage-cold",
-                              completed_stages, stage_tolerance, stage, stage_iterations,
-                              cumulative_iterations, stage_seconds, slope_continuation_target,
-                              slope_stage_trace ? (slope_target_met(stage) ? 1 : 0) : -1,
-                              adaptive_eligible ? 1 : 0, explicit_refinement ? 1 : 0,
-                              accept_stage ? "accept-stage" : "reject-stage");
-            if (accept_stage) {
-                return stage;
-            }
-            last = std::move(stage);
-            if (stage_iterations >= remaining) {
-                if (slope_stage_trace) {
-                    std::fprintf(stderr,
-                                 "slope_stage_trace decision=budget-exhausted-after-stage "
-                                 "completed_stages=%d cumulative_iterations=%d max_iter=%d\n",
-                                 completed_stages, cumulative_iterations, options.max_iter);
+                if (accept) opt::accept(OptFeature::SlopeCg);
+                else opt::reject(OptFeature::SlopeCg, budget_left ? "certificate_or_slope_target" : "budget");
+                return accept;
+            };
+            for (const double stage_tolerance : stage_tolerances) {
+                const int remaining = options.max_iter - cumulative_iterations;
+                if (remaining <= 0) {
+                    if (slope_stage_trace) {
+                        std::fprintf(stderr,
+                                     "slope_stage_trace decision=budget-exhausted-before-stage "
+                                     "next_stage_tol=%.6e completed_stages=%d "
+                                     "cumulative_iterations=%d max_iter=%d\n",
+                                     stage_tolerance, completed_stages, cumulative_iterations,
+                                     options.max_iter);
+                    }
+                    break;
                 }
-                break;
+                HdfeOptions stage_options = options;
+                stage_options.tol = stage_tolerance;
+                stage_options.max_iter = remaining;
+                stage_options.from_auto = false;
+                const bool seed_cpu_continuation = !weights && !options.retain_fixed_effects &&
+                    last.converged && !last.gpu_used && !last.gpu_attempted;
+                stage_options.slope_stage_accept = cg_accept ? &stage_accept : nullptr;
+                stage_options.slope_stage_work = &slope_work_ledger;
+                const auto stage_start = slope_trace_clock();
+                AbsorptionResult stage = seed_cpu_continuation
+                    ? absorb_fixed_effects_v6_mixed_impl(
+                        y, X, fes, weights, stage_options, method, slopes, &last)
+                    : absorb_fixed_effects_v6_mixed(
+                        y, X, fes, weights, stage_options, method, slopes);
+                if (slope_auto_handed_over()) {
+                    return stage;  // as for the primary solve above
+                }
+                const double stage_seconds = slope_trace_seconds(stage_start);
+                // A device attempt that did not converge leaves `iterations` at zero and its count apart.
+                const int stage_iterations = slow_primary && stage.gpu_status_code == 3
+                    ? std::min(remaining, stage.gpu_absorption_iterations) : stage.iterations;
+                cumulative_iterations += stage_iterations;
+                ++completed_stages;
+                // A device attempt that failed leaves nothing to certify, and the certificate's own memory running out
+                // would hide that failure.
+                const bool failed_device = slow_primary &&
+                    (stage.gpu_status_code == 2 || stage.gpu_status_code == 4);
+                if (failed_device) {
+                    stage.converged = false;
+                    stage.precision_certified = false;
+                } else {
+                    stage = certified(std::move(stage));
+                }
+                stage.iterations = cumulative_iterations;
+                stage.slope_accuracy_retry_stages = completed_stages;
+                stage.slope_accuracy_retry_iterations =
+                    cumulative_iterations - primary_iterations;
+                stage.slope_internal_tolerance = stage_tolerance;
+                if (stage.gpu_attempted) {
+                    stage.gpu_absorption_iterations = cumulative_iterations;
+                }
+                const bool accept_stage =
+                    stage.converged && stage.precision_certified &&
+                    (explicit_refinement || pure_fe_moments_accepted(stage) ||
+                     slope_target_met(stage));
+                trace_slope_solve(seed_cpu_continuation ? "stage-seeded" : "stage-cold",
+                                  completed_stages, stage_tolerance, stage, stage_iterations,
+                                  cumulative_iterations, stage_seconds, slope_continuation_target,
+                                  slope_stage_trace && !failed_device ? (slope_target_met(stage) ? 1 : 0) : -1,
+                                  adaptive_eligible ? 1 : 0, explicit_refinement ? 1 : 0,
+                                  accept_stage ? "accept-stage" : "reject-stage");
+                if (accept_stage) {
+                    return stage;
+                }
+                if (slow_primary) {
+                    if (failed_device && !stage.cuda_out_of_memory) {
+                        // Not 2, with which the regressor would solve the fit on the CPU.
+                        stage.gpu_status_code = 4;
+                        return stage;
+                    }
+                    first_solve_stands = stage.cuda_out_of_memory ? "memory"
+                                       : stage.converged          ? "certificate_or_slope_target"
+                                                                  : "no_convergence";
+                    break;
+                }
+                last = std::move(stage);
+                if (stage_iterations >= remaining) {
+                    if (slope_stage_trace) {
+                        std::fprintf(stderr,
+                                     "slope_stage_trace decision=budget-exhausted-after-stage "
+                                     "completed_stages=%d cumulative_iterations=%d max_iter=%d\n",
+                                     completed_stages, cumulative_iterations, options.max_iter);
+                    }
+                    break;
+                }
             }
+        } catch (const std::bad_alloc&) {
+            if (!slow_primary) throw;
+            completed_stages = 1;
+            first_solve_stands = "host_memory";
         }
 
         last.iterations = cumulative_iterations;
         last.slope_accuracy_retry_stages = completed_stages;
         last.slope_accuracy_retry_iterations =
             cumulative_iterations - primary_iterations;
+        if (first_solve_stands != nullptr) {
+            before_refinement->discard("refinement_discarded");
+            last.gpu_absorption_iterations = cumulative_iterations;
+            if (slope_stage_trace) {
+                std::fprintf(stderr,
+                             "slope_stage_trace decision=return-first-solve cause=%s "
+                             "completed_stages=%d cumulative_iterations=%d omitted_work=%lld max_iter=%d\n",
+                             first_solve_stands, completed_stages, cumulative_iterations, slope_work_ledger,
+                             options.max_iter);
+            }
+            return last;
+        }
         // The continuation target must not invalidate a certified final solve.
         if (last.converged && last.precision_certified) {
             if (slope_stage_trace) {
@@ -12427,6 +13306,8 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
             if (gpu_backend_requested(gpu_backend)) {
                 result.converged = false;
                 result.iterations = gpu_result.iterations;
+                result.cuda_sweep_left = gpu_result.cuda_sweep_left;
+                if (result.cuda_sweep_left) return result;  // solved again by the caller, from y and X
                 result.y_tilde = y;
                 result.X_tilde = X;
                 return certified(std::move(result));
@@ -12513,6 +13394,8 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
         if (gpu_backend_requested(gpu_backend)) {
             result.converged = false;
             result.iterations = gpu_result.iterations;
+            result.cuda_sweep_left = gpu_result.cuda_sweep_left;
+            if (result.cuda_sweep_left) return result;  // solved again by the caller, from y and X
             result.y_tilde = y;
             result.X_tilde = X;
             return certified(std::move(result));
@@ -12553,6 +13436,11 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
 	double prev_norm = combined_norm(result.y_tilde, result.X_tilde);
 	int last_check_iter = -1;
 	bool converged = false;
+    EarlyRouting early(false, y, X, indexers, weight_ptr, options, threads);
+    for (std::size_t dim = 0; dim < indexers.size(); ++dim) {
+        early.level_masses(dim, workspaces[dim].weight_sums_const.data());
+    }
+    early.phase(false, true);
     FeAlphaState alpha_result;
     if (store_alphas) {
         init_alpha_state(alpha_result, indexers, num_cols);
@@ -12585,10 +13473,23 @@ AbsorptionResult absorb_fixed_effects_v6(const Eigen::Ref<const Eigen::VectorXd>
             last_check_iter = iter;
             prev_norm = curr_norm;
 
-            if (step > 0 && (rel_change / static_cast<double>(step)) < convergence_tol) {
+            if (step > 0 && (rel_change / static_cast<double>(step)) < convergence_tol &&
+                !(early.holding() && early.hold(iter + 1, options.max_iter, false, [&](int i, int k) {
+                    return k == 0 ? result.y_tilde[i] : result.X_tilde(i, k - 1);
+                }, nullptr, [](double) { return 0; }))) {
                 result.iterations = iter + 1;
                 converged = true;
                 break;
+            }
+            if (early.leave_now(iter + 1, convergence_tol, false, [&](int i, int k) {
+                    return k == 0 ? result.y_tilde[i] : result.X_tilde(i, k - 1);
+                })) {
+                opt::reject(OptFeature::Jacobi, "non_convergence");
+                result.iterations = iter + 1;
+                result.converged = result.precision_certified = false;
+                result.early_routing_left = early.rule();
+                result.early_routing_prediction = early.prediction();
+                return result;
             }
         }
     }
@@ -12961,6 +13862,9 @@ AbsorptionResult absorb_group_individual_lsmr_cpu(
     const HdfeOptions& options,
     int threads,
     const std::vector<Eigen::VectorXi>* standard_fes) {
+    const bool profile_lsmr = cpu_profile_enabled();
+    const auto setup_start = profile_lsmr ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
     const int n = static_cast<int>(y.size());
     const int dims = static_cast<int>(indexers.size());
     const bool unit_weights = (weights == nullptr);
@@ -13696,15 +14600,23 @@ AbsorptionResult absorb_group_individual_lsmr_cpu(
     // Primary solve of one right-hand side (2.26.2 semantics).
     auto solve_rhs = [&](Eigen::Ref<Eigen::VectorXd> values, int rhs,
                          int& iterations, bool& converged) {
+        const auto start = profile_lsmr ? std::chrono::steady_clock::now()
+                                        : std::chrono::steady_clock::time_point{};
         const Eigen::VectorXd beta =
             solve_one(values, iterations, converged, options.max_iter);
         subtract_projection(values, beta, rhs, false);
+        if (profile_lsmr) {
+            const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
+            std::cerr << "cpu_profile label=gi_lsmr_rhs rhs=" << rhs << " iterations=" << iterations
+                      << " ms=" << elapsed.count() << '\n';
+        }
     };
 
     const int rhs_count = static_cast<int>(result.X_tilde.cols()) + 1;
     std::vector<int> rhs_iterations(static_cast<std::size_t>(rhs_count), 0);
     int max_iterations = 0;
     bool all_converged = true;
+    if (profile_lsmr) cpu_profile_log_elapsed("gi_lsmr_setup", setup_start);
     {
         bool y_converged = false;
         solve_rhs(result.y_tilde, -1, rhs_iterations[0], y_converged);
@@ -13751,6 +14663,8 @@ AbsorptionResult absorb_group_individual_lsmr_cpu(
     const bool refine_mode =
         options.tolerance_mode != ToleranceMode::XhdfeFast;
     if (all_converged && refine_mode && standard_fes != nullptr) {
+        const auto refine_start = profile_lsmr ? std::chrono::steady_clock::now()
+                                               : std::chrono::steady_clock::time_point{};
         // strict-residual: its gate bounds every FE-level residual mean by
         // max(tol, 64 eps); the refinement targets that same quantity,
         // with a larger budget, and keeps every stage.
@@ -13853,6 +14767,7 @@ AbsorptionResult absorb_group_individual_lsmr_cpu(
                          significant ? 1 : 0, gate_checked ? 1 : 0, gate ? 1 : 0,
                          complete ? 1 : 0, keep ? 1 : 0, max_iterations);
         }
+        if (profile_lsmr) cpu_profile_log_elapsed("gi_lsmr_refine", refine_start);
     }
 
     result.iterations = max_iterations;
@@ -17762,6 +18677,9 @@ struct MlsmrSchwarzDomain {
     int nr = 0;
     int n_keep = 0;
     int n_elim = 0;
+    // Eliminated levels that the reduced factor keeps as nodes of its own, after
+    // the n_keep kept levels: their part of the Schur complement is then exact.
+    int n_hubs = 0;
     bool block_elim = false;
     bool eliminate_q = false;
     bool normalized_operator = true;
@@ -17860,7 +18778,13 @@ struct MlsmrSchwarzDomain {
 
         Eigen::VectorXd keep_solution = Eigen::VectorXd::Zero(n_keep);
         const int factor_dim = std::max(0, n_keep - 1);
-        if (reduced_ac_factor) {
+        if (reduced_ac_factor && n_hubs > 0) {
+            keep_solution = reduced_rhs;
+            if (!solve_with_hubs(keep_solution)) {
+                return false;
+            }
+            XHDFE_SECTION(13);
+        } else if (reduced_ac_factor) {
             keep_solution = reduced_rhs;
             if (!reduced_ac_factor->solve_in_place(keep_solution) ||
                 keep_solution.size() != n_keep || !hdfe::detail::ieee_all_finite(keep_solution)) {
@@ -17920,6 +18844,21 @@ struct MlsmrSchwarzDomain {
         const bool finite = hdfe::detail::ieee_all_finite(sol);
         XHDFE_SECTION(15);
         return finite;
+    }
+
+    // The reduced solve with the hubs as nodes of the factor: eliminating them
+    // from [K, B; B', D] (x, h) = (g, 0) leaves the Schur complement in x.
+    bool solve_with_hubs(Eigen::VectorXd& reduced, bool products = false) const {
+        Eigen::VectorXd extended = Eigen::VectorXd::Zero(n_keep + n_hubs);
+        extended.head(n_keep) = reduced;
+        const bool solved = products && reduced_ac_factor->has_products()
+            ? reduced_ac_factor->solve_products_in_place(extended)
+            : reduced_ac_factor->solve_in_place(extended);
+        if (!solved || !hdfe::detail::ieee_all_finite(extended)) {
+            return false;
+        }
+        reduced = extended.head(n_keep);
+        return true;
     }
 
     bool solve(const Eigen::Ref<const Eigen::VectorXd>& rhs,
@@ -18020,6 +18959,9 @@ struct MlsmrSchwarzDomain {
     // vectorizable form when that form has been prepared.
     bool solve_reduced(Eigen::VectorXd& reduced, bool products = false) const {
         const int factor_dim = std::max(0, n_keep - 1);
+        if (reduced_ac_factor && n_hubs > 0) {
+            return solve_with_hubs(reduced, products);
+        }
         if (reduced_ac_factor) {
             if (products && reduced_ac_factor->has_products()) {
                 return reduced_ac_factor->solve_products_in_place(reduced);
@@ -19861,6 +20803,7 @@ struct MlsmrDomainAssembly {
     const std::vector<int>* r_positions = nullptr;
     int threads = 1;          //!< inner team; 1 inside a parallel region over components
     bool prefer_csr = false;  //!< default of XHDFE_MLSMR_CSR_DOMAIN
+    bool star_nodes = false;  //!< large stars may stay whole in the reduced factor (mlsmr_star_nodes)
 };
 
 // Sort the Schur edges by (a, b, weight) and add up the duplicates of each
@@ -20003,6 +20946,49 @@ void mlsmr_sort_merge_schur_edges(std::vector<MlsmrSchurEdge>& edges,
 #endif
 }
 
+// Which stars above `exact_star` (the others give their exact clique) stay whole
+// in the reduced factor (MlsmrDomainAssembly::star_nodes): hub_node[k] is the
+// node of eliminated level k, after the n_keep kept levels, or -1. Otherwise such
+// a star is replaced by a random tree with its expectation (Schur sampling). A
+// kept level with few edges has no other stars to average that error away, and
+// where many of them hang from such stars MLSMR needs several times more
+// iterations: 249 against 13 on enron with frequency weights, whose levels with a
+// single row stay. As a node, the star is exact and the factor chooses when to
+// eliminate it, after the levels that hang from it. In a dense graph (credit) the
+// iterations are the same and the factor costs twice as much, so that the stars
+// become nodes only where the kept levels in them with at most kFew edges outnumber
+// them. Returns their number; counts alone decide.
+int mlsmr_star_nodes(const std::vector<int>& indptr, const std::vector<int>& indices,
+                     int n_keep, int exact_star, std::vector<int>& hub_node) {
+    constexpr int kFew = 4;
+    const int n_elim = static_cast<int>(indptr.size()) - 1;
+    std::vector<int> degree(static_cast<std::size_t>(n_keep), 0);
+    for (const int keep : indices) ++degree[static_cast<std::size_t>(keep)];
+    int hubs = 0;
+    int few = 0;
+    for (int k = 0; k < n_elim; ++k) {
+        const int begin = indptr[static_cast<std::size_t>(k)];
+        const int end = indptr[static_cast<std::size_t>(k + 1)];
+        if (end - begin <= exact_star) continue;
+        ++hubs;
+        for (int idx = begin; idx < end; ++idx) {
+            int& edges = degree[static_cast<std::size_t>(indices[static_cast<std::size_t>(idx)])];
+            if (edges > 0 && edges <= kFew) {
+                ++few;
+                edges = 0;  // counted
+            }
+        }
+    }
+    if (hubs == 0 || few <= hubs || hubs > std::numeric_limits<int>::max() - n_keep) return 0;
+    hub_node.assign(static_cast<std::size_t>(n_elim), -1);
+    int node = n_keep;
+    for (int k = 0; k < n_elim; ++k) {
+        if (indptr[static_cast<std::size_t>(k + 1)] - indptr[static_cast<std::size_t>(k)] > exact_star)
+            hub_node[static_cast<std::size_t>(k)] = node++;
+    }
+    return hubs;
+}
+
 bool build_mlsmr_domain_from_component(const MlsmrBuildComponent& comp,
                                        int q_dim,
                                        int r_dim,
@@ -20052,6 +21038,7 @@ bool build_mlsmr_domain_from_component(const MlsmrBuildComponent& comp,
     out.nr = nr;
     out.n_keep = 0;
     out.n_elim = 0;
+    out.n_hubs = 0;
     out.block_elim = false;
     out.eliminate_q = false;
     out.normalized_operator = normalized_operator;
@@ -20349,7 +21336,27 @@ bool build_mlsmr_domain_from_component(const MlsmrBuildComponent& comp,
             out.schur_split.value = schur_split;
             out.schur_seed.value = static_cast<int>(schur_seed);
 
+            // Stars that stay whole, as nodes of the factor (star_nodes).
+            const std::string factor_kind =
+                mlsmr_env_string("XHDFE_MLSMR_REDUCED_FACTOR", "auto", &out.reduced_factor_source);
+            const bool approximate_factor =
+                factor_kind == "auto" || factor_kind == "ac" || factor_kind == "approx" ||
+                factor_kind == "approx-chol" || factor_kind == "approxchol";
+            std::vector<int> hub_node;
+            if (assembly.star_nodes && csr_domain && approximate_factor) {
+                out.n_hubs = mlsmr_star_nodes(block_elim_indptr, block_elim_indices, n_keep,
+                                              exact_star_threshold, hub_node);
+            }
             auto emit_star_edges = [&](int k, std::vector<MlsmrSchurEdge>& target) {
+                if (out.n_hubs > 0 && hub_node[static_cast<std::size_t>(k)] >= 0) {
+                    for (int idx = block_elim_indptr[static_cast<std::size_t>(k)];
+                         idx < block_elim_indptr[static_cast<std::size_t>(k + 1)]; ++idx) {
+                        add_edge_to(target, block_elim_indices[static_cast<std::size_t>(idx)],
+                                    hub_node[static_cast<std::size_t>(k)],
+                                    block_elim_data[static_cast<std::size_t>(idx)]);
+                    }
+                    return;
+                }
                 const double inv_d = inv_diag_elim[static_cast<std::size_t>(k)];
                 const int csr_start =
                     csr_domain ? block_elim_indptr[static_cast<std::size_t>(k)] : 0;
@@ -20468,12 +21475,10 @@ bool build_mlsmr_domain_from_component(const MlsmrBuildComponent& comp,
                 trace_component ? mlsmr_elapsed_seconds(emit_start) : 0.0;
 
             const auto sort_start = std::chrono::steady_clock::now();
-            mlsmr_sort_merge_schur_edges(offdiag_edges, n_keep, inner_threads);
+            mlsmr_sort_merge_schur_edges(offdiag_edges, n_keep + out.n_hubs, inner_threads);
             const double sort_seconds =
                 trace_component ? mlsmr_elapsed_seconds(sort_start) : 0.0;
 
-            const std::string factor_kind =
-                mlsmr_env_string("XHDFE_MLSMR_REDUCED_FACTOR", "auto", &out.reduced_factor_source);
             out.reduced_factor_request = factor_kind == "auto" ? 0 :
                 (factor_kind == "diag" || factor_kind == "diagonal") ? 1 :
                 (factor_kind == "ac" || factor_kind == "approx" || factor_kind == "approx-chol" ||
@@ -20530,9 +21535,7 @@ bool build_mlsmr_domain_from_component(const MlsmrBuildComponent& comp,
             };
 
             const auto factor_start = std::chrono::steady_clock::now();
-            if (factor_kind == "auto" || factor_kind == "ac" ||
-                factor_kind == "approx" || factor_kind == "approx-chol" ||
-                factor_kind == "approxchol") {
+            if (approximate_factor) {
                 const std::uint64_t ac_seed =
                     static_cast<std::uint64_t>(mlsmr_env_positive_int(
                         "XHDFE_MLSMR_AC_SEED", 0, &out.ac_seed.source));
@@ -20541,10 +21544,16 @@ bool build_mlsmr_domain_from_component(const MlsmrBuildComponent& comp,
                 out.ac_seed.value = static_cast<int>(ac_seed);
                 out.ac_split_merge.value = ac_split_merge;
                 auto factor = MlsmrApproxCholFactor::build(
-                    n_keep, offdiag_edges, ac_seed, std::max(1, ac_split_merge));
+                    n_keep + out.n_hubs, offdiag_edges, ac_seed, std::max(1, ac_split_merge));
                 if (factor && factor->valid()) {
                     out.reduced_ac_factor = factor;
                     factor_built = true;
+                } else if (out.n_hubs > 0) {
+                    // The factors below know the kept levels alone.
+                    out.n_hubs = 0;
+                    offdiag_edges.clear();
+                    for (int k = 0; k < n_elim; ++k) emit_star_edges(k, offdiag_edges);
+                    mlsmr_sort_merge_schur_edges(offdiag_edges, n_keep, inner_threads);
                 }
             }
             if (!factor_built && factor_kind != "auto" && factor_kind != "diag" &&
@@ -21285,7 +22294,8 @@ MlsmrAdditiveSchwarzPreconditioner build_mlsmr_additive_preconditioner(
     const double* weight_ptr,
     bool unit_weights,
     bool normalized_operator,
-    int n) {
+    int n,
+    bool star_nodes = false) {
     if (opt::current) {
         // The fit owns request provenance. Domain builders may run on workers
         // and skip the setting when bucket ordering is off.
@@ -21413,6 +22423,7 @@ MlsmrAdditiveSchwarzPreconditioner build_mlsmr_additive_preconditioner(
                 assembly.r_positions = &graph.r_positions;
                 assembly.threads = inner_threads;
                 assembly.prefer_csr = true;
+                assembly.star_nodes = star_nodes;
                 return build_mlsmr_domain_from_component(
                     comp, q, r, offsets, diagA, full_dense_threshold,
                     dense_schur_threshold, exact_star_threshold,
@@ -21459,9 +22470,11 @@ MlsmrAdditiveSchwarzPreconditioner build_mlsmr_additive_preconditioner(
 
             int accepted_domains = 0;
             std::int64_t accepted_local_dofs = 0;
+            std::int64_t accepted_star_nodes = 0;
             for (std::size_t ci = 0; ci < components.size(); ++ci) {
                 if (component_accepted[ci]) {
                     ++accepted_domains;
+                    accepted_star_nodes += component_domains[ci].n_hubs;
                     accepted_local_dofs += component_domains[ci].n_local;
                     pre.domains.push_back(std::move(component_domains[ci]));
                 }
@@ -21479,6 +22492,7 @@ MlsmrAdditiveSchwarzPreconditioner build_mlsmr_additive_preconditioner(
                           << " split_seconds=" << split_seconds
                           << " domain_seconds=" << mlsmr_elapsed_seconds(domain_start)
                           << " pair_seconds=" << mlsmr_elapsed_seconds(pair_start)
+                          << " star_nodes=" << accepted_star_nodes
                           << std::endl;
             }
         }
@@ -22358,15 +23372,53 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
                 indexers[static_cast<std::size_t>(d)], n);
         }
     }
+    // The lane solves and the single-RHS solves share one read-only plan of the
+    // levels that each logical row chunk holds; lockstep never asks for it.
+    const bool compact_scatter_enabled = !needs_normal_eq_operator &&
+        mlsmr_env_enabled("XHDFE_MLSMR_COMPACT_SCATTER", true);
+    std::vector<CompactChunkScatter> compact_scatter(static_cast<std::size_t>(dims));
+    bool compact_scatter_ready = false;
+    auto prepare_compact_scatter = [&](int stores) {
+        if (compact_scatter_ready) return;
+        compact_scatter_ready = true;
+        if (!compact_scatter_enabled) return;
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel for schedule(dynamic, 1) num_threads(std::min(threads, dims)) \
+    if(threads > 1 && !omp_in_parallel())
+#endif
+        for (int d = 0; d < dims; ++d) {
+            const std::size_t dd = static_cast<std::size_t>(d);
+            if (use_group_owner_scatter[dd]) continue;
+            // Without the plan the dense scatter below gives the same bits.
+            try {
+                compact_scatter[dd].prepare(gid_ptrs[dd], n, groups_per_dim[dd], scatter_chunks_per_dim[dd], stores);
+            } catch (const std::bad_alloc&) {
+                compact_scatter[dd] = CompactChunkScatter();
+            }
+        }
+        if (mlsmr_trace_enabled()) {
+            std::cerr << "xhdfe_krylov_trace compact_scatter=";
+            for (int d = 0; d < dims; ++d) {
+                const CompactChunkScatter& plan = compact_scatter[static_cast<std::size_t>(d)];
+                std::cerr << (d ? "," : "") << (plan.ready() ? 1 : 0) << ":levels_held=" << plan.level.size()
+                          << ":owned_bytes=" << plan.owned_bytes();
+            }
+            std::cerr << std::endl;
+        }
+    };
     // The batch solve owns one store per RHS; normal lockstep owns separate
     // packed buffers. Prepare the common store only for an actual consumer,
     // before its internal OpenMP region. The state belongs to this fit.
     bool shared_zt_ready = false;
     auto prepare_shared_zt = [&]() {
         if (shared_zt_ready) return;
+        prepare_compact_scatter(1);
         for (int d = 0; d < dims; ++d) {
             const std::size_t dd = static_cast<std::size_t>(d);
-            if (!use_group_owner_scatter[dd]) {
+            if (use_group_owner_scatter[dd]) continue;
+            if (compact_scatter[dd].ready()) {
+                tls_zt[dd].assign(1U, Eigen::VectorXd(static_cast<Eigen::Index>(compact_scatter[dd].level.size())));
+            } else {
                 tls_zt[dd].assign(
                     static_cast<std::size_t>(scatter_chunks_per_dim[dd]),
                     Eigen::VectorXd::Zero(groups_per_dim[dd]));
@@ -22898,6 +23950,12 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
             if (use_group_owner_scatter[static_cast<std::size_t>(d)]) {
                 continue;
             }
+            if (compact_scatter[static_cast<std::size_t>(d)].ready()) {
+                // A lane adds its chunks one after the other: one is enough.
+                local_tls[static_cast<std::size_t>(d)].assign(
+                    1U, Eigen::VectorXd(compact_scatter[static_cast<std::size_t>(d)].widest));
+                continue;
+            }
             const int scatter_chunks =
                 scatter_chunks_per_dim[static_cast<std::size_t>(d)];
             local_tls[static_cast<std::size_t>(d)].assign(
@@ -22942,6 +24000,29 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
             const int* gid = gid_ptrs[static_cast<std::size_t>(d)];
             const int scatter_team =
                 std::max(1, std::min(threads, chunk_count));
+            const CompactChunkScatter& compact = compact_scatter[static_cast<std::size_t>(d)];
+            if (compact.ready() && tls_override != nullptr) {
+                double* const partial = chunks[0].data();
+                const int* const slot = compact.slot.data();
+                for (int chunk = 0; chunk < chunk_count; ++chunk) {
+                    const int* const level = compact.level.data() + compact.first[static_cast<std::size_t>(chunk)];
+                    const int held = compact.first[static_cast<std::size_t>(chunk) + 1U] -
+                                     compact.first[static_cast<std::size_t>(chunk)];
+                    std::fill(partial, partial + held, 0.0);
+                    const int begin = deterministic_chunk_begin(n, chunk, chunk_count);
+                    const int end = deterministic_chunk_end(n, chunk, chunk_count);
+                    for (int i = begin; i < end; ++i) {
+                        const double sw = unit_weights ? 1.0 : sqrt_weights[i];
+                        partial[slot[i]] += sw * u_ptr[i];
+                    }
+                    for (int k = 0; k < held; ++k) {
+                        out_seg[level[k]] += partial[k];
+                    }
+                }
+                Eigen::Map<Eigen::VectorXd> scaled(out_seg, groups);
+                scaled.array() *= column_scale.segment(offset, groups).array();
+                continue;
+            }
             ParallelWorkObserver* region_observer = nullptr;
 #ifdef HDFE_USE_OPENMP
             if (!omp_in_parallel()) {
@@ -22958,10 +24039,20 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
                 if (region_observer) {
                     region_observer->observe_work();
                 }
-                Eigen::VectorXd& local = chunks[static_cast<std::size_t>(chunk)];
-                local.setZero();
                 const int begin = deterministic_chunk_begin(n, chunk, chunk_count);
                 const int end = deterministic_chunk_end(n, chunk, chunk_count);
+                if (compact.ready()) {
+                    double* const partial = chunks[0].data() + compact.first[static_cast<std::size_t>(chunk)];
+                    std::fill(partial, chunks[0].data() + compact.first[static_cast<std::size_t>(chunk) + 1U], 0.0);
+                    const int* const slot = compact.slot.data();
+                    for (int i = begin; i < end; ++i) {
+                        const double sw = unit_weights ? 1.0 : sqrt_weights[i];
+                        partial[slot[i]] += sw * u_ptr[i];
+                    }
+                    continue;
+                }
+                Eigen::VectorXd& local = chunks[static_cast<std::size_t>(chunk)];
+                local.setZero();
                 for (int i = begin; i < end; ++i) {
                     const double sw = unit_weights ? 1.0 : sqrt_weights[i];
                     local[gid[i]] += sw * u_ptr[i];
@@ -22971,8 +24062,17 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
                 region_observer->end_region();
             }
             Eigen::Map<Eigen::VectorXd> out_seg_vec(out_seg, groups);
-            for (const auto& local : chunks) {
-                out_seg_vec.noalias() += local;
+            if (compact.ready()) {
+                // The levels of all the chunks, in chunk order.
+                const double* const partial = chunks[0].data();
+                const std::size_t held = compact.level.size();
+                for (std::size_t k = 0; k < held; ++k) {
+                    out_seg[compact.level[k]] += partial[k];
+                }
+            } else {
+                for (const auto& local : chunks) {
+                    out_seg_vec.noalias() += local;
+                }
             }
             Eigen::Map<Eigen::VectorXd> scaled(out_seg, groups);
             scaled.array() *= column_scale.segment(offset, groups).array();
@@ -22991,7 +24091,7 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
         opt::start(OptFeature::Preconditioner);
         mlsmr_preconditioner = build_mlsmr_additive_preconditioner(
             indexers, offsets, groups_per_dim, diagA, weight_ptr, unit_weights,
-            use_lsmr_column_scaling, n);
+            use_lsmr_column_scaling, n, options.mlsmr_star_nodes);
         mlsmr_preconditioner.configure_apply();
     }
 
@@ -24622,6 +25722,8 @@ AbsorptionResult absorb_fixed_effects_mlsmr(const Eigen::VectorXd& y,
         if (trace && !lockstep) batch_phase = std::make_unique<MlsmrPhaseTrace>();
         if (lockstep) {
             mlsmr_solve_lockstep(alphas, rhs_iters, rhs_ok, rhs_diagnostics);
+        } else {
+            prepare_compact_scatter(rhs_count);
         }
 #ifdef HDFE_USE_OPENMP
         batch_threads = std::max(1, std::min(threads, rhs_count));
@@ -25385,6 +26487,211 @@ static double fe_collinear_centred_sum_of_squares(const double* x, int n) {
     return static_cast<double>(css);
 }
 
+#if HDFE_CERTIFICATE_COMPACT_STATA
+namespace {
+
+struct CompactCertificate {
+    bool enabled;
+    bool used = false;
+};
+
+struct CompactPlan {
+    std::size_t map_words = 0, value_words = 0, dense_bytes = 0, scratch_bytes = 0;
+    const char* reason = "shape";
+
+    bool admit(int n, int groups, int columns, int chunks) noexcept {
+        if (n <= 0 || groups <= 0 || columns <= 0 || chunks <= 0 || chunks > n) return false;
+        const int longest = n / chunks + (n % chunks != 0);
+        if (longest > std::numeric_limits<std::uint16_t>::max()) {
+            reason = "block_width";
+            return false;
+        }
+        if (groups <= longest) return false;
+
+        using Size = std::size_t;
+        Size map_bytes, positions, value_bytes;
+        reason = "overflow";
+        if (__builtin_mul_overflow(Size(chunks), Size(groups), &map_words) ||
+            __builtin_mul_overflow(map_words, sizeof(std::uint16_t), &map_bytes) ||
+            __builtin_mul_overflow(map_words, Size(columns), &dense_bytes) ||
+            __builtin_mul_overflow(dense_bytes, sizeof(double), &dense_bytes) ||
+            __builtin_add_overflow(Size(n), Size(chunks), &positions) ||
+            __builtin_mul_overflow(positions, Size(columns), &value_words) ||
+            __builtin_mul_overflow(value_words, sizeof(double), &value_bytes) ||
+            __builtin_add_overflow(map_bytes, value_bytes, &scratch_bytes)) return false;
+        if (scratch_bytes >= dense_bytes) {
+            reason = "no_saving";
+            return false;
+        }
+        if (scratch_bytes > kDeterministicScatterScratchBytes) {
+            reason = "budget";
+            return false;
+        }
+        reason = "none";
+        return true;
+    }
+};
+
+// The same control mask as rhs_groups. Ignore status flags, retain DAZ
+// and FTZ. A block's owner in the dynamic scatter is not predictable.
+struct CompactControls {
+    unsigned short x87;
+    unsigned mxcsr;
+
+    static CompactControls read() noexcept {
+        CompactControls fp;
+        __asm__ __volatile__("fnstcw %0" : "=m"(fp.x87) : : "memory");
+        __asm__ __volatile__("stmxcsr %0" : "=m"(fp.mxcsr) : : "memory");
+        fp.mxcsr &= ~0x3fU;
+        return fp;
+    }
+
+    void check_team(int team, int& rejected) const noexcept {
+        const auto fp = read();
+        if (omp_get_num_threads() != team || fp.x87 != x87 || fp.mxcsr != mxcsr ||
+            (fp.x87 & 0x0c3fU) != 0x003fU || (fp.mxcsr & 0x7f80U) != 0x1f80U) {
+#pragma omp atomic update
+            ++rejected;
+        }
+#pragma omp barrier
+    }
+};
+
+struct CompactPartials {
+    std::unique_ptr<std::uint16_t[]> map;
+    std::unique_ptr<double[]> values;
+
+    XHDFE_EXACT_FP
+    void scatter(int n, int groups, int columns, int chunks, int chunk,
+                 const int* ids, const double* const* column) const {
+        XHDFE_EXACT_FP_BODY
+        const int begin = deterministic_parallel_chunk_begin(n, chunk, chunks);
+        const int end = deterministic_parallel_chunk_end(n, chunk, chunks);
+        auto* const slots = map.get() + std::size_t(chunk) * groups;
+        double* const base = values.get() + (std::size_t(begin) + chunk) * columns;
+        std::fill(slots, slots + groups, std::uint16_t{0});
+        std::fill(base, base + columns, 0.0);
+        int next = 0;
+        for (int row = begin; row < end; ++row) {
+            auto& slot = slots[ids[row]];
+            if (slot == 0) {
+                slot = static_cast<std::uint16_t>(++next);
+                std::fill(base + std::size_t(slot) * columns,
+                          base + (std::size_t(slot) + 1) * columns, 0.0);
+            }
+            double* const out = base + std::size_t(slot) * columns;
+            for (int c = 0; c < columns; ++c) {
+                out[c] = target_mul_add(1.0, column[c][row], out[c]);
+            }
+        }
+    }
+
+    const double* partial(int n, int groups, int columns, int chunks, int chunk, int group) const {
+        const auto start = std::size_t(deterministic_parallel_chunk_begin(n, chunk, chunks)) + chunk;
+        const auto index = map[std::size_t(chunk) * groups + group];
+        return values.get() + (start + index) * columns;
+    }
+
+    void join(int n, int groups, int columns, int chunks, int group, double* sums) const {
+        double* const total = sums + std::size_t(group) * columns;
+        const double* const first = partial(n, groups, columns, chunks, 0, group);
+        std::copy(first, first + columns, total);
+        // Keep every addition, including the positive zeros of absent levels.
+        for (int chunk = 1; chunk < chunks; ++chunk) {
+            certificate_add_totals(partial(n, groups, columns, chunks, chunk, group), columns, total);
+        }
+    }
+};
+
+void compact_certificate_sums(CompactCertificate& compact, std::size_t dim, int n, int groups,
+                              const int* ids, const int* group_ptr, const double* const* column,
+                              int columns, int chunks, int team, double* sums, double* operator_sums) {
+    using Clock = std::chrono::steady_clock;
+    const bool profile = cpu_profile_enabled();
+    Clock::time_point start, prepared, scattered, joined;
+    if (profile) start = Clock::now();
+    CompactPlan plan;
+    bool used = false;
+    if (!compact.enabled) {
+        plan.reason = "disabled";
+    } else if (group_ptr) {
+        plan.reason = "ordered";
+    } else if (plan.admit(n, groups, columns, chunks)) {
+        // The operator is independent. A later fallback asks for the level
+        // sums alone, after both private arrays have left scope.
+#pragma omp parallel for schedule(static) num_threads(team) if(team > 1)
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            operator_sums[chunk] = certificate_weight_squares(
+                deterministic_parallel_chunk_begin(n, chunk, chunks),
+                deterministic_parallel_chunk_end(n, chunk, chunks), nullptr);
+        }
+        operator_sums = nullptr;
+        const auto caller = CompactControls::read();
+        CompactPartials partials;
+        partials.map.reset(new (std::nothrow) std::uint16_t[plan.map_words]);
+        if (partials.map) partials.values.reset(new (std::nothrow) double[plan.value_words]);
+        if (!partials.map || !partials.values) {
+            plan.reason = partials.map ? "allocation_values" : "allocation_map";
+        } else {
+            if (profile) prepared = Clock::now();
+            int rejected = 0;
+#pragma omp parallel num_threads(team) if(team > 1)
+            {
+                caller.check_team(team, rejected);
+                if (!rejected) {
+#pragma omp for schedule(dynamic, 1)
+                    for (int chunk = 0; chunk < chunks; ++chunk) {
+                        partials.scatter(n, groups, columns, chunks, chunk, ids, column);
+                    }
+                }
+            }
+            if (rejected) {
+                plan.reason = "scatter_controls";
+            } else {
+                if (profile) scattered = Clock::now();
+#pragma omp parallel num_threads(team) if(team > 1)
+                {
+                    caller.check_team(team, rejected);
+                    if (!rejected) {
+#pragma omp for schedule(static)
+                        for (int group = 0; group < groups; ++group) {
+                            partials.join(n, groups, columns, chunks, group, sums);
+                        }
+                    }
+                }
+                if (rejected) {
+                    plan.reason = "join_controls";
+                } else {
+                    if (profile) joined = Clock::now();
+                    used = compact.used = true;
+                }
+            }
+        }
+    }
+    if (!used) {
+        certificate_level_sums(n, groups, ids, group_ptr, column, columns, nullptr, chunks, team,
+                               sums, operator_sums);
+    }
+    if (profile) {
+        const auto stop = Clock::now();
+        std::cerr << "cpu_profile label=certificate_compact dim=" << dim << " used=" << used
+                  << " reason=" << plan.reason << " chunks=" << chunks << " team=" << team
+                  << " rows=" << n << " groups=" << groups << " columns=" << columns
+                  << " dense_bytes=" << plan.dense_bytes << " scratch_bytes=" << plan.scratch_bytes;
+        if (used) {
+            using Ms = std::chrono::duration<double, std::milli>;
+            std::cerr << " prepare_ms=" << Ms(prepared - start).count()
+                      << " scatter_ms=" << Ms(scattered - prepared).count()
+                      << " join_ms=" << Ms(joined - scattered).count()
+                      << " total_ms=" << Ms(stop - start).count();
+        }
+        std::cerr << '\n';
+    }
+}
+
+}  // namespace
+#endif
+
 // certify_absorption_result(), and certify_tier_absorption() with the tier's codes
 // (tier_codes, one entry per effect of fes; see indexer_from_tier_codes()).
 static void certify_absorption_impl(
@@ -25396,7 +26703,17 @@ static void certify_absorption_impl(
     const std::vector<HeterogeneousSlopeTerm>& slopes,
     AbsorptionResult& result,
     const GroupIndividualStructure* group_individual,
-    std::vector<TierFeCodes>* tier_codes) {
+    std::vector<TierFeCodes>* tier_codes
+#ifdef XHDFE_TIER_RAW_STATS
+    , TierRawStats* raw_stats = nullptr
+#if HDFE_POST_ABSORB_ENABLED
+    , PostAbsorbCertificate* fused_certificate = nullptr
+#endif
+#endif
+#if HDFE_CERTIFICATE_COMPACT_STATA
+    , CompactCertificate* compact = nullptr
+#endif
+    ) {
     ScopedAuditEnvironment audit_environment;
     // Package B, stage 2a': the reuse request of the raw norms (below), read and
     // cleared first, so that no early return leaves it set.
@@ -25406,6 +26723,8 @@ static void certify_absorption_impl(
     result.abs_residual_rel = 0.0;
     result.strict_cpu_max_abs_mean = -1.0;
     result.weighted_gs_moments_met = true;
+    result.weighted_level_rel = 0.0;
+    result.weighted_rows_met = true;
     result.slope_block_checked = false;
     result.slope_block_residual_rel = 0.0;
     result.slope_block_frobenius_rel = 0.0;
@@ -25498,8 +26817,46 @@ static void certify_absorption_impl(
     const bool reuse_raw_norms =
         reuse_raw_norms_requested &&
         result.raw_original_norm_sq.size() == static_cast<std::size_t>(rhs_count);
+    const bool fused_passes = fused_passes_enabled();
+    // The sums of the original columns, which the dominant-origin test at the end reads.
+    const bool raw_sums_wanted = fused_passes && !reuse_raw_norms && n > 0 && !fes.empty() && slopes.empty() &&
+        group_individual == nullptr && options.tolerance_mode == ToleranceMode::ReghdfeComparable;
+    std::vector<double> raw_sums;
+    std::vector<double> raw_weighted_squares;  // formed with them when weighted_gs_scope below will ask for it
     if (reuse_raw_norms) {
         original_norm_sq = result.raw_original_norm_sq;
+#ifdef XHDFE_TIER_RAW_STATS
+        if (raw_stats) {
+            if (raw_stats->audit) {
+                for (int rhs = 0; rhs < rhs_count; ++rhs) {
+                    const double* values = rhs == 0 ? y.data() : X.col(rhs - 1).data();
+                    const double old = deterministic_sumsq_raw(values, n, threads, options.parallel_observer);
+                    if (!raw_same_word(old, raw_stats->norm[rhs])) {
+                        std::cerr << "cpu_profile label=tier_raw_mismatch kind=norm col=" << rhs << '\n';
+                        throw std::runtime_error("Raw certificate norm differs");
+                    }
+                }
+            }
+            raw_stats->norms_used = true;
+        }
+#endif
+    } else if (raw_sums_wanted) {
+        // The squares and the sums of a column, block by block: the columns cross the memory once.
+        raw_sums.resize(static_cast<std::size_t>(rhs_count));
+        std::vector<double> both(2U * static_cast<std::size_t>(rhs_count));
+        std::vector<const double*> raw_columns(static_cast<std::size_t>(rhs_count));
+        for (int rhs = 0; rhs < rhs_count; ++rhs) {
+            raw_columns[static_cast<std::size_t>(rhs)] = rhs == 0 ? y.data() : X.col(rhs - 1).data();
+        }
+        const bool weigh = options.certify_weighted_tier && !unit_weights && !result.gpu_used;
+        if (weigh) raw_weighted_squares.resize(static_cast<std::size_t>(rhs_count));
+        raw_squares_and_sums(raw_columns.data(), rhs_count, n, threads, both.data(), options.parallel_observer,
+                             weigh ? weight_ptr : nullptr, raw_weighted_squares.data());
+        for (int rhs = 0; rhs < rhs_count; ++rhs) {
+            const std::size_t index = static_cast<std::size_t>(rhs);
+            original_norm_sq[index] = static_cast<long double>(both[2U * index]);
+            raw_sums[index] = both[2U * index + 1U];
+        }
     } else {
     original_norm_sq[0] = static_cast<long double>(
         deterministic_sumsq_raw(y.data(), n, threads,
@@ -25512,6 +26869,7 @@ static void certify_absorption_impl(
     }
     }
     result.raw_original_norm_sq = original_norm_sq;
+    result.raw_original_columns = X.outerStride() == X.rows() ? X.data() : nullptr;
     if (slope_block_scope) {
         for (int rhs = 0; rhs < rhs_count; ++rhs) {
             slope_weighted_transformed_norm_sq[static_cast<std::size_t>(rhs)] =
@@ -25569,7 +26927,8 @@ static void certify_absorption_impl(
                     std::numeric_limits<double>::epsilon() * raw_ss;
                 annihilated = !(centered_ss > 0.0) ||
                               tilde_ss <= kFeCollinearTol * centered_ss ||
-                              tilde_ss <= rounding_floor;
+                              tilde_ss <= rounding_floor ||
+                              tilde_ss <= options.fe_collinear_projection_floor * raw_ss;
             }
             if (!annihilated) {
                 continue;
@@ -25587,21 +26946,31 @@ static void certify_absorption_impl(
     const bool strict_cpu_projection = !result.gpu_used && !canonical_group_scope &&
         slopes.empty() && strict_residual_tolerance_mode(options) &&
         result.strict_cpu_projection_method != AbsorptionMethod::Auto;
-    const bool weighted_gs_scope = options.certify_weighted_gauss_seidel &&
-        !result.gpu_used && !result.mlsmr_used && !result.schwarz_used &&
-        !options.use_sparse_solver && !options.use_krylov &&
-        !unit_weights && !canonical_group_scope && slopes.empty() &&
-        indexers.size() == 3;
+    // abs_residual_rel is scaled by sqrt(sum w^2), which a single large weight
+    // dominates: the moments are therefore also read on the scale of the weights,
+    // here and in the reduced tier's attempt with weights.
+    const bool weighted_gs_scope = !result.gpu_used && !unit_weights &&
+        !canonical_group_scope && slopes.empty() &&
+        (options.certify_weighted_tier ||
+         (options.certify_weighted_gauss_seidel && !result.mlsmr_used && !result.schwarz_used &&
+          !options.use_sparse_solver && !options.use_krylov && indexers.size() == 3));
     const double weighted_gs_moment_limit = std::max(
         effective_absorption_tolerance(options), 64.0 * std::numeric_limits<double>::epsilon());
+    const bool weighted_level_scope = !unit_weights &&
+        (options.weighted_sweep_finish || options.weighted_rows || options.certify_weighted_tier) &&
+        !result.gpu_used && !result.mlsmr_used && !result.schwarz_used &&
+        !canonical_group_scope && slopes.empty();
+    std::vector<long double> weighted_level_sq(
+        weighted_level_scope ? static_cast<std::size_t>(rhs_count) : 0, 0.0L);
     std::vector<double> weighted_gs_norms;
     if (weighted_gs_scope) {
         weighted_gs_norms.resize(rhs_count);
         for (int rhs = 0; rhs < rhs_count; ++rhs) {
             const double* raw = rhs == 0 ? y.data() : X.col(rhs - 1).data();
-            weighted_gs_norms[rhs] = std::sqrt(deterministic_chunked_sum<int>(
-                n, threads, [&](int i) { return (weight_ptr[i] * raw[i]) * raw[i]; },
-                options.parallel_observer));
+            weighted_gs_norms[rhs] = std::sqrt(!raw_weighted_squares.empty() ? raw_weighted_squares[rhs]
+                : deterministic_chunked_sum<int>(
+                      n, threads, [&](int i) { return (weight_ptr[i] * raw[i]) * raw[i]; },
+                      options.parallel_observer));
         }
     }
     // A small RMS can hide a failed individual column in grouped sweeps.
@@ -25662,6 +27031,74 @@ static void certify_absorption_impl(
     int slope_worst_fe = -1;
     int slope_worst_moment = -1;
     bool slope_block_finite = true;
+#ifdef XHDFE_SOLVE_CERT
+    const bool pair_scope = raw_stats && raw_stats->norms_used && reuse_raw_norms && unit_weights &&
+        !result.n1_fe && !result.gpu_used && result.iterations == 1 && !canonical_group_scope &&
+        !slope_block_scope && slopes.empty() && indexers.size() == 3 && rhs_count == 11 &&
+        options.num_threads_explicit && options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+        indexers[1].group_ids.size() == static_cast<std::size_t>(n) && indexers[2].group_ids.size() == static_cast<std::size_t>(n) &&
+        indexer_has_contiguous_groups(indexers[0], n) &&
+        !indexer_has_contiguous_groups(indexers[1], n) && !indexer_has_contiguous_groups(indexers[2], n);
+    CertificateMatrix pair_second;
+    std::vector<double> pair_operator;
+    const int* pair_second_ids = nullptr;
+    const double* pair_y = nullptr;
+    const double* pair_X = nullptr;
+    bool pair_ready = false;
+    const char* pair_audit_switch = std::getenv("XHDFE_SOLVE_CERT_AUDIT");
+    const bool pair_audit = pair_scope && pair_audit_switch && std::strcmp(pair_audit_switch, "1") == 0;
+#endif
+#if HDFE_CERT_TRIPLE_ENABLED
+    const char* triple_disable = std::getenv("XHDFE_PERIODIC_PREP_DISABLE");
+    const bool triple_off = triple_disable && std::strcmp(triple_disable, "1") == 0;
+    const bool triple_scope = pair_scope && !triple_off && !strict_cpu_projection && result.X_tilde.rows() == n &&
+        result.X_tilde.cols() + 1 == rhs_count && result.X_tilde.outerStride() == n && result.X_tilde.innerStride() == 1;
+    const char* triple_audit_switch = std::getenv("XHDFE_PERIODIC_PREP_AUDIT");
+    const bool triple_audit = triple_scope && (pair_audit || (triple_audit_switch && std::strcmp(triple_audit_switch, "1") == 0)
+#if HDFE_POST_ABSORB_ENABLED
+        || post_absorb_audit()
+#endif
+        );
+    const bool triple_trace = cpu_profile_enabled() || triple_audit;
+    CertificateMatrix triple_firm, triple_year;
+    std::vector<double> triple_operator;
+    const int* triple_ptr = nullptr;
+    const int* triple_ids1 = nullptr;
+    const int* triple_ids2 = nullptr;
+    const double* triple_y = nullptr;
+    const double* triple_X = nullptr;
+    bool triple_ready = false;
+    auto discard_triple = [&]() {
+        triple_firm.resize(0, 0); triple_year.resize(0, 0); triple_operator.clear(); triple_ready = false;
+    };
+    if (triple_off && pair_scope && (cpu_profile_enabled() || pair_audit))
+        std::cerr << "cpu_profile label=certificate_triple used=0 reason=disabled\n";
+#endif
+#if HDFE_POST_ABSORB_ENABLED
+    bool tiled_ready = false;
+    int tiled_ptr_workers = 0;
+    if (fused_certificate && fused_certificate->ready) {
+        const auto& f = *fused_certificate;
+        bool same_codes = triple_scope && post_absorb_enabled() && tier_codes && tier_codes->size() == 3 &&
+            f.n == n && f.threads == threads && f.controls == post_absorb_controls() && f.residual_y == result.y_tilde.data() &&
+            f.residual_x == result.X_tilde.data() && !f.partial &&
+            f.operator0.size() == static_cast<std::size_t>(f.chunks0) && f.operator12.size() == kPostAbsorbChunks;
+        for (int d = 0; d < 3 && same_codes; ++d) {
+            const auto& idx = indexers[d];
+            const auto& given = (*tier_codes)[d];
+            same_codes = sparse_rank::indexer_numbers_by_rank(n, given.min_id, given.max_id, given.levels) &&
+                idx.num_groups == f.groups[d] && idx.group_ids.data() == f.ids[d] &&
+                f.sums[d].rows() == idx.num_groups && f.sums[d].cols() == rhs_count &&
+                deterministic_scatter_chunk_count(n, idx.num_groups, rhs_count) == (d == 0 ? f.chunks0 : kPostAbsorbChunks);
+        }
+        tiled_ready = same_codes && post_absorb_match_ptr(indexers[0].group_ptr.data(), indexers[0].group_ptr.size(),
+            f.groups[0], f.q, threads, f.controls, tiled_ptr_workers);
+        if (!tiled_ready) {
+            fused_certificate->discard("identity");
+            if (triple_trace) std::cerr << "cpu_profile label=post_absorb_certificate_consume used=0 reason=identity\n";
+        }
+    }
+#endif
     for (std::size_t dim = 0; dim < indexers.size(); ++dim) {
         auto dim_t0 = std::chrono::steady_clock::now();
         const FeIndexer& indexer = indexers[dim];
@@ -25715,7 +27152,39 @@ static void certify_absorption_impl(
             values_per_group == rhs_count &&
             mlsmr_env_enabled("XHDFE_CERTIFICATE_TEAM", true);
         CertificateMatrix sums;
+#if HDFE_POST_ABSORB_ENABLED
+        if (dim == 0 && tiled_ready && !plain_sums) {
+            fused_certificate->discard("certificate_route");
+            tiled_ready = false;
+            if (triple_trace) std::cerr << "cpu_profile label=post_absorb_certificate_consume used=0 reason=certificate_route\n";
+        }
+#endif
+#if HDFE_CERT_TRIPLE_ENABLED
+        if (dim > 0 && triple_ready && !plain_sums) {
+            discard_triple();
+            if (triple_trace) std::cerr << "cpu_profile label=certificate_triple_consume dim=" << dim << " used=0\n";
+        }
+#endif
+#ifdef XHDFE_SOLVE_CERT
+        if (dim == 2 && pair_ready && !plain_sums) {
+            pair_ready = false;
+            pair_second.resize(0, 0);
+            pair_operator.clear();
+            if (cpu_profile_enabled() || pair_audit)
+                std::cerr << "cpu_profile label=certificate_pair_consume dim=2 used=0\n";
+        }
+#endif
         if (plain_sums) {
+#ifdef XHDFE_SOLVE_CERT
+            if (!(dim == 2 && pair_ready)
+#if HDFE_CERT_TRIPLE_ENABLED
+                && !(dim > 0 && triple_ready)
+#if HDFE_POST_ABSORB_ENABLED
+                && !(dim == 0 && tiled_ready)
+#endif
+#endif
+                )
+#endif
             sums.resize(indexer.num_groups, values_per_group);
             std::vector<const double*> columns(static_cast<std::size_t>(rhs_count));
             columns[0] = result.y_tilde.data();
@@ -25724,12 +27193,192 @@ static void certify_absorption_impl(
                     result.X_tilde.col(rhs - 1).data();
             }
             std::vector<double> operator_sums(static_cast<std::size_t>(chunk_count));
+#if HDFE_CERT_TRIPLE_ENABLED
+            bool tripled = false;
+#if HDFE_POST_ABSORB_ENABLED
+            if (dim == 0 && tiled_ready) {
+                auto& f = *fused_certificate;
+                sums = std::move(f.sums[0]);
+                triple_firm = std::move(f.sums[1]);
+                triple_year = std::move(f.sums[2]);
+                operator_sums = std::move(f.operator0);
+                triple_operator = std::move(f.operator12);
+                triple_ptr = indexer.group_ptr.data();
+                triple_ids1 = indexers[1].group_ids.data(); triple_ids2 = indexers[2].group_ids.data();
+                triple_y = result.y_tilde.data(); triple_X = result.X_tilde.data();
+                triple_ready = tripled = true;
+                tiled_ready = false;
+                if (triple_trace)
+                    std::cerr << "cpu_profile label=post_absorb_certificate_consume used=1 reason=none code_identity=1 ptr_words="
+                        << indexer.group_ptr.size() << " ptr_workers=" << tiled_ptr_workers << '\n';
+                f.discard("consumed");
+            } else
+#endif
+            if (triple_scope && dim == 0) {
+                const int chunks12 = deterministic_scatter_chunk_count(n, indexers[1].num_groups, rhs_count);
+                TripleCertificateReport report;
+                const auto triple_start = std::chrono::steady_clock::now();
+                if (chunks12 == deterministic_scatter_chunk_count(n, indexers[2].num_groups, rhs_count)) {
+                    const auto plan = certificate_triple_budget(n, indexer.num_groups, indexers[1].num_groups, indexers[2].num_groups,
+                        rhs_count, chunk_count, chunks12, threads, kDeterministicScatterScratchBytes);
+                    if (plan.wave) {
+                        try {
+                            triple_firm.resize(indexers[1].num_groups, rhs_count);
+                            triple_year.resize(indexers[2].num_groups, rhs_count);
+                            triple_operator.resize(chunks12);
+                            report = certificate_triple_level_sums(n, indexer.num_groups, indexers[1].num_groups, indexers[2].num_groups,
+                                indexer.group_ptr.data(), indexers[1].group_ids.data(), indexers[2].group_ids.data(), columns.data(), rhs_count,
+                                chunk_count, chunks12, threads, kDeterministicScatterScratchBytes, sums.data(), triple_firm.data(),
+                                triple_year.data(), operator_sums.data(), triple_operator.data(), triple_trace);
+                        } catch (const std::bad_alloc&) {
+                            report.reason = "allocation";
+                        }
+                    }
+                }
+                const double triple_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - triple_start).count();
+                tripled = std::strcmp(report.reason, "none") == 0;
+                if (tripled) {
+                    triple_ready = true;
+                    triple_ptr = indexer.group_ptr.data(); triple_ids1 = indexers[1].group_ids.data(); triple_ids2 = indexers[2].group_ids.data();
+                    triple_y = result.y_tilde.data(); triple_X = result.X_tilde.data();
+                } else discard_triple();
+                if (triple_trace)
+                    std::cerr << "cpu_profile label=certificate_triple used=" << tripled << " reason=" << report.reason
+                        << " groups0=" << indexer.num_groups << " groups1=" << indexers[1].num_groups << " groups2=" << indexers[2].num_groups
+                        << " chunks0=" << chunk_count << " chunks=" << chunks12 << " wave=" << report.plan.wave << " team=" << report.team
+                        << " output_bytes=" << report.plan.output_bytes << " scratch_bytes=" << report.plan.scratch_bytes
+                        << " reserved_bytes=" << report.plan.reserved_bytes << " complete_groups=" << report.complete_groups
+                        << " boundary_groups=" << report.boundary_groups << " boundary_rows=" << report.boundary_rows
+                        << " ptr_workers=" << report.ptr_workers << " scatter_workers=" << report.scatter_workers << " reduce_workers=" << report.reduce_workers
+                        << " repair_workers=" << report.repair_workers << " operator_workers=" << report.operator_workers
+                        << " reread_words=" << report.boundary_rows * rhs_count << " seconds=" << triple_seconds << '\n';
+            } else if (dim > 0 && triple_ready) {
+                CertificateMatrix& cached = dim == 1 ? triple_firm : triple_year;
+                tripled = triple_scope && cached.rows() == indexer.num_groups && cached.cols() == rhs_count &&
+                    triple_operator.size() == static_cast<std::size_t>(chunk_count) && triple_ptr == indexers[0].group_ptr.data() &&
+                    triple_ids1 == indexers[1].group_ids.data() && triple_ids2 == indexers[2].group_ids.data() &&
+                    triple_y == result.y_tilde.data() && triple_X == result.X_tilde.data();
+                if (tripled) {
+                    sums = std::move(cached);
+                    operator_sums = triple_operator;
+                    if (dim == 2) discard_triple();
+                } else discard_triple();
+                if (triple_trace) std::cerr << "cpu_profile label=certificate_triple_consume dim=" << dim << " used=" << tripled << '\n';
+            }
+            if (tripled && triple_audit) {
+                const auto audit_start = std::chrono::steady_clock::now();
+                CertificateMatrix reference(indexer.num_groups, rhs_count);
+                std::vector<double> reference_operator(static_cast<std::size_t>(chunk_count));
+                certificate_level_sums(n, indexer.num_groups, indexer.group_ids.data(),
+                    indexer_has_contiguous_groups(indexer, n) ? indexer.group_ptr.data() : nullptr, columns.data(), rhs_count,
+                    nullptr, chunk_count, threads, reference.data(), reference_operator.data());
+                std::size_t mismatches = 0;
+                for (Eigen::Index i = 0; i < reference.size(); ++i) mismatches += !raw_same_word(reference.data()[i], sums.data()[i]);
+                for (int chunk = 0; chunk < chunk_count; ++chunk) mismatches += !raw_same_word(reference_operator[chunk], operator_sums[chunk]);
+                const auto audit_time = std::chrono::steady_clock::now() - audit_start;
+                dim_t0 += audit_time;
+                std::cerr << "cpu_profile label=certificate_triple_audit dim=" << dim << " words=" << reference.size()
+                          << " operator_words=" << chunk_count << " mismatches=" << mismatches
+                          << " seconds=" << std::chrono::duration<double>(audit_time).count() << '\n';
+                if (mismatches) throw std::runtime_error("Triple certificate differs from the original");
+            }
+            if (!tripled && !(dim == 2 && pair_ready) && (sums.rows() != indexer.num_groups || sums.cols() != values_per_group))
+                sums.resize(indexer.num_groups, values_per_group);
+#endif
+#ifdef XHDFE_SOLVE_CERT
+            bool paired = false;
+            if (
+#if HDFE_CERT_TRIPLE_ENABLED
+                !tripled &&
+#endif
+                pair_scope && dim == 1 &&
+                chunk_count == deterministic_scatter_chunk_count(n, indexers[2].num_groups, rhs_count)) {
+                std::size_t words = 0, scratch_bytes = 0;
+                const char* reason = "shape_or_budget";
+                if (certificate_pair_budget(n, indexer.num_groups, indexers[2].num_groups, rhs_count,
+                                            chunk_count, threads, kDeterministicScatterScratchBytes, words)) {
+                    try {
+                        pair_second.resize(indexers[2].num_groups, rhs_count);
+                        reason = certificate_pair_level_sums(n, indexer.num_groups, indexers[2].num_groups,
+                            indexer.group_ids.data(), indexers[2].group_ids.data(), columns.data(), rhs_count,
+                            chunk_count, threads, kDeterministicScatterScratchBytes, sums.data(), pair_second.data(),
+                            operator_sums.data(), scratch_bytes);
+                        if (std::strcmp(reason, "none") == 0) {
+                            pair_operator = operator_sums;
+                            pair_second_ids = indexers[2].group_ids.data();
+                            pair_y = result.y_tilde.data();
+                            pair_X = result.X_tilde.data();
+                            paired = pair_ready = true;
+                        }
+                    } catch (const std::bad_alloc&) { reason = "allocation"; }
+                }
+                if (!paired) { pair_ready = false; pair_second.resize(0, 0); pair_operator.clear(); }
+                if (cpu_profile_enabled() || pair_audit)
+                    std::cerr << "cpu_profile label=certificate_pair used=" << paired << " reason=" << reason
+                              << " groups1=" << indexer.num_groups << " groups2=" << indexers[2].num_groups
+                              << " chunks=" << chunk_count << " columns=" << rhs_count << " team=" << threads
+                              << " scratch_bytes=" << scratch_bytes << '\n';
+                if (paired && pair_audit) {
+                    const auto audit_t0 = std::chrono::steady_clock::now();
+                    for (int d = 1; d <= 2; ++d) {
+                        const FeIndexer& idx = indexers[d];
+                        CertificateMatrix reference(idx.num_groups, rhs_count);
+                        std::vector<double> reference_operator(static_cast<std::size_t>(chunk_count));
+                        certificate_level_sums(n, idx.num_groups, idx.group_ids.data(), nullptr, columns.data(),
+                            rhs_count, nullptr, chunk_count, threads, reference.data(), reference_operator.data());
+                        const CertificateMatrix& actual = d == 1 ? sums : pair_second;
+                        std::size_t mismatches = 0;
+                        for (Eigen::Index i = 0; i < reference.size(); ++i)
+                            mismatches += !raw_same_word(reference.data()[i], actual.data()[i]);
+                        for (int chunk = 0; chunk < chunk_count; ++chunk)
+                            mismatches += !raw_same_word(reference_operator[chunk], operator_sums[chunk]);
+                        std::cerr << "cpu_profile label=certificate_pair_audit dim=" << d << " words=" << reference.size()
+                                  << " operator_words=" << chunk_count << " mismatches=" << mismatches << '\n';
+                        if (mismatches) throw std::runtime_error("Paired certificate differs from the original");
+                    }
+                    const auto audit_time = std::chrono::steady_clock::now() - audit_t0;
+                    dim_t0 += audit_time;
+                    std::cerr << "cpu_profile label=certificate_pair_audit_ms ms="
+                              << std::chrono::duration<double, std::milli>(audit_time).count() << '\n';
+                }
+            } else if (
+#if HDFE_CERT_TRIPLE_ENABLED
+                !tripled &&
+#endif
+                dim == 2 && pair_ready) {
+                paired = pair_scope && pair_second.rows() == indexer.num_groups && pair_second.cols() == rhs_count &&
+                    pair_operator.size() == static_cast<std::size_t>(chunk_count) && pair_second_ids == indexer.group_ids.data() &&
+                    pair_y == result.y_tilde.data() && pair_X == result.X_tilde.data();
+                if (paired) { sums = std::move(pair_second); operator_sums = std::move(pair_operator); }
+                else { pair_second.resize(0, 0); pair_operator.clear(); }
+                pair_ready = false;
+                if (cpu_profile_enabled() || pair_audit)
+                    std::cerr << "cpu_profile label=certificate_pair_consume dim=2 used=" << paired << '\n';
+            }
+            if (!paired
+#if HDFE_CERT_TRIPLE_ENABLED
+                && !tripled
+#endif
+                ) {
+                if (sums.rows() != indexer.num_groups || sums.cols() != values_per_group)
+                    sums.resize(indexer.num_groups, values_per_group);
+#endif
+#if HDFE_CERTIFICATE_COMPACT_STATA
+            if (compact && unit_weights && !result.gpu_used) {
+                compact_certificate_sums(*compact, dim, n, indexer.num_groups, indexer.group_ids.data(),
+                    indexer_has_contiguous_groups(indexer, n) ? indexer.group_ptr.data() : nullptr,
+                    columns.data(), rhs_count, chunk_count, threads, sums.data(), operator_sums.data());
+            } else
+#endif
             certificate_level_sums(
                 n, indexer.num_groups, indexer.group_ids.data(),
                 indexer_has_contiguous_groups(indexer, n) ? indexer.group_ptr.data()
                                                           : nullptr,
                 columns.data(), rhs_count, weight_ptr, chunk_count, threads,
                 sums.data(), operator_sums.data());
+#ifdef XHDFE_SOLVE_CERT
+            }
+#endif
             for (int chunk = 0; chunk < chunk_count; ++chunk) {
                 operator_partials[static_cast<std::size_t>(chunk)][0] =
                     operator_sums[static_cast<std::size_t>(chunk)];
@@ -25813,11 +27462,44 @@ static void certify_absorption_impl(
         cpu_profile_log_elapsed("cert_dim_combine", dim_t0);
         dim_t0 = std::chrono::steady_clock::now();
         }
-        if (weighted_gs_scope && result.weighted_gs_moments_met) {
-            const Eigen::VectorXd masses = compute_weight_sums(
-                indexer, weight_ptr, false, n, threads);
+        LevelMasses level_masses;
+        if (weighted_level_scope || (weighted_gs_scope && result.weighted_gs_moments_met)) {
+            level_masses = compute_level_masses(indexer, weight_ptr, n, threads);
+        }
+        if (weighted_level_scope) {
+            const std::vector<double> factors = level_row_factors(
+                level_masses.rows.data(), level_masses.masses.data(), indexer.num_groups);
+            if (fused_passes) {
+                std::vector<double> squares(static_cast<std::size_t>(rhs_count));
+                deterministic_chunked_sums<int>(indexer.num_groups, rhs_count, threads, [&](int rhs, int g) {
+                    const double value = sums(g, rhs) * factors[static_cast<std::size_t>(g)];
+                    return value * value;
+                }, squares.data(), options.parallel_observer);
+                for (int rhs = 0; rhs < rhs_count; ++rhs) {
+                    weighted_level_sq[static_cast<std::size_t>(rhs)] +=
+                        static_cast<long double>(squares[static_cast<std::size_t>(rhs)]);
+                }
+            } else
             for (int rhs = 0; rhs < rhs_count; ++rhs) {
-                const double squared = deterministic_chunked_sum<int>(
+                weighted_level_sq[static_cast<std::size_t>(rhs)] += static_cast<long double>(
+                    deterministic_chunked_sum<int>(indexer.num_groups, threads, [&](int g) {
+                        const double value = sums(g, rhs) * factors[static_cast<std::size_t>(g)];
+                        return value * value;
+                    }, options.parallel_observer));
+            }
+        }
+        if (weighted_gs_scope && result.weighted_gs_moments_met) {
+            const Eigen::VectorXd& masses = level_masses.masses;
+            std::vector<double> scaled(fused_passes ? static_cast<std::size_t>(rhs_count) : 0U);
+            if (fused_passes) {
+                deterministic_chunked_sums<int>(indexer.num_groups, rhs_count, threads, [&](int rhs, int g) {
+                    if (masses[g] <= 0.0) return 0.0;
+                    const double value = sums(g, rhs) / std::sqrt(masses[g]);
+                    return value * value;
+                }, scaled.data(), options.parallel_observer);
+            }
+            for (int rhs = 0; rhs < rhs_count; ++rhs) {
+                const double squared = fused_passes ? scaled[static_cast<std::size_t>(rhs)] : deterministic_chunked_sum<int>(
                     indexer.num_groups, threads, [&](int g) {
                         if (masses[g] <= 0.0) return 0.0;
                         const double value = sums(g, rhs) / std::sqrt(masses[g]);
@@ -25836,6 +27518,18 @@ static void certify_absorption_impl(
                                      [static_cast<std::size_t>(moment)]);
             }
             const int base = moment * rhs_count;
+            if (fused_passes) {
+                std::vector<double> squares(static_cast<std::size_t>(rhs_count));
+                deterministic_chunked_sums<int>(
+                    indexer.num_groups, rhs_count, threads, [&](int rhs, int group) {
+                        const double value = sums(group, base + rhs);
+                        return value * value;
+                    }, squares.data(), options.parallel_observer);
+                for (int rhs = 0; rhs < rhs_count; ++rhs) {
+                    residual_norm_sq[static_cast<std::size_t>(rhs)] +=
+                        static_cast<long double>(squares[static_cast<std::size_t>(rhs)]);
+                }
+            } else
             for (int rhs = 0; rhs < rhs_count; ++rhs) {
                 const double residual_sq = deterministic_chunked_sum<int>(
                     indexer.num_groups, threads, [&](int group) {
@@ -26167,8 +27861,21 @@ static void certify_absorption_impl(
         options.tolerance_mode == ToleranceMode::ReghdfeComparable) {
         for (int rhs = 0; rhs < rhs_count; ++rhs) {
             const double* raw = rhs == 0 ? y.data() : X.col(rhs - 1).data();
-            const long double sum = deterministic_chunked_sum<int>(
+#ifdef XHDFE_TIER_RAW_STATS
+            const long double sum = raw_stats ? raw_stats->sum[rhs] : deterministic_chunked_sum<int>(
                 n, threads, [&](int row) { return raw[row]; }, options.parallel_observer);
+            if (raw_stats && raw_stats->audit) {
+                const double reference = deterministic_chunked_sum<int>(
+                    n, threads, [&](int row) { return raw[row]; }, options.parallel_observer);
+                if (!raw_same_word(reference, raw_stats->sum[rhs])) {
+                    std::cerr << "cpu_profile label=tier_raw_mismatch kind=sum col=" << rhs << '\n';
+                    throw std::runtime_error("Raw certificate sum differs");
+                }
+            }
+#else
+            const long double sum = raw_sums_wanted ? raw_sums[static_cast<std::size_t>(rhs)] : deterministic_chunked_sum<int>(
+                n, threads, [&](int row) { return raw[row]; }, options.parallel_observer);
+#endif
             const std::size_t index = static_cast<std::size_t>(rhs);
             if (!(sum * (sum / n) > (1.0L - 1.0L / 1024.0L) * original_norm_sq[index]))
                 continue;
@@ -26185,6 +27892,14 @@ static void certify_absorption_impl(
             if (centered_sq > 0.0L && centered_sq < original_norm_sq[index] / 1024.0L)
                 original_norm_sq[index] = centered_sq;
         }
+#ifdef XHDFE_TIER_RAW_STATS
+        if (raw_stats && raw_stats->norms_used) {
+            raw_stats->sums_used = true;
+            if (cpu_profile_enabled() || raw_stats->audit)
+                std::cerr << "cpu_profile label=tier_raw_certificate norms=" << rhs_count << " sums=" << rhs_count
+                          << " compared=" << (raw_stats->audit ? 2 * rhs_count : 0) << " mismatches=0\n";
+        }
+#endif
     }
 
     double max_absolute = 0.0;
@@ -26205,6 +27920,14 @@ static void certify_absorption_impl(
         }
         max_absolute = std::max(max_absolute, absolute);
         max_relative = std::max(max_relative, relative);
+        if (weighted_level_scope && original_norm > 0.0) {
+            const double* left = rhs == 0 ? result.y_tilde.data() : result.X_tilde.col(rhs - 1).data();
+            const double by_rows = std::sqrt(static_cast<double>(weighted_level_sq[static_cast<std::size_t>(rhs)])) /
+                (std::sqrt(static_cast<double>(indexers.size()) * n) *
+                 rows_norm(original_norm, std::sqrt(deterministic_sumsq_raw(left, n, threads, options.parallel_observer))));
+            result.weighted_level_rel = std::max(result.weighted_level_rel,
+                hdfe::detail::ieee_finite(by_rows) ? by_rows : std::numeric_limits<double>::max());
+        }
     }
     result.abs_residual = max_absolute;
     result.abs_residual_rel = max_relative;
@@ -26222,6 +27945,7 @@ static void certify_absorption_impl(
     const double certificate_limit =
         std::max(8.0 * std::max(0.0, requested_tol),
                  64.0 * std::numeric_limits<double>::epsilon());
+    result.weighted_rows_met = !options.weighted_rows || result.weighted_level_rel <= certificate_limit;
     bool canonical_group_pass = true;
     if (canonical_group_scope) {
         const double canonical_operator_norm = std::sqrt(static_cast<double>(
@@ -26354,9 +28078,56 @@ void certify_tier_absorption(
     const std::vector<Eigen::VectorXi>& fes,
     const HdfeOptions& options,
     AbsorptionResult& result,
-    std::vector<TierFeCodes>& tier_codes) {
-    certify_absorption_impl(y, X, fes, nullptr, options, {}, result, nullptr, &tier_codes);
+    std::vector<TierFeCodes>& tier_codes,
+    const Eigen::VectorXd* weights) {
+    certify_absorption_impl(y, X, fes, weights, options, {}, result, nullptr, &tier_codes);
 }
+
+#if HDFE_CERTIFICATE_COMPACT_STATA
+bool certify_tier_cpu_compact(
+    const Eigen::Ref<const Eigen::VectorXd>& y,
+    const Eigen::Ref<const Eigen::MatrixXd>& X,
+    const std::vector<Eigen::VectorXi>& fes,
+    const HdfeOptions& options,
+    AbsorptionResult& result,
+    std::vector<TierFeCodes>& tier_codes,
+    bool enabled) {
+    CompactCertificate compact{enabled};
+    certify_absorption_impl(y, X, fes, nullptr, options, {}, result, nullptr, &tier_codes
+#ifdef XHDFE_TIER_RAW_STATS
+                            , nullptr
+#if HDFE_POST_ABSORB_ENABLED
+                            , nullptr
+#endif
+#endif
+                            , &compact);
+    return compact.used;
+}
+#endif
+
+#ifdef XHDFE_TIER_RAW_STATS
+void certify_tier_raw_stats(
+    const Eigen::Ref<const Eigen::VectorXd>& y,
+    const Eigen::Ref<const Eigen::MatrixXd>& X,
+    const std::vector<Eigen::VectorXi>& fes, const HdfeOptions& options,
+    AbsorptionResult& result, std::vector<TierFeCodes>& codes, TierRawStats& raw
+#if HDFE_POST_ABSORB_ENABLED
+    , PostAbsorbCertificate* fused_certificate
+#endif
+    ) {
+    if (X.outerStride() != y.size() || !raw.matches(y.data(), X.data(), y.size(), X.cols())) {
+        certify_tier_absorption(y, X, fes, options, result, codes);
+        return;
+    }
+    result.raw_original_norm_sq.assign(raw.norm.begin(), raw.norm.end());
+    result.reuse_raw_original_norm_sq = true;
+    certify_absorption_impl(y, X, fes, nullptr, options, {}, result, nullptr, &codes, &raw
+#if HDFE_POST_ABSORB_ENABLED
+        , fused_certificate
+#endif
+        );
+}
+#endif
 
 bool repair_weighted_gauss_seidel(
     const std::vector<Eigen::VectorXi>& fes,
@@ -26527,6 +28298,7 @@ bool repair_cuda_projection(
         y, X, fes, weights, options, {}, geometry.indexers, geometry.inputs, refined);
     if (!refined.precision_certified || !refined.cuda_projection_moments_met) return false;
     refined.cuda_projection_repaired = true;
+    refined.keep_retry_report(result);
     result = std::move(refined);
     return true;
 #else
@@ -26538,6 +28310,7 @@ bool repair_cuda_projection(
 double mode_parity_floor(const HdfeOptions& options) {
     HdfeOptions mlsmr_view = options;
     mlsmr_view.absorption_method = AbsorptionMethod::Mlsmr;
+    mlsmr_view.weight_spread = 0.0;  // no sweep reaches the floor of weights far apart
     return krylov_parity_tolerance(mlsmr_view);
 }
 
@@ -27417,6 +29190,17 @@ FeRecoveryResult recover_fixed_effects_group_ids(const Eigen::VectorXd& partial,
     return recover_fixed_effects_impl(partial, views,
                                       override_ok ? weight_sums_override : nullptr,
                                       weights, options);
+}
+
+std::vector<int> sweep_order_by_profile(const std::vector<Eigen::VectorXd>& weight_sums, bool unit_weights) {
+    std::vector<FeProfileStats> profiles;
+    profiles.reserve(weight_sums.size());
+    for (const Eigen::VectorXd& sums : weight_sums) {
+        const int groups = static_cast<int>(sums.size());
+        profiles.push_back(profile_fe_from_weights(groups, groups, sums, unit_weights));
+    }
+    const std::vector<std::size_t> order = order_by_profile(profiles);
+    return std::vector<int>(order.begin(), order.end());
 }
 
 double fe_recovery_max_delta(Eigen::VectorXd& residual,

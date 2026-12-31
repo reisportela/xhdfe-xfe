@@ -98,10 +98,16 @@ bool accel_guard_always_enabled() {
     return opt::env_tuning("XHDFE_ACCEL_GUARD_ALWAYS", enabled.value, enabled.source);
 }
 
+// Carries the runtime's code, by which absorb_fixed_effects_cuda_impl tells refused memory from any other failure.
+struct CudaCallError : std::runtime_error {
+    CudaCallError(const std::string& message, cudaError_t code) : std::runtime_error(message), status(code) {}
+    cudaError_t status;
+};
+
 inline void cuda_check(cudaError_t status, const char* msg) {
     if (status != cudaSuccess) {
         const char* err = cudaGetErrorString(status);
-        throw std::runtime_error(std::string(msg) + ": " + (err ? err : "unknown"));
+        throw CudaCallError(std::string(msg) + ": " + (err ? err : "unknown"), status);
     }
 }
 
@@ -3244,7 +3250,7 @@ bool absorb_weighted_two_by_two_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
     if(plan.cols) cuda_check(cudaMemcpy(projected.X_tilde.data(),device_X.data(),sizeof(double)*static_cast<std::size_t>(plan.n)*plan.cols,cudaMemcpyDeviceToHost),
         "cudaMemcpy 2x2 within regressors failed");
     weighted_two_by_two::metadata(plan,options,projected);
-    projected.gpu_used=true;projected.gpu_attempted=true;projected.gpu_status_code=1;
+    projected.cuda_direct=true;projected.gpu_used=true;projected.gpu_attempted=true;projected.gpu_status_code=1;
     projected.gpu_absorption_converged=true;projected.gpu_absorption_iterations=projected.iterations;
     result=std::move(projected);return true;
 }
@@ -3285,7 +3291,7 @@ bool absorb_additive_cells_cuda(const Eigen::Ref<const Eigen::VectorXd>& y,
     if(plan.cols) cuda_check(cudaMemcpy(projected.X_tilde.data(),device_X.data(),sizeof(double)*static_cast<std::size_t>(plan.n)*plan.cols,cudaMemcpyDeviceToHost),
         "cudaMemcpy additive-cell within regressors failed");
     additive_cell_projection::metadata(plan,options,projected);
-    projected.gpu_used=true;projected.gpu_attempted=true;projected.gpu_status_code=1;
+    projected.cuda_direct=true;projected.gpu_used=true;projected.gpu_attempted=true;projected.gpu_status_code=1;
     projected.gpu_absorption_converged=true;projected.gpu_absorption_iterations=projected.iterations;
     result=std::move(projected);return true;
 }
@@ -3969,17 +3975,28 @@ std::atomic<int> g_cuda_cg_test_breakdowns{0};
 // the Irons-Tuck sweeps to a block-CG stage, after those sweeps and before the CG, as an allocation failure would;
 // absorb_fixed_effects_cuda_impl then reports a failed attempt. It lets tests/cuda_slope_handover_contract.py check
 // that the heterogeneous-slope continuation's work ledger keeps the work of an attempt that fails half-way.
-int cuda_test_throw_at_handoff() {
-    static const int n = [] {
+// "<n>:<code>" fails there as a CUDA call that returned that code (2 refused memory, 719 a failed launch), for
+// tests/stata/cuda_slope_slow_contract.sh.
+struct CudaTestThrow {
+    int handoff = 0;  // 0: off
+    int code = 0;     // cudaSuccess: std::bad_alloc
+};
+
+const CudaTestThrow& cuda_test_throw_at_handoff() {
+    static const CudaTestThrow hook = [] {
+        CudaTestThrow out;
         const char* e = std::getenv("XHDFE_TEST_CUDA_THROW_AT_HANDOFF");
-        if (e == nullptr || *e == '\0') return 0;
+        if (e == nullptr || *e == '\0') return out;
         char* end = nullptr;
-        const long k = std::strtol(e, &end, 10);
-        return (end != e && *end == '\0' && k >= 1 && k <= std::numeric_limits<int>::max())
-                   ? static_cast<int>(k)
-                   : 0;
+        const long n = std::strtol(e, &end, 10);
+        const long code = *end == ':' ? std::strtol(end + 1, &end, 10) : 0;
+        if (*end == '\0' && n >= 1 && n <= std::numeric_limits<int>::max() && code >= 0 && code <= 999) {
+            out.handoff = static_cast<int>(n);
+            out.code = static_cast<int>(code);
+        }
+        return out;
     }();
-    return n;
+    return hook;
 }
 
 std::atomic<int> g_cuda_test_handoffs{0};
@@ -4112,11 +4129,45 @@ struct CudaRestartLedger {
     }
 };
 
+std::atomic<bool> g_cuda_started{false};  // see cuda_warmup_pending()
+
 }  // namespace
 
-bool cuda_backend_available() {
+bool cuda_warmup_pending() noexcept {
+    return !g_cuda_started.load();
+}
+
+CudaWarmupClocks cuda_warmup() noexcept {
+    using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::duration<double, std::milli>;
+    g_cuda_started.store(true);
+    CudaWarmupClocks clocks;
+    const auto t0 = Clock::now();
     int count = 0;
+    const bool found = cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+    const auto t1 = Clock::now();
+    clocks.devices_ms = Ms(t1 - t0).count();
+    if (found) {
+        // A query that needs the primary context and leaves nothing behind.
+        std::size_t free_bytes = 0, total_bytes = 0;
+        (void)cudaMemGetInfo(&free_bytes, &total_bytes);
+        clocks.context_ms = Ms(Clock::now() - t1).count();
+    }
+    // A failure here must not reappear at a later check of a call that succeeded.
+    (void)cudaGetLastError();
+    return clocks;
+}
+
+bool cuda_backend_available() {
+    g_cuda_started.store(true);
+    int count = 0;
+    const bool profile = cuda_profile_enabled();
+    const auto t0 = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const cudaError_t status = cudaGetDeviceCount(&count);
+    if (profile) {
+        std::fprintf(stderr, "cuda_profile label=device_count elapsed_ms=%.3f\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
     if (std::getenv("XHDFE_CUDA_AVAIL_DIAG") != nullptr) {
         std::fprintf(stderr, "[xhdfe-cuda] cudaGetDeviceCount status=%d (%s) count=%d\n",
                      static_cast<int>(status), cudaGetErrorString(status), count);
@@ -4392,6 +4443,15 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
     // Why the IT sweeps handed their iterate to the CG stage (F2-B ledger and
     // trace): 1 divergence (cg_bail_factor), 2 the cg_iter_cap iteration cap.
     int accel_handoff_reason = 0;
+    // Three effects: the device LSMR completes the sweeps from where they stop (below), but not those of Jacobi.
+    const bool lsmr_completes = allow_cg && options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+        fe_inputs.size() == 3 && (weights == nullptr || cuda_weighted_completion_applies(options)) && !any_slope &&
+        !store_alphas && !options.retain_fixed_effects && cols > 0 && method != AbsorptionMethod::Jacobi;
+    // Any other solve that goes past options.cuda_sweep_limit, in sweeps and then in CG, leaves there: the caller solves
+    // the fit by LSMR whatever it reaches.
+    const int sweep_limit = lsmr_completes ? 0 : options.cuda_sweep_limit;
+    int swept = 0;
+    const auto leaves = [&] { return sweep_limit > 0 && swept++ >= sweep_limit; };
     if (store_alphas && fe_tol > 0.0 && convergence_tol > 0.0) {
         constexpr double kFeTolScale = 1e-8;
         // Transporting an absolute max-update tolerance must not relax this
@@ -5341,6 +5401,10 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
             bool converged = false;
 
             for (int iter = 0; iter < options.max_iter; ++iter) {
+                if (leaves()) {
+                    result.cuda_sweep_left = true;
+                    break;
+                }
                 for (int d = 0; d < dims; ++d) {
                     double* alpha_y_ptr = nullptr;
                     double* alpha_x_ptr = nullptr;
@@ -5394,7 +5458,7 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
 
             result.converged = converged;
             if (!converged) {
-                result.iterations = options.max_iter;
+                result.iterations = result.cuda_sweep_left ? sweep_limit : options.max_iter;
             } else if (result.iterations == 0) {
                 result.iterations = 1;
             }
@@ -5657,6 +5721,10 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                               store_alphas ? &alpha_gx_ptrs : nullptr);
 
                     for (int iter = 0; iter < max_iter; ++iter) {
+                        if (leaves()) {
+                            iter_used = iter;
+                            return false;
+                        }
                         const bool do_check = (check_interval == 1 || iter < check_interval ||
                                                iter % check_interval == 0);
                         cuda_check(cudaMemcpy(d_y_ggx.data(), d_y_gx.data(), sizeof(double) * n,
@@ -6033,6 +6101,10 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                 // reused both as the explicit reghdfe CG accelerator (gate below)
                 // and as the IT divergence fallback. CG re-derives its residual
                 // from d_y/d_x, so it is safe to run on any handed-off iterate.
+                const auto cg_room = [&](int preceding_iterations, int charged) {
+                    const int left = options.max_iter - charged;
+                    return std::max(0, sweep_limit > 0 ? std::min(left, sweep_limit - preceding_iterations) : left);
+                };
                 auto run_cuda_cg = [&](const std::vector<std::size_t>& cg_order,
                                        int preceding_iterations,
                                        int budget_charge) {
@@ -6043,8 +6115,7 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                     // the hand-over switch not at 0; 0 otherwise, the 2.30.1 budget).
                     // The CG stage never runs past what is left; its `iterations`
                     // keep the 2.30.1 accounting (counted_before).
-                    const int cg_budget = std::max(
-                        0, options.max_iter - std::max(counted_before, budget_charge));
+                    const int cg_budget = cg_room(preceding_iterations, std::max(counted_before, budget_charge));
                     // CG needs the symmetric (forward+backward) sweep so that
                     // (I - G) is self-adjoint. The gate path already forces this
                     // (use_reghdfe_cg => use_symmetric=true at setup); for the
@@ -6686,7 +6757,8 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                                          d_y_gx.data(), d_x_gx.data(), beta);
                     }
                     result.iterations = counted_before + cg_iters;
-                    result.cg_restart_required = !converged;
+                    result.cuda_sweep_left = !converged && sweep_limit > 0 && cg_iters >= cg_budget;
+                    result.cg_restart_required = !converged && !result.cuda_sweep_left;
                     result.cuda_cg_breakdown_reason = converged ? 0 : (slow_mode_stalled ? 1 : 2);
                     have_cg_iteration_count = true;
                     if (normalized_small_cg) {
@@ -6747,9 +6819,8 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                                 cuda_tail_handover_mode() != CudaTailMode::Off
                             ? preceding_iterations
                             : 0;
-                    const int cg_budget = std::max(
-                        0, options.max_iter -
-                               std::max(preceding_iterations - uncounted, budget_charge));
+                    const int cg_budget =
+                        cg_room(preceding_iterations, std::max(preceding_iterations - uncounted, budget_charge));
                     if (f2_stage_trace && after_sweeps) {
                         std::fprintf(stderr,
                                      "cuda_it_to_cg reason=%s it_iterations=%d it_seconds=%.6f "
@@ -6765,8 +6836,11 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                     if (options.slope_stage_work != nullptr) {
                         *options.slope_stage_work += uncounted;
                     }
-                    if (after_sweeps && cuda_test_throw_at_handoff() > 0 &&
-                        g_cuda_test_handoffs.fetch_add(1) + 1 == cuda_test_throw_at_handoff()) {
+                    const CudaTestThrow& test_throw = cuda_test_throw_at_handoff();
+                    if (after_sweeps && test_throw.handoff > 0 &&
+                        g_cuda_test_handoffs.fetch_add(1) + 1 == test_throw.handoff) {
+                        std::fprintf(stderr, "cuda_test_throw handoff=%d code=%d\n", test_throw.handoff, test_throw.code);
+                        cuda_check(static_cast<cudaError_t>(test_throw.code), "test hook at a hand-off");
                         throw std::bad_alloc();
                     }
                     run_cuda_cg(sweep_order, preceding_iterations, budget_charge);
@@ -6854,12 +6928,7 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                 // demonstrated covariance error this completion exists to fix
                 // (docs/LICOES_CUDA_COVARIANCIA_20261020.md). When the selector
                 // would sweep, or does not apply, the device keeps the tail.
-                if (allow_cg && converged && !use_reghdfe_cg && !have_cg_iteration_count &&
-                    options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
-                    fe_inputs.size() == 3 &&
-                    (weights == nullptr || cuda_weighted_completion_applies(options)) &&
-                    !any_slope &&
-                    !store_alphas && !options.retain_fixed_effects && cols > 0) {
+                if (lsmr_completes && converged && !use_reghdfe_cg && !have_cg_iteration_count) {
                     const int completed = result.iterations;
                     const int remaining = std::max(0, options.max_iter - completed);
                     if (remaining > 0) {
@@ -6989,6 +7058,10 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
 	                    copy_update_snapshot(d_y.data(), d_x.data());
 	                    int last_check_iter = -1;
 	                    for (int iter = 0; iter < max_iter; ++iter) {
+                        if (leaves()) {
+                            iter_used = iter;
+                            return false;
+                        }
                         const bool do_check = (check_interval == 1 || iter < check_interval ||
                                                iter % check_interval == 0);
                         double sumsq = 0.0;
@@ -7081,7 +7154,10 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
                 recovery_delta_requested = false;
             }
             result.converged = converged;
-            if (!converged && !have_cg_iteration_count) {
+            if (!have_cg_iteration_count) result.cuda_sweep_left = !converged && sweep_limit > 0 && swept > sweep_limit;
+            if (result.cuda_sweep_left) {
+                result.iterations = sweep_limit;
+            } else if (!converged && !have_cg_iteration_count) {
                 result.iterations = options.max_iter;
             } else if (converged && result.iterations == 0) {
                 result.iterations = 1;
@@ -7804,6 +7880,9 @@ static bool absorb_fixed_effects_cuda_impl(const Eigen::Ref<const Eigen::VectorX
         if (std::getenv("XHDFE_DEBUG_GPU") != nullptr) {
             std::fprintf(stderr, "[gpu] absorb_fixed_effects_cuda failed: %s\n", e.what());
         }
+        const auto* call = dynamic_cast<const CudaCallError*>(&e);
+        result.cuda_out_of_memory = call != nullptr ? call->status == cudaErrorMemoryAllocation
+                                                    : dynamic_cast<const std::bad_alloc*>(&e) != nullptr;
         cudaGetLastError();  // clear the error so the next call starts clean
         return false;
     } catch (...) {

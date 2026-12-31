@@ -53,7 +53,7 @@ F2-A cases, tol 1e-8:
 * cov240k_default (threads 1 and 16): n < 750 000, the F2 guard: never a
   hand-over without force (a decided probe reports n/a, below-nmin); oracle
   floors.
-* cov240k_force (threads 1 and 16): host-mlsmr, method 6, gpu_used, status 1,
+* cov240k_force (threads 1 and 16, the reduced tier off): host-mlsmr, method 6, gpu_used, status 1,
   converged, certified, the accounting identity, and the MP80 oracle floors
   (b_scaled <= 1e-9, V_scaled <= 1e-8, the contract's metric).
 * regressions, unchanged behaviour: cov240k_2fe (two FE, CUDA04) and
@@ -463,7 +463,7 @@ def main():
         if args.output:
             args.output.write_text(json.dumps(report, indent=2) + '\n')
         print(json.dumps(report))
-        return 0
+        return 77
     sys.path.insert(0, str(HERE))
     from cuda_three_fe_covariance_contract import fixture, oracle, metrics
     y, x, fes = fixture()
@@ -592,8 +592,10 @@ def main():
                       r['certified'], r['label'], 'no real GPU use or not converged/certified')
                 check(m['b_scaled'] <= 1e-9 and m['V_scaled'] <= 1e-8, r['label'],
                       f"oracle b {m['b_scaled']:.3g} V {m['V_scaled']:.3g}")
+            # The reduced tier, on by default on the device since 2.37.0, solves this fit in 41 iterations and never
+            # reaches the tail: without it the fit takes the route under test.
             f = run(module, 'cuda', 'cov240k', threads, tmp, f'cov240k_force_t{threads}',
-                    dict(XHDFE_CUDA_TAIL_HANDOVER='force'))
+                    dict(XHDFE_CUDA_TAIL_HANDOVER='force', XHDFE_REDUCED_PCG_CUDA='0'))
             m = oracle_floors(f)
             if m is not None:
                 check(f['cuda_tail'] == 'host-mlsmr' and f['cuda_tail_code'] == 2 and
@@ -714,9 +716,11 @@ def main():
                         if len(restarted) >= want:
                             break
                     elif r['route'] == 'cg_converged':
-                        check(r['cuda_tail'] == 'none' and not r['probes'] and
-                              not r['handovers'], r['label'],
-                              'a CG-converged fit runs no completion and no restart')
+                        # Since 25dec2026 (cuda_finish) a CG stage that ends after more than 200
+                        # iterations is solved again by the device LSMR.
+                        check((r['cuda_tail'] == 'none' or (r['cuda_tail'], r['method']) == ('device-lsmr', METHOD_LSMR)) and
+                              not r['probes'] and not r['handovers'], r['label'],
+                              'a CG-converged fit runs no completion of its own and no restart')
                     else:
                         check(False, r['label'], f"unexpected route {r['route']}")
                 summary = dict(variant=name, attempts=len(fits), restarts=len(restarted),

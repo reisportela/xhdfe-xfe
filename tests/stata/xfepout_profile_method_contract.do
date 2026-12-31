@@ -4,11 +4,11 @@
 * signature of that structure (0x78392b71f0530e18), written here; xfepout y x, absorb(a b) generate(p_) mobfile()
 * absorptionmethod(auto) abscachemode(off) numthreads(1). Cases and what each must give:
 *   k1      suggest_krylov=1                      e(method_used) 9, e(absorption_method) krylov-pcg, 4 iterations
-*   k0      suggest_krylov=0                      2, symmetric-gauss-seidel, 1 iteration
+*   k0      suggest_krylov=0                      8, reduced-pcg, 1 iteration (an automatic call since 25dec2026)
 *   k1_sig  suggest_krylov=1, another signature   2, symmetric-gauss-seidel, 1 iteration (a safe miss)
 *   k1_m1   suggest_krylov=1 and maxiter(1)       r(198): the suggested route keeps the budget and is not replaced
 *                                                 (stata/xfepout.sthlp, mobfile())
-*   k0_m1   suggest_krylov=0 and maxiter(1)       0, symmetric-gauss-seidel, 1 iteration
+*   k0_m1   suggest_krylov=0 and maxiter(1)       8, reduced-pcg, 1 iteration
 * negative: the profile of k1 suggests nothing (suggest_krylov=0), so that k1's checks must fail.
 * One line PFM <case> ok|FAIL ... per case, then PFM_DONE.
 *   do xfepout_profile_method_contract.do [negative]
@@ -56,6 +56,7 @@ foreach case in k1 k0 k1_sig k1_m1 k0_m1 {
     if `rc' == 0 local got "`got' method_used=`=e(method_used)' absorption_method=`e(absorption_method)' iterations=`=e(iterations)'"
     if "`case'" == "k1" local want "rc=0 method_used=9 absorption_method=krylov-pcg iterations=4"
     else if "`case'" == "k1_m1" local want "rc=198"
+    else if inlist("`case'", "k0", "k0_m1") local want "rc=0 method_used=8 absorption_method=reduced-pcg iterations=1"
     else local want "rc=0 method_used=2 absorption_method=symmetric-gauss-seidel iterations=1"
     display "PFM `case' " cond("`got'" == "`want'", "ok", "FAIL") " got: `got' | want: `want'"
 }

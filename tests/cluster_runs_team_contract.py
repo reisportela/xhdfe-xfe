@@ -27,6 +27,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
+
 DESIGNS = {
     "p9": dict(p=9), "p10": dict(p=10), "p16": dict(p=16), "p64": dict(p=64),
     "p33_coll": dict(p=33, collinear=True), "p65": dict(p=65),
@@ -87,8 +90,8 @@ def child(module, name):
         kw.update(weights=d["w"], fweights=spec.get("weights") == "fw", pweights=spec.get("weights") == "pw")
     try:
         reg.fit(d["y"], d["X"], **kw)
-    except Exception as error:  # the same refusal is part of the contract
-        print("RESULT " + json.dumps({"error": f"{type(error).__name__}: {error}"}))
+    except Exception as error:  # the same refusal is part of the contract, not the sum that notices it first
+        print("RESULT " + json.dumps({"error": f"{type(error).__name__}: {str(error).split(': ')[0]}"}))
         return
 
     def enc(v):
@@ -122,7 +125,9 @@ def child(module, name):
 
 def fit(module, name, env_extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("XHDFE_") and k != "OMP_THREAD_LIMIT"}
-    env.update(XHDFE_GPU_BACKEND="cpu", XHDFE_ABSORPTION_CACHE_MODE="off", PYTHONDONTWRITEBYTECODE="1")
+    # p10_auto takes the automatic team, which other fits on the machine must not change.
+    env.update(XHDFE_GPU_BACKEND="cpu", XHDFE_ABSORPTION_CACHE_MODE="off", XHDFE_AUTO_TEAM_COORDINATION="0",
+               PYTHONDONTWRITEBYTECODE="1", **LATER)
     env.update(env_extra or {})
     done = subprocess.run([sys.executable, "-I", "-B", __file__, "--child", str(module), name], env=env,
                           capture_output=True, text=True)

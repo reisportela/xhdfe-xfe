@@ -91,12 +91,18 @@ list of entries, each itself a list with elements
     default \code{FALSE}): \code{TRUE} absorbs the carrier's
     intercepts as well (Stata \code{fe##c.x}); \code{FALSE} absorbs
     the slopes only (Stata \code{fe#c.x}).}
+  \item{\code{shares_intercept}}{logical (default \code{FALSE}): with
+    \code{include_intercept = FALSE}, \code{TRUE} says that another
+    entry absorbs the intercepts of the same ids, so that the degrees
+    of freedom count them once whatever the order of the slope
+    variables.}
 }
 A single specification may be passed unwrapped (a plain
 \code{list(fe = , values = )}). The core absorbs at most one slope per
 carrier dimension: to attach several slope variables to the same ids,
 repeat the id vector as separate entries of \code{fes} and point one
-slope entry at each, letting the intercept ride on the first -- the
+slope entry at each, letting the intercept ride on the first and
+setting \code{shares_intercept} on the others -- the
 same expansion the formula interface performs for
 \code{fe[x1, x2]} and Stata performs for
 \code{absorb(fe##c.x1 fe#c.x2)}.}

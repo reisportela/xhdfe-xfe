@@ -34,6 +34,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
+
 DESIGNS = {
     "cl_p9": dict(p=9, se="cluster"),
     "cl_p10_aw": dict(p=10, se="cluster", weights="aw"),
@@ -154,6 +157,8 @@ def child(module, name):
 def fit(module, name, env_extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("XHDFE_") and k != "OMP_THREAD_LIMIT"}
     env.update(XHDFE_GPU_BACKEND="cpu", XHDFE_ABSORPTION_CACHE_MODE="off", PYTHONDONTWRITEBYTECODE="1")
+    # The absorption routes of the base module, which iv_p12 left on 23dec2026 (tests/comparable_full_scope_contract.py).
+    env.update(LATER, XHDFE_COMPARABLE_FULL_SCOPE="0")
     env.update(env_extra or {})
     done = subprocess.run([sys.executable, "-I", "-B", __file__, "--child", str(module), name], env=env,
                           capture_output=True, text=True)

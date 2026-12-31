@@ -179,10 +179,11 @@ if inlist("`kind'", "routed", "cpu") {
         absorb(fe1 fe2 fe3) vce(cluster fe1) gpubackend(`be') numthreads(8) savefes(sf_))
     cwr_fit, name(aw2_copy) legdir("`L'") expect(`ex') cmd(xhdfe y `X' [aw=w_aw], absorb(fe2 fe2c) ///
         vce(robust) gpubackend(`be') numthreads(8))
-    cwr_fit, name(xfe_aw23) legdir("`L'") expect(`xfe_ex') savevars(p_*) cmd(xfepout y `X' [aw=w_aw], ///
-        absorb(fe2 fe3) gpubackend(`be') numthreads(8) generate(p_))
-    * The explicit sweep keeps its precision refusal on both backends.
+    * The explicit sweep is the same on both backends, and keeps its precision refusal. Since 25dec2026 the automatic call
+    * goes on the CPU to the reduced system, which takes no weights on CUDA.
     local explicit_xfe absorptionmethod(symmetric-gauss-seidel)
+    cwr_fit, name(xfe_aw23) legdir("`L'") expect(`xfe_ex') savevars(p_*) cmd(xfepout y `X' [aw=w_aw], ///
+        absorb(fe2 fe3) gpubackend(`be') numthreads(8) generate(p_) `explicit_xfe')
     cwr_fit, name(xfe_aw3_refused) legdir("`L'") expect(refuse) cmd(xfepout y `X' [aw=w_aw], ///
         absorb(fe1 fe2 fe3) gpubackend(`be') numthreads(8) generate(r3_) `explicit_xfe')
     cwr_fit, name(xfe_aw12_refused) legdir("`L'") expect(refuse) cmd(xfepout y `X' [aw=w_aw], ///

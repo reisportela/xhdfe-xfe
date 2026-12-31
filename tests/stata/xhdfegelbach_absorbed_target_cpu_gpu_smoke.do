@@ -16,7 +16,12 @@ gen double job = 0.3 * focal + 0.2 * experience + rnormal()
 gen double y = 0.25 * focal + 0.08 * experience + 0.5 * job + ///
     0.03 * worker - 0.02 * firm + rnormal()
 
-adopath ++ "stata"
+* The package under test: the folder the suite exports, or the one of this tree when run by hand from its root.
+local package : environment XHDFE_STATA_ADOPATH
+if ("`package'" == "") local package "`c(pwd)'/stata"
+adopath ++ "`package'"
+findfile xhdfegelbach.ado
+assert `"`r(fn)'"' == `"`package'/xhdfegelbach.ado"'
 
 xhdfegelbach y, x1(focal experience) x2groups("job = job") ///
     fes(worker firm) absorbedtargets(focal) ///
@@ -32,7 +37,7 @@ matrix total_cov_cpu = r(total_cov)
 scalar gap_cpu = r(identity_gap)
 
 discard
-adopath ++ "stata"
+adopath ++ "`package'"
 xhdfegelbach y, x1(focal experience) x2groups("job = job") ///
     fes(worker firm) absorbedtargets(focal) ///
     vce(cluster) cluster(cluster) threads(32) gpu

@@ -21,12 +21,28 @@ and only these, to the CPU text:
   - the debit of a begun step, max(k + 1), right before the iterative product;
   - the Hybrid block right before `still`: the Search context, the product handed to
     joint_step, the call (with false where the CPU passes refresh: a full CPU replacement at
-    the hand-over to the factor) and its two exits, Failed and Done.
+    the hand-over to the factor) and its two exits, Failed and Done; since 29dec2026 a third, of the attempt that
+    follows a stall, once the probe can no longer hand over.
 Each is matched as a whole, in its place, exactly once; removing, moving or altering one fails
 (the negative controls below).
+
+The private 2.44 Windows CPU specialization is authenticated and projected
+back to its historical CPU recurrence before the unchanged CUDA comparison. The
+line that hands over the saved effects (tests/reduced_effects_source.py) must be
+in both texts, once and in its place, and leaves them first.
+
+Since 29dec2026 the CUDA controllers form the right-hand sides in groups of columns before their original pass, as the
+CPU's do: the same two literal insertions (tests/reduced_rhs_groups_source.py), removed before the comparison. The
+device controller (stata/src/shadow_controller.hpp) must carry the same RHS pass, line for line.
 """
 import hashlib
 from pathlib import Path
+from reduced_effects_source import project_effects, reject_effects_controls
+from reduced_rhs_groups_source import project_rhs_groups
+from reduced_tables_source import project_tables
+from reduced_weights_source import project_weights
+from reduced_ssor_source import jacobi_body
+from reduced_windows_source_contract import historical_cpu
 
 ROOT = Path(__file__).resolve().parents[1]
 # Re-authenticated on 1dec2026 (perf/cpu-overheads-20261130), after review: the only changes since 2.37.1 are
@@ -73,6 +89,13 @@ HYBRID = '''        if constexpr (Hybrid) {
                     t_iterate, false, &k, &t_iterate, product);
                 if (outcome == JointOutcome::Failed) return finish(Decline::Joint);
                 if (outcome == JointOutcome::Done) break;
+                // The attempt that follows a stall ends as soon as the factor can no longer enter the group that had stalled:
+                // at a build refused there or before it, or past the last probe there. A group that takes the factor has left
+                // above, so this one goes on without it, whatever the groups before it did. Those after it are not cut: the
+                // first attempt never reached them.
+                if (cfg.joint_stalled_column >= col0 &&
+                    (rep.escalation.closed || (k >= kJointProbeLate && cfg.joint_stalled_column < col0 + width)))
+                    return finish(Decline::Stall);
             }
         }
 '''
@@ -82,7 +105,10 @@ def cpu_run_group():
     old = (ROOT / 'src/reduced_schur_pcg.hpp').read_text()
     a = old.index('template <int W>\ninline Decline run_group(')
     b = old.index('\n}  // namespace internal', a)
-    expected = old[a:b].rstrip()
+    text = project_rhs_groups(old[a:b].rstrip(), "cpu")
+    text = project_weights(project_tables(text))
+    reject_effects_controls(text)
+    expected = jacobi_body(historical_cpu(project_effects(text)))
     assert expected.count(SPLIT_SEARCH) == 1, 'the CPU split must dispatch only the search direction'
     expected = expected.replace(SPLIT_SEARCH, FULL_SEARCH, 1)
     digest = hashlib.sha256(expected.encode()).hexdigest()
@@ -100,7 +126,7 @@ def admitted_insertion(text, block, before, what):
 def check(new, expected):
     a = new.index(CUDA_HEAD)
     b = new.index(SOLVE, a)
-    actual = new[a:b].rstrip()
+    actual = project_effects(project_rhs_groups(new[a:b].rstrip(), "cuda"))
     assert actual.startswith(SIGNATURE_CUDA), 'the signature of the CUDA run_group changed'
     actual = SIGNATURE_CPU + actual[len(SIGNATURE_CUDA):]
     actual = admitted_insertion(actual, DEBIT, '        ' + ITERATIVE, 'debit of a begun step')
@@ -157,6 +183,14 @@ def main():
     new = (ROOT / 'src/reduced_schur_pcg_cuda_controller.hpp').read_text()
     check(new, expected)
     assert expected.count('apply_operator<W>(g, team, x, q, T, work);') == 1, 'the CPU replacement must remain in the reference'
+    a = new.index(CUDA_HEAD)
+    host = project_rhs_groups(new[a:new.index(SOLVE, a)].rstrip(), "cuda")
+    reject_effects_controls(host)
+    device = (ROOT / 'stata/src/shadow_controller.hpp').read_text()
+    device = project_rhs_groups(device[device.index('inline Decline run_group('):device.index('inline Report solve(')], "cuda_device")
+    begin, end = '    // RHS pass, by segment', '    rep.rhs_seconds += seconds_since(t0);'
+    assert host[host.index(begin):host.index(end)] == device[device.index(begin):device.index(end)], \
+        'the RHS pass of the device controller differs from the host controller'
     controls = negative_controls(new)
     for name, mutated in controls.items():
         try:

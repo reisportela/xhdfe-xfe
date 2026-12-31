@@ -1,4 +1,4 @@
-*! version 1.15.0 17dec2026
+*! version 1.16.2 31dec2026
 program define xfepout, eclass sortpreserve
     version 16.0
 
@@ -30,9 +30,11 @@ program define xfepout, eclass sortpreserve
         exit
     }
 
-    // Clear before syntax and plugin discovery so every failed new attempt
-    // leaves no previous estimation result behind. Replay/version stay above.
-    ereturn clear
+    // Every failed new attempt leaves no previous estimation result behind.
+    // Replay/version stay above. As in xhdfe.ado, the condition of the call may
+    // read the earlier results (if e(sample), if y > e(rmse), if y > _b[x]*x):
+    // they then stay until _xfepout_estimate has marked the sample, and every
+    // other call drops them before syntax and plugin discovery.
 
     // A failure after the estimation started, implicit or a Break included, leaves no
     // output variable of this call: _xfepout_estimate lists in xfepout_created_vars
@@ -44,7 +46,15 @@ program define xfepout, eclass sortpreserve
     local output = cond(c(noisily), "noisily", "quietly")
     local xfepout_created_vars
     nobreak {
-        capture `output' break _xfepout_estimate `0'
+        local reads_results 1
+        capture mata: st_local("reads_results", strofreal(_xfepout_reads_results(st_local("0"))))
+        // The clearing is within break too: sortpreserve has put its index after
+        // the earlier e(sample), so dropping that moves every observation, and
+        // nobreak loses a Break pressed meanwhile.
+        capture `output' break {
+            if (!`reads_results') ereturn clear
+            _xfepout_estimate `0'
+        }
         local rc = _rc
         if (`rc') {
             ereturn clear
@@ -64,65 +74,7 @@ program define _xfepout_estimate, eclass
 
     // Normalize aliases only after the first unbound comma.
     _parse comma cmdprefix optline : 0
-    local optline : subinstr local optline ",a(" ", absorb(", all
-    local optline : subinstr local optline ", a(" ", absorb(", all
-    local optline : subinstr local optline " a(" " absorb(", all
-    local optline : subinstr local optline ",abs(" ", absorb(", all
-    local optline : subinstr local optline ", abs(" ", absorb(", all
-    local optline : subinstr local optline " abs(" " absorb(", all
-    local optline : subinstr local optline ",cl(" ", clustervars(", all
-    local optline : subinstr local optline ", cl(" ", clustervars(", all
-    local optline : subinstr local optline " cl(" " clustervars(", all
-    local optline : subinstr local optline ",cluster(" ", clustervars(", all
-    local optline : subinstr local optline ", cluster(" ", clustervars(", all
-    local optline : subinstr local optline " cluster(" " clustervars(", all
-    local optline : subinstr local optline ",dof(" ", dofadjustments(", all
-    local optline : subinstr local optline ", dof(" ", dofadjustments(", all
-    local optline : subinstr local optline " dof(" " dofadjustments(", all
-    local optline : subinstr local optline ",groupv(" ", groupvar(", all
-    local optline : subinstr local optline ", groupv(" ", groupvar(", all
-    local optline : subinstr local optline " groupv(" " groupvar(", all
-    local optline : subinstr local optline ",iter(" ", maxiter(", all
-    local optline : subinstr local optline ", iter(" ", maxiter(", all
-    local optline : subinstr local optline " iter(" " maxiter(", all
-    local optline : subinstr local optline ",iterate(" ", maxiter(", all
-    local optline : subinstr local optline ", iterate(" ", maxiter(", all
-    local optline : subinstr local optline " iterate(" " maxiter(", all
-    local optline : subinstr local optline ",iterations(" ", maxiter(", all
-    local optline : subinstr local optline ", iterations(" ", maxiter(", all
-    local optline : subinstr local optline " iterations(" " maxiter(", all
-    local optline : subinstr local optline ",transf(" ", transform(", all
-    local optline : subinstr local optline ", transf(" ", transform(", all
-    local optline : subinstr local optline " transf(" " transform(", all
-    local optline : subinstr local optline " maxiterations(" " maxiter(", all
-    local optline : subinstr local optline ",maxiterations(" ", maxiter(", all
-    local optline : subinstr local optline ", maxiterations(" ", maxiter(", all
-    // Normalize long cache/profile aliases before syntax. Duplicate canonical
-    // and alias spellings then fail naturally as repeated options.
-    local optline : subinstr local optline ",absorptioncachemode(" ", abscachemode(", all
-    local optline : subinstr local optline ", absorptioncachemode(" ", abscachemode(", all
-    local optline : subinstr local optline " absorptioncachemode(" " abscachemode(", all
-    local optline : subinstr local optline ",abscachefile(" ", absorptioncache(", all
-    local optline : subinstr local optline ", abscachefile(" ", absorptioncache(", all
-    local optline : subinstr local optline " abscachefile(" " absorptioncache(", all
-    local optline : subinstr local optline ",mobilityprofilefile(" ", mobfile(", all
-    local optline : subinstr local optline ", mobilityprofilefile(" ", mobfile(", all
-    local optline : subinstr local optline " mobilityprofilefile(" " mobfile(", all
-    local optline : subinstr local optline ",mobilityfile(" ", mobfile(", all
-    local optline : subinstr local optline ", mobilityfile(" ", mobfile(", all
-    local optline : subinstr local optline " mobilityfile(" " mobfile(", all
-    local optline : subinstr local optline ",festructurecachefile(" ", fescache(", all
-    local optline : subinstr local optline ", festructurecachefile(" ", fescache(", all
-    local optline : subinstr local optline " festructurecachefile(" " fescache(", all
-    local optline : subinstr local optline ",festructurecache(" ", fescache(", all
-    local optline : subinstr local optline ", festructurecache(" ", fescache(", all
-    local optline : subinstr local optline " festructurecache(" " fescache(", all
-    local optline : subinstr local optline ",fescachemode(" ", fecachemode(", all
-    local optline : subinstr local optline ", fescachemode(" ", fecachemode(", all
-    local optline : subinstr local optline " fescachemode(" " fecachemode(", all
-    local optline : subinstr local optline ",festructurecachemode(" ", fecachemode(", all
-    local optline : subinstr local optline ", festructurecachemode(" ", fecachemode(", all
-    local optline : subinstr local optline " festructurecachemode(" " fecachemode(", all
+    mata: st_local("optline", _xfepout_aliases(st_local("optline")))
     local 0 `"`cmdprefix' `optline'"'
 
     syntax varlist(min=1 numeric) [if] [in] [aw fw pw iw], ///
@@ -164,6 +116,9 @@ program define _xfepout_estimate, eclass
         FECACHEMODE(string) ///
         COMPATibility(string) ///
         ]
+    // A value in quotes is the value, as in xhdfe.ado. Before any of them is read: with the quotes inside,
+    // "`clustervars'" != "" is false and the option was ignored.
+    mata: _xfepout_unquote("absorb clustervars dofadjustments")
 
     // The XHDFE_* variables of the process act only on request, as in xhdfe's
     // optsettings(compatibility(environment)).
@@ -236,8 +191,8 @@ program define _xfepout_estimate, eclass
 
     // Defaults and aliases.
     local absorptionmethod = lower(strtrim("`absorptionmethod'"))
-    local allow_mlsmr_repair = "`weight'" == "aweight" & ///
-        inlist("`absorptionmethod'", "", "auto") & ///
+    // Nothing names a solver: the backend chooses it.
+    local allow_mlsmr_repair = inlist("`absorptionmethod'", "", "auto") & ///
         "`transform'" == "" & "`symmetricsweep'" == ""
     if ("`absorptionmethod'" == "") local absorptionmethod "symmetric-gauss-seidel"
     if ("`minparallelrows'" == "") local minparallelrows 20000
@@ -654,6 +609,9 @@ program define _xfepout_estimate, eclass
 
     // Sample restriction and missing values.
     marksample touse, strok
+    // The condition has been evaluated: the earlier results that it could read
+    // (see xfepout) go now. The results below are added to an empty e().
+    ereturn clear
     local markvars_raw "`varlist' `absorb_markvars' `cluster_markvars' `wvar'"
     local markvars
     foreach v of local markvars_raw {
@@ -710,6 +668,67 @@ program define _xfepout_estimate, eclass
                 local cluster_list "`cluster_list' `entry'"
             }
         }
+    }
+
+    // The plugin is found, loaded and compared with this ado before the first output variable is dropped or created:
+    // a refusal here leaves the data as they were.
+    // Bind the plugin to the same directory as the active xfepout.ado so we do not
+    // silently pick up a stale CPU-only plugin from another adopath entry.
+    quietly findfile xfepout.ado
+    local plugin_path "`r(fn)'"
+    local plugin_path = substr("`plugin_path'", 1, length("`plugin_path'") - length("xfepout.ado")) + "xfepout.plugin"
+    // `program ... , plugin using()' does not expand a leading ~ the way
+    // `confirm file' does, so a tilde'd PLUS dir (the Unix default ~/ado/plus)
+    // makes the load fail with r(601). Expand it here so the confirm, the
+    // stale-path guard, and the load all see one absolute path. Only "~" or "~/..."
+    // (the user's home); "~other" is left as it is.
+    if (`"`plugin_path'"' == "~" | substr(`"`plugin_path'"', 1, 2) == "~/") {
+        local __plugin_home : env HOME
+        if (`"`__plugin_home'"' != "") {
+            local plugin_path = `"`__plugin_home'"' + substr(`"`plugin_path'"', 2, .)
+        }
+    }
+    capture confirm file "`plugin_path'"
+    if (_rc) {
+        di as err "xfepout.plugin not found next to xfepout.ado; rebuild the plugin in `plugin_path'"
+        exit 198
+    }
+    local plugin_prog "__xfepout_plugin_dispatch"
+    if ("$XFEPOUT_PLUGIN_PATH_INTERNAL" != "" & "$XFEPOUT_PLUGIN_PATH_INTERNAL" != "`plugin_path'") {
+        di as err "xfepout: the active session is still bound to an older xfepout.plugin path"
+        di as err "xfepout: restart Stata to use the current one (discard does not unload the plugin)"
+        exit 498
+    }
+    capture program `plugin_prog', plugin using("`plugin_path'")
+    local plugin_bind_rc = _rc
+    if (`plugin_bind_rc' & `plugin_bind_rc' != 110) {
+        di as err "xfepout.plugin could not be loaded from `plugin_path'"
+        exit `plugin_bind_rc'
+    }
+    global XFEPOUT_PLUGIN_PATH_INTERNAL "`plugin_path'"
+    // A plugin of an earlier version ignores compatibility() and reads the process environment in every call.
+    // A session keeps the plugin it loaded first, even after the file is replaced and discard.
+    if (!`plugin_bind_rc' | `"$XFEPOUT_COMPAT_PLUGIN_INTERNAL"' != `"`plugin_path'"') {
+        local xfepout_buildinfo_compat
+        capture plugin call `plugin_prog', "task=buildinfo"
+        if (_rc | "`xfepout_buildinfo_compat'" != "1") {
+            di as err "xfepout: the plugin loaded in this session does not support compatibility()"
+            di as err "xfepout: restart Stata to load the plugin installed with this ado (discard does not unload the plugin)"
+            exit 498
+        }
+        global XFEPOUT_COMPAT_PLUGIN_INTERNAL `"`plugin_path'"'
+    }
+    // The ado and its plugin go together: a plugin of an earlier revision can return numbers that this ado would report as
+    // its own. A session keeps the plugin it loaded first, even after the file is replaced and discard.
+    if (!`plugin_bind_rc' | `"$XFEPOUT_PLUGIN_REVISION_INTERNAL"' != `"20261231 `plugin_path'"') {
+        local xhdfe_buildinfo_revision
+        capture plugin call `plugin_prog', "task=buildinfo"
+        if (_rc | "`xhdfe_buildinfo_revision'" != "20261231") {
+            di as err "xfepout: xfepout.plugin and xfepout.ado are not of the same revision"
+            di as err "xfepout: restart Stata; if this message returns, install xhdfe again or rebuild the plugin"
+            exit 498
+        }
+        global XFEPOUT_PLUGIN_REVISION_INTERNAL `"20261231 `plugin_path'"'
     }
 
     // Encode absorb() and clustervars() IDs only when needed.
@@ -892,7 +911,8 @@ program define _xfepout_estimate, eclass
     // Prepare scalars to receive plugin outputs.
     tempname sN sNfull sNs sDfa sDfaL sDfaE sDfaN sIt sConv ///
         sThr sThrReq sThrEff sThrActive sThrCap sOmpEnabled sThrLimitCode ///
-        sGpuUsed sGpuStatus sGpuAttempted sGpuAbsConv sGpuAbsIter sCudaTail sMeth
+        sGpuUsed sGpuStatus sGpuAttempted sGpuAbsConv sGpuAbsIter sCudaTail sMeth ///
+        sRetry sRetryFirst sRetryIter
     scalar `sN' = .
     scalar `sNfull' = .
     scalar `sNs' = .
@@ -910,6 +930,9 @@ program define _xfepout_estimate, eclass
     scalar `sGpuAbsConv' = .
     scalar `sGpuAbsIter' = .
     scalar `sMeth' = .
+    scalar `sRetry' = 0
+    scalar `sRetryFirst' = 0
+    scalar `sRetryIter' = 0
 
     // Assemble plugin varlist in the exact order expected by the plugin's xfepout mode.
     local plugin_varlist "`varlist' `fe_ids' `clust_ids'"
@@ -976,7 +999,8 @@ program define _xfepout_estimate, eclass
     local cfg "`cfg's_gpu_status_code=`sGpuStatus';s_gpu_attempted=`sGpuAttempted';"
     local cfg "`cfg's_gpu_absorption_converged=`sGpuAbsConv';s_gpu_absorption_iterations=`sGpuAbsIter';"
     local cfg "`cfg's_cuda_tail_code=`sCudaTail';"
-    local cfg "`cfg's_method_used=`sMeth';"
+    local cfg "`cfg's_method_used=`sMeth';s_auto_routing_retry_status=`sRetry';"
+    local cfg "`cfg's_auto_routing_retry_primary_iterations=`sRetryFirst';s_auto_routing_retry_iterations=`sRetryIter';"
     // Package G (G4): the plugin sets to 1 the one of each file it was asked to write and could not.
     tempname fail_fe_structure_cache fail_absorption_cache fail_mobility_profile
     scalar `fail_fe_structure_cache' = 0
@@ -984,53 +1008,6 @@ program define _xfepout_estimate, eclass
     scalar `fail_mobility_profile' = 0
     local cfg "`cfg's_write_failed_structure=`fail_fe_structure_cache';"
     local cfg "`cfg's_write_failed_absorption=`fail_absorption_cache';s_write_failed_profile=`fail_mobility_profile';"
-
-    // Bind the plugin to the same directory as the active xfepout.ado so we do not
-    // silently pick up a stale CPU-only plugin from another adopath entry.
-    quietly findfile xfepout.ado
-    local plugin_path "`r(fn)'"
-    local plugin_path : subinstr local plugin_path "xfepout.ado" "xfepout.plugin", all
-    // `program ... , plugin using()' does not expand a leading ~ the way
-    // `confirm file' does, so a tilde'd PLUS dir (the Unix default ~/ado/plus)
-    // makes the load fail with r(601). Expand it here so the confirm, the
-    // stale-path guard, and the load all see one absolute path. Only "~" or "~/..."
-    // (the user's home); "~other" is left as it is.
-    if (`"`plugin_path'"' == "~" | substr(`"`plugin_path'"', 1, 2) == "~/") {
-        local __plugin_home : env HOME
-        if (`"`__plugin_home'"' != "") {
-            local plugin_path = `"`__plugin_home'"' + substr(`"`plugin_path'"', 2, .)
-        }
-    }
-    capture confirm file "`plugin_path'"
-    if (_rc) {
-        di as err "xfepout.plugin not found next to xfepout.ado; rebuild the plugin in `plugin_path'"
-        exit 198
-    }
-    local plugin_prog "__xfepout_plugin_dispatch"
-    if ("$XFEPOUT_PLUGIN_PATH_INTERNAL" != "" & "$XFEPOUT_PLUGIN_PATH_INTERNAL" != "`plugin_path'") {
-        di as err "xfepout: the active session is still bound to an older xfepout.plugin path"
-        di as err "xfepout: restart Stata to use the current one (discard does not unload the plugin)"
-        exit 498
-    }
-    capture program `plugin_prog', plugin using("`plugin_path'")
-    local plugin_bind_rc = _rc
-    if (`plugin_bind_rc' & `plugin_bind_rc' != 110) {
-        di as err "xfepout.plugin could not be loaded from `plugin_path'"
-        exit `plugin_bind_rc'
-    }
-    global XFEPOUT_PLUGIN_PATH_INTERNAL "`plugin_path'"
-    // A plugin of an earlier version ignores compatibility() and reads the process environment in every call.
-    // A session keeps the plugin it loaded first, even after the file is replaced and discard.
-    if (!`plugin_bind_rc' | `"$XFEPOUT_COMPAT_PLUGIN_INTERNAL"' != `"`plugin_path'"') {
-        local xfepout_buildinfo_compat
-        capture plugin call `plugin_prog', "task=buildinfo"
-        if (_rc | "`xfepout_buildinfo_compat'" != "1") {
-            di as err "xfepout: the plugin loaded in this session does not support compatibility()"
-            di as err "xfepout: restart Stata to load the plugin installed with this ado (discard does not unload the plugin)"
-            exit 498
-        }
-        global XFEPOUT_COMPAT_PLUGIN_INTERNAL `"`plugin_path'"'
-    }
 
     if (`__xfe_profile') {
         timer off 99
@@ -1236,6 +1213,15 @@ program define _xfepout_estimate, eclass
     ereturn scalar gpu_absorption_iterations = scalar(`sGpuAbsIter')
     ereturn scalar cuda_tail_code = scalar(`sCudaTail')
     ereturn scalar method_used = scalar(`sMeth')
+    ereturn scalar auto_retry_status_code = scalar(`sRetry')
+    ereturn scalar auto_retry_primary_iterations = scalar(`sRetryFirst')
+    ereturn scalar auto_retry_iterations = scalar(`sRetryIter')
+    local auto_retry_status "ineligible"
+    if (scalar(`sRetry') == 1) local auto_retry_status "below_trigger"
+    else if (scalar(`sRetry') == 2) local auto_retry_status "used"
+    else if (scalar(`sRetry') == 3) local auto_retry_status "failed"
+    else if (scalar(`sRetry') == 4) local auto_retry_status "left_early"
+    ereturn local auto_retry_status "`auto_retry_status'"
     ereturn scalar df_a_levels = scalar(`sDfaL')
     ereturn scalar df_a_exact = scalar(`sDfaE')
     ereturn scalar df_a_nested = scalar(`sDfaN')
@@ -1246,6 +1232,7 @@ program define _xfepout_estimate, eclass
     else if (scalar(`sMeth') == 5) local method_name "lsmr"
     else if (scalar(`sMeth') == 6) local method_name "mlsmr"
     else if (scalar(`sMeth') == 7) local method_name "auto-mlsmr"
+    else if (scalar(`sMeth') == 8) local method_name "reduced-pcg"
     else if (scalar(`sMeth') == 9) local method_name "krylov-pcg"
     ereturn local absvars "`absorb_display'"
     ereturn local extended_absvars "`absorb_display'"
@@ -1276,7 +1263,7 @@ program define _xfepout_estimate, eclass
     quietly _xfepout_package_version
     ereturn local version "`r(package_version)'"
     ereturn local cmd "xfepout"
-    ereturn local cmdline `"`cmdline'"'
+    ereturn local cmdline `"xfepout `cmdline'"'
     if (`__xfe_profile') {
         timer off 99
         quietly timer list 99
@@ -1294,5 +1281,137 @@ end
 
 program define _xfepout_package_version, rclass
     version 16.0
-    return local package_version "1.15.0 17dec2026"
+    return local package_version "1.16.2 31dec2026"
+end
+
+capture mata drop _xfepout_reads_results()
+mata:
+// As _xhdfe_reads_results() in xhdfe.ado, which says why; the functions of an ado-file are its own.
+real scalar _xfepout_reads_results(string scalar text)
+{
+    string scalar weight
+
+    weight = "\[ *[a-zA-Z]+ *= *\(* *[a-zA-Z_][a-zA-Z0-9_]* *\)* *\]"
+    return(strpos(text, char(34)) | strpos(text, "has_eprop") |
+        regexm(text, "(^|[^a-zA-Z0-9_])e[^a-zA-Z0-9_]*\(") | strpos(regexr(text, weight, ""), "["))
+}
+end
+
+capture mata drop _xfepout_aliases()
+mata:
+// As _xhdfe_aliases() in xhdfe.ado, with xfepout's own names. The standalone
+// package has its own copy because the Mata functions of each ado-file are private.
+string scalar _xfepout_aliases(string scalar text)
+{
+    string matrix aliases
+    string scalar ch, name, replacement, result, separators
+    real scalar pos, start, stop, copied, depth, simple, compound, size, dot, closing
+    real colvector found
+
+    aliases = (
+        "a", "absorb" \
+        "abs", "absorb" \
+        "cl", "clustervars" \
+        "cluster", "clustervars" \
+        "dof", "dofadjustments" \
+        "groupv", "groupvar" \
+        "iter", "maxiter" \
+        "iterate", "maxiter" \
+        "iterations", "maxiter" \
+        "transf", "transform" \
+        "maxiterations", "maxiter" \
+        "maxiter", "maxiter" \
+        "absorptioncachemode", "abscachemode" \
+        "abscachefile", "absorptioncache" \
+        "mobilityprofilefile", "mobfile" \
+        "mobilityfile", "mobfile" \
+        "festructurecachefile", "fescache" \
+        "festructurecache", "fescache" \
+        "fescachemode", "fecachemode" \
+        "festructurecachemode", "fecachemode")
+
+    size = strlen(text)
+    separators = " ,()" + char(9) + char(34) + char(96)
+    depth = simple = compound = 0
+    copied = 1
+    result = ""
+    for (pos = 1; pos <= size; pos++) {
+        ch = substr(text, pos, 1)
+        if (simple) {
+            if (ch == char(34)) simple = 0
+            continue
+        }
+        if (ch == char(96) & substr(text, pos + 1, 1) == char(34)) {
+            compound++
+            pos++
+            continue
+        }
+        if (compound) {
+            if (ch == char(34) & substr(text, pos + 1, 1) == char(39)) {
+                compound--
+                pos++
+            }
+            continue
+        }
+        if (ch == char(34)) simple = 1
+        else if (ch == "(") depth++
+        else if (ch == ")" & depth) depth--
+        else if (!depth & !strpos(separators, ch)) {
+            start = pos
+            while (pos <= size & !strpos(separators, substr(text, pos, 1))) pos++
+            name = substr(text, start, pos - start)
+            stop = pos
+            while (pos <= size & (substr(text, pos, 1) == " " | substr(text, pos, 1) == char(9))) pos++
+            if (substr(text, pos, 1) == "(") {
+                found = selectindex(aliases[.,1] :== name)
+                if (length(found)) {
+                    replacement = aliases[found[1],2]
+                    result = result + substr(text, copied, start - copied) + replacement
+                    copied = stop
+                    // A lone dot asks for the largest solver budget. Replace
+                    // just the dot, retaining the spaces around it.
+                    if (replacement == "maxiter") {
+                        dot = pos + 1
+                        while (substr(text, dot, 1) == " " | substr(text, dot, 1) == char(9)) dot++
+                        if (substr(text, dot, 1) == ".") {
+                            closing = dot + 1
+                            while (substr(text, closing, 1) == " " | substr(text, closing, 1) == char(9)) closing++
+                            if (substr(text, closing, 1) == ")") {
+                                result = result + substr(text, copied, dot - copied) + "1000000000"
+                                copied = dot + 1
+                            }
+                        }
+                    }
+                }
+            }
+            pos--
+        }
+    }
+    if (copied == 1) return(text)
+    return(result + substr(text, copied, .))
+}
+end
+
+capture mata drop _xfepout_unquote()
+mata:
+// As _xhdfe_unquote() in xhdfe.ado.
+void _xfepout_unquote(string scalar words)
+{
+    string rowvector names
+    string scalar text
+    real scalar i
+
+    names = tokens(words)
+    for (i = 1; i <= cols(names); i++) {
+        text = st_local(names[i])
+        if (!strpos(text, char(34))) continue
+        // Twice, for a second layer: a quoted text that holds quotes.
+        text = invtokens(tokens(invtokens(tokens(text))))
+        if (strpos(text, char(34))) {
+            errprintf("%s() has a quotation mark inside a word\n", names[i])
+            exit(198)
+        }
+        st_local(names[i], text)
+    }
+}
 end

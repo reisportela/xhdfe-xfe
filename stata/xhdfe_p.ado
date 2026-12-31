@@ -1,4 +1,4 @@
-*! version 2.43.0 17dec2026
+*! version 2.47.0 31dec2026
 program define xhdfe_p, rclass
     // Note: we IGNORE typlist and generate the newvar as double
     // Note: e(resid) is missing outside of e(sample), so we don't need to condition on e(sample)
@@ -7,6 +7,13 @@ program define xhdfe_p, rclass
     cap syntax anything [if] [in], SCore
     local was_score = !c(rc)
     if (`was_score') {
+        // _score_spec uses r() before it returns the output name.
+        if (`: length local if') {
+            tempvar selected
+            mark `selected' `if' `in'
+            local if if `selected'
+            local in
+        }
         // Resolve wildcard names passed by margins
         _score_spec `anything', score
         local 0 `s(varlist)' `if' `in' , residuals
@@ -31,6 +38,24 @@ program define xhdfe_p, rclass
     if ("`xb'" == "" & "`stdp'" == "") {
         _assert ("`e(resid)'" != ""), msg("you must add the {bf:residuals()} option to xhdfe before running this prediction")
         conf numeric var `e(resid)', exact
+    }
+
+    // dresiduals needs the variable by contract but computes only y - xb.
+    if ("`residuals'`d'`xbd'" != "") {
+        // Both identifiers are empty for legacy fits.
+        local resid_id : char `e(resid)'[xhdfe_resid_id]
+        if (`"`resid_id'"' != `"`e(resid_id)'"') {
+            di as err "xhdfe: saved residuals in `e(resid)' do not match this fit (different or missing identifier)"
+            di as err "use a different residuals(newvar) for each fit you plan to restore"
+            exit 459
+        }
+    }
+
+    // Evaluate the condition before fvrevar changes r() and reuse it for xb.
+    if (`: length local if' & "`d'`xbd'`dresiduals'" != "") {
+        marksample selected, novarlist
+        local if if `selected'
+        local in
     }
 
     if ("`xb'" != "" | "`stdp'" != "") {

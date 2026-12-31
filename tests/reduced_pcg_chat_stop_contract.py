@@ -53,6 +53,9 @@ import tempfile
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
+
 
 def run_child(*args, **kwargs):
     """subprocess.run of one child fit; with XHDFE_TEST_LOCK naming a lock file (read by this parent only), the
@@ -257,7 +260,7 @@ def launch(script, module, out, label, scenario, step="", extra=None):
                 "XHDFE_REDUCED_PCG_APPLY_FINE": "1",
                 # 1dec2026: bit identity is checked with these off; the comparable-only class (ii) levers of 2.38.0 (C1, F1, I1a) change the last bits of V by design and have their own contracts with limits
                 # (ols_fused_cluster, fit_stats_chunked, collinearity_fixed).
-                "XHDFE_OLS_FUSED_CLUSTER": "0", "XHDFE_FIT_STATS_CHUNKED": "0", "XHDFE_COLLINEARITY_FIXED": "0"})
+                "XHDFE_OLS_FUSED_CLUSTER": "0", "XHDFE_FIT_STATS_CHUNKED": "0", "XHDFE_COLLINEARITY_FIXED": "0", **LATER})
     if extra:
         env.update(extra)
     command = [sys.executable, "-B", "-I", str(script), "--child", "--module", str(module), "--scenario", scenario,
@@ -369,7 +372,10 @@ def parent(args) -> int:
             # former rule (the capturing sweep never enters the tier: D10 cannot act, off equals the frozen
             # chain); XHDFE_SAVEFE_ACCURATE_PROJECTION=0 keeps that path. No other fit here saves effects, so
             # none reads the switch, and the frozen module does not know it.
-            on, off, _ = three("panel", extra={"XHDFE_SAVEFE_ACCURATE_PROJECTION": "0"})
+            # The IV fit likewise: the tier takes it since 23dec2026 (tests/comparable_full_scope_contract.py), and
+            # XHDFE_COMPARABLE_FULL_SCOPE=0 keeps the former rule of that fit and of the weighted one.
+            on, off, _ = three("panel", extra={"XHDFE_SAVEFE_ACCURATE_PROJECTION": "0",
+                                               "XHDFE_COMPARABLE_FULL_SCOPE": "0"})
             for label in ("tier_pcgoff", "tol_1.2e-12", "tol_1.0e-14", "fast", "weights", "savefe", "slopes", "iv",
                           "method", "group"):
                 same(on[label], off[label], f"panel/{label}: on against off (D10 cannot act)")

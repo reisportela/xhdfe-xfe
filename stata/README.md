@@ -15,6 +15,46 @@ This produces `xhdfe.plugin` and `xfepout.plugin` in the same directory.
 Production builds require OpenMP. Windows builds link the GNU/OpenMP runtimes
 statically; macOS builds need a compatible OpenMP runtime for each architecture.
 
+### Local Linux CPU build
+
+The portable CPU plugin is the default for online installation. To target
+the processor of the build machine, run the following from this directory.
+
+```bash
+bash tools/build-plugin.sh --linux --openmp --march-native
+bash tools/build-xfepout-plugin.sh --linux --openmp --march-native
+```
+
+The optional covariance calculations by column in `xhdfe` require the native
+Linux x86-64 build with GCC 11.5.0, OpenMP, AVX-512 and fused multiply-add.
+Consult `help xhdfe` for the model restrictions and observed-use diagnostics.
+For a local CUDA build with the same CPU target, add `--march-native` to the
+CUDA commands below and set `XHDFE_FORCE_MARCH_NATIVE_WITH_CUDA=ON` for the
+build. Use these binaries only on machines that support the compiled instructions.
+
+### Specialised Windows CPU build
+
+From the repository root, build the specialised CPU/OpenMP profile in a new
+directory with the qualified MinGW-w64 GCC 13.2.0 toolchain and Python 3.12+
+(the safe Eigen archive extraction uses its tarfile API):
+
+```powershell
+python -B stata/tools/build-plugin-windows.py --out build/windows_cpu_01 --cxx C:/Strawberry/c/bin/g++.exe --jobs 2
+```
+
+In Bash, the same entry point is available as
+`bash stata/tools/build-plugin.sh --windows-cpu --out build/windows_cpu_01`.
+It compiles the branch sources separately with the qualified per-unit flags,
+checks the SDK/runtime hashes and native arithmetic probes, and puts the
+plugin and its matching xhdfe frontend in `build/windows_cpu_01/stata/`.
+Use an unused output name and add that directory to the ado path in a
+fresh Stata process. The build directory contains the commands, objects and
+SHA-256 manifest. The ordinary `--windows` route retains the generic cross-build
+profile. The specialised build targets the specified toolchain and produces
+the `xhdfe` plugin only. The portable Windows package uses the generic route.
+
+### Linux CUDA build
+
 To build with CUDA support (GPU backend), set `XHDFE_ENABLE_CUDA=ON`, ensure `nvcc`
 is on PATH, and target your GPU's compute capability — read it with
 `nvidia-smi --query-gpu=compute_cap --format=csv,noheader` and drop the dot
@@ -59,7 +99,10 @@ For a more detailed local build checklist, see `BUILD_CUDA.md` in this folder.
 ### Optional resident upload
 
 `xhdfeupload` captures selected numeric columns after you finish preparing the
-Stata frame. On Linux x86-64 with CUDA SM90, Stata's Python environment needs
+Stata frame. With `ram`, the CPU snapshot uses the ordinary `xhdfe` plugin and
+needs neither Python nor CUDA. See `help xhdfeupload` for a preparation example.
+
+For VRAM on Linux x86-64 with CUDA SM90, Stata's Python environment needs
 NumPy, CuPy and the CUDA libraries used by CuPy. The SM90 library,
 `xhdfe_rgpu_absorb_sm90_v2.so`, is not among the release binaries, and the
 command looks for it beside `xhdfeupload.ado`. From this directory, the
@@ -71,9 +114,12 @@ bash tools/build-rgpu-absorb.sh
 bash tools/build-rgpu-binding.sh
 ```
 
-The capture plugin uses the Python executable given to the build script, or
-`python3` by default. The Stata Python interface can capture and check the
-columns when its native bindings are unavailable.
+The resident library and both optional native bindings are absent from the
+online installer. The capture script builds ABI-2 with CPython 3.11 or later
+and OpenMP. It uses the Python executable given to the script, or `python3`
+by default. The Stata Python interface can capture and check the columns
+without the bindings. Native comparison needs ABI-1 and parallel comparison
+needs both bindings on a supported host. The capture script supplies ABI-2 only.
 
 ## Install / use in Stata
 
@@ -106,7 +152,7 @@ net install xfepout,   from("/path/to/xhdfe/stata") replace
 ```
 
 Alternatively, put this full folder on your Stata `adopath`. From the root
-of the private repository, a fresh Stata session can run the public-data
+of the source checkout, a fresh Stata session can run the public-data
 upload example directly:
 
 ```stata

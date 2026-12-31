@@ -318,6 +318,9 @@ std::vector<hdfe::detail::HeterogeneousSlopeTerm> parse_slopes(const Rcpp::List&
         term.include_intercept = item.containsElementNamed("include_intercept")
                                      ? Rcpp::as<bool>(item["include_intercept"])
                                      : false;
+        term.shares_intercept = item.containsElementNamed("shares_intercept")
+                                    ? Rcpp::as<bool>(item["shares_intercept"])
+                                    : false;
         if (term.fe_index < 0 || static_cast<std::size_t>(term.fe_index) >= num_fes) {
             throw std::runtime_error("slope fe_index out of range");
         }

@@ -507,6 +507,9 @@ def child(args) -> int:
 
 def launch(script, module, out, label, scenario, *, sparse_rank=True, step="", extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("XHDFE_")}
+    # The routes of the frozen module: since 23dec2026 the groupvar fits go through the reduced tier and Gelbach's
+    # internal fit (tolerance 1e-9) has the MLSMR retry (tests/comparable_full_scope_contract.py).
+    env["XHDFE_COMPARABLE_FULL_SCOPE"] = "0"
     env.update({"XHDFE_GPU_BACKEND": "cpu", "XHDFE_ABSORPTION_CACHE_MODE": "off",
                 "XHDFE_FE_STRUCTURE_MODE": "off", "XHDFE_MOBILITY_MODE": "off",
                 "XHDFE_PROFILE_CPU": "1", "XHDFE_REDUCED_PCG_TRACE": "1",

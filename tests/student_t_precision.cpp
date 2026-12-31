@@ -97,7 +97,7 @@ template <typename Real>
 double legacy_nonfallback_probability(double t_double, double df_double) {
     const Real t = static_cast<Real>(t_double);
     const Real df = static_cast<Real>(df_double);
-    if (df >= Real(1e5)) {
+    if (df >= student::asymptotic_min_df<Real>()) {
         const auto coordinate = student::asymptotic_normal_coordinate(t, df);
         if (!coordinate.certified) {
             throw std::runtime_error(

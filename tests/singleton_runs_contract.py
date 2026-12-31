@@ -9,7 +9,8 @@ Each fit runs in a fresh child process with XHDFE_OLS_FUSED_CLUSTER=0 (C1 isolat
 x 8 threads > 600,000 rows: the atomic updates, folded by runs) and many singletons; "private", two effects with more
 than 65,536 groups whose team counters do not (70,000 and 66,000 groups x 8 <= 600,000: the private counters the S1c
 rule keeps, 1dec2026); each with one small effect; rows sorted by the first effect or shuffled; unweighted and with
-frequency weights; reghdfe-comparable and xhdfe-fast; 8 explicit threads.
+frequency weights; reghdfe-comparable and xhdfe-fast; 8 explicit threads. XHDFE_WEIGHTED_SWEEP_FINISH=0 ends the
+weighted sweeps as in the modules before 23dec2026 (weighted_sweep_finish_contract.py).
 """
 import argparse
 import json
@@ -17,6 +18,9 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
 
 
 def data(sorted_rows, weighted, shape="atomic", seed=20261130):
@@ -58,7 +62,8 @@ def child(module, case):
 
 def fit(module, case):
     env = {k: v for k, v in os.environ.items() if not k.startswith("XHDFE_")}
-    env.update({"XHDFE_GPU_BACKEND": "cpu", "XHDFE_OLS_FUSED_CLUSTER": "0", "PYTHONDONTWRITEBYTECODE": "1"})
+    env.update({"XHDFE_GPU_BACKEND": "cpu", "XHDFE_OLS_FUSED_CLUSTER": "0", "PYTHONDONTWRITEBYTECODE": "1",
+                **LATER})
     done = subprocess.run([sys.executable, "-I", "-B", __file__, "--child", str(module), json.dumps(case)],
                           env=env, capture_output=True, text=True)
     if done.returncode != 0:

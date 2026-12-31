@@ -15,7 +15,8 @@
 *   stale   a package folder with this ado and an xfepout.plugin without the capability: r(498), no estimates and
 *           no new variable.
 * The key of the absorption cache (package H, A1, 16dec2026): by default it is the key of version 1.14.10 (and of
-* compatibility(environment)) when no XHDFE_ variable enters it. The fourth argument names a file.
+* compatibility(environment)) when no XHDFE_ variable enters it. The two legs name the method: since 2.44.0 a call that
+* names none, or auto, takes another route and has a key of its own. The fourth argument names a file.
 *   vwrite  a plain CPU call writes the entry <stem>.bin (abscachemode(write)); its partialled variables go to
 *           <stem>.dta.
 *   vread   in another session, with the other package, the same call reads <stem>.bin with abscachemode(auto) and
@@ -139,13 +140,15 @@ else if "`leg'" == "stale" {
     assert _rc == 111
 }
 else if "`leg'" == "vwrite" {
-    `call' generate(v_) gpubackend(cpu) absorptioncache("`extra'.bin") abscachemode(write)
+    `call' generate(v_) gpubackend(cpu) absorptionmethod(symmetric-gauss-seidel) ///
+        absorptioncache("`extra'.bin") abscachemode(write)
     confirm file "`extra'.bin"
     keep v_y v_x1 v_x2
     save "`extra'.dta"
 }
 else if "`leg'" == "vread" {
-    `call' generate(v_) gpubackend(cpu) absorptioncache("`extra'.bin") abscachemode(auto)
+    `call' generate(v_) gpubackend(cpu) absorptionmethod(symmetric-gauss-seidel) ///
+        absorptioncache("`extra'.bin") abscachemode(auto)
     cf v_y v_x1 v_x2 using "`extra'.dta"
 }
 else if "`leg'" == "cachefile" {

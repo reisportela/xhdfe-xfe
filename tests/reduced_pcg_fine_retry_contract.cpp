@@ -8,8 +8,11 @@
 // operator new replacements below), with one thread and 48 base blocks:
 //   (a) ceiling   the counterexample of round 04: 524 288 rows, effects i / 4 and
 //                 i mod 65 536, three columns; from the allocation of the work
-//                 buffer `stats` on, at most 31 735 837 live bytes above those
-//                 at the start of the attempt. Factor 1 is solved under the cap;
+//                 buffer `stats` on, one live byte less above those at the
+//                 start of the attempt than a fit at factor 8 asks for
+//                 (measured first; until 24dec2026 the constant 31 735 837 of
+//                 round 04, which new fields in the structures of solve() left
+//                 16 bytes short). Factor 1 is solved under the cap;
 //                 an explicit factor 8 takes the finer blocks (proved: the
 //                 declined attempt reports factor 8 and 384 blocks) and then
 //                 declines for memory (rhs_bounds); with the repetition the fit
@@ -81,6 +84,9 @@ int fail_kind = -1;         // inject once: the fail_index-th allocation of fail
 int fail_index = -1;
 int cap_from = -1;          // from the cap_from-th aligned allocation on, the live bytes above
 long long cap = -1;         // live_at_arm may not exceed cap
+long long peak = 0;         // the most live bytes above live_at_arm that an allocation asked for, over the attempt
+long long peak_after = 0;   // and over the allocations that a cap from peak_from on would judge
+int peak_from = -1;
 int injected = 0;
 
 inline void* allocate(std::size_t bytes, std::size_t align, int k) {
@@ -91,6 +97,9 @@ inline void* allocate(std::size_t bytes, std::size_t align, int k) {
             ++injected;
             throw std::bad_alloc();
         }
+        const long long asked = live.load() - live_at_arm + static_cast<long long>(bytes);
+        peak = std::max(peak, asked);
+        if (peak_from >= 0 && seen[1] > peak_from) peak_after = std::max(peak_after, asked);
         if (cap >= 0 && cap_from >= 0 && seen[1] > cap_from &&
             live.load() - live_at_arm + static_cast<long long>(bytes) > cap) {
             ++injected;
@@ -134,6 +143,7 @@ inline void release(void* ptr) noexcept {
 // The start of an attempt: counts, events and the live baseline from here.
 void arm() {
     events = 0;
+    peak = peak_after = 0;
     seen[0] = seen[1] = 0;
     live_at_arm = live.load();
     armed = true;
@@ -393,7 +403,7 @@ rp::Config base() {
     return cfg;
 }
 
-// (a) The ceiling of round 04.
+// (a) The ceiling of round 04, measured.
 void ceiling() {
     const Design d = quarters(20261123, 524288, 65536);
     rp::Config one = base();
@@ -411,11 +421,21 @@ void ceiling() {
               aligned8.size() == aligned1.size() + 1 && aligned8[static_cast<std::size_t>(stats)] == aligned1[static_cast<std::size_t>(stats)],
           "(a) the two factors without a cap: " + outcome(fresh1) + ", " + outcome(fresh8) + ", aligned allocations " +
               std::to_string(aligned1.size()) + " and " + std::to_string(aligned8.size()));
-    const long long cap = 31735837;
+    // The cap: one byte less than factor 8 asks for after `stats`, so that the last of its allocations fails, after the
+    // finer blocks have theirs (a lower one refuses those, and the attempt goes on at factor 1). A whole fit at factor 1,
+    // the wrapper of the repetition included, must fit under it.
+    fit(d, one, true);
+    const long long coarse = meter::peak;
+    meter::peak_from = stats;
+    fit(d, eight, false);
+    const long long cap = meter::peak_after - 1;
+    meter::peak_from = -1;
+    check(stats >= 0 && coarse <= cap, "(a) a ceiling separates the factors: a fit at factor 1 asks for at most " +
+                                           std::to_string(coarse) + " bytes, one at factor 8 for " + std::to_string(cap + 1));
     const Run capped1 = fit(d, one, false, -1, -1, stats, cap);
     const Run capped8 = fit(d, eight, false, -1, -1, stats, cap);
     check(capped1.rep.solved && same_bits(fresh1, capped1),
-          "(a) factor 1 under the cap of round 04 is solved with its bits: " + outcome(capped1));
+          "(a) factor 1 under the cap is solved with its bits: " + outcome(capped1));
     check(!capped8.rep.solved && capped8.rep.decline == rp::Decline::Memory && capped8.rep.apply_fine_used == 8 &&
               capped8.rep.apply_parts == 8 * 48,
           "(a) the counterexample: factor 8 under the cap takes 384 blocks and then declines for memory: " + outcome(capped8));
@@ -429,9 +449,9 @@ void ceiling() {
     check(retried.retained_at_repetition == 0,
           "(a) nothing of the first attempt is alive when the repetition starts: " +
               std::to_string(retried.retained_at_repetition) + " bytes above the baseline");
-    std::printf("  (a) ceiling 31735837 bytes from stats (aligned allocation %d): factor 1 %s; factor 8 %s; with the "
-                "repetition %s after a first attempt at factor %d (%d blocks, %d iterations)\n",
-                stats, outcome(capped1).c_str(), outcome(capped8).c_str(), outcome(retried).c_str(),
+    std::printf("  (a) ceiling %lld bytes from stats (aligned allocation %d; factor 1 asks for %lld): factor 1 %s; factor 8 "
+                "%s; with the repetition %s after a first attempt at factor %d (%d blocks, %d iterations)\n",
+                cap, stats, coarse, outcome(capped1).c_str(), outcome(capped8).c_str(), outcome(retried).c_str(),
                 retried.retry.first_factor, retried.retry.first_parts, retried.retry.discarded_iterations);
 }
 

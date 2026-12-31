@@ -12,12 +12,23 @@ other difference; round 19 of the Astra counted four textual differences, three 
           Report, and the late admission, once, at the end of the iteration whose probe closed (with the operator's
           applies so far, which the Report learns only when the group ends: round 19, finding 2).
 
-run_group_joint is itself run_group plus one block (tests/reduced_pcg_joint_source_contract.py, which authenticates
-run_group); after any change of run_group_joint the copy is regenerated from this file's blocks and reviewed.
+The historical run_group_joint is run_group plus one block (tests/reduced_pcg_joint_source_contract.py,
+which authenticates run_group). The Windows continuation adds guarded paths to CPU and joint but retains
+the historical runs recurrence. The verified projection of that joint body is the reference here. The line that hands
+over the saved effects (tests/reduced_effects_source.py) is the same in both and leaves both before the comparison.
+The Linux cyclic guard is authenticated and projected out of the joint header before the weights projection.
 Negative controls (each block removed, duplicated, moved or changed; a change in the copy's recurrence) must each
 fail the same check.
 """
+import hashlib
 from pathlib import Path
+from reduced_windows_source_contract import historical_joint
+from reduced_pcg_joint_source_contract import project_cyclic_guard, reject_cyclic_controls
+from reduced_effects_source import project_effects, reject_effects_controls
+from reduced_rhs_groups_source import project_rhs_groups
+from reduced_tables_source import project_tables, reject_tables_controls
+from reduced_weights_source import project_weights
+from reduced_origin_source import project_origin, reject_origin_controls
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -63,6 +74,8 @@ ADMIT_BLOCK = (
 )
 JOINT_HEAD = 'template <int W>\ninline Decline run_group_joint('
 RUNS_HEAD = 'template <int W>\ninline Decline run_group_runs('
+RUNS_FUNCTION_SHA256 = "8b28ee14bc0962f82a7fd6f2e302a13740c22071bcd33017d48a3c53e57d39ee"
+RUNS_REGION_SHA256 = "715c4754ea36ae824ba68e09fa411fdfdc8bc62a3f89981e2749ab668cdb6a86"
 
 
 def function(text, head):
@@ -112,8 +125,26 @@ def negative_controls(runs):
 
 
 def main():
-    joint = function((ROOT / 'src/reduced_schur_joint.hpp').read_text(), JOINT_HEAD)
-    runs = function((ROOT / 'src/reduced_schur_runs.hpp').read_text(), RUNS_HEAD)
+    source = (ROOT / 'src/reduced_schur_joint.hpp').read_text()
+    current_joint = function(project_cyclic_guard(source), JOINT_HEAD)
+    cyclic_controls = reject_cyclic_controls(source)
+    current_joint = project_rhs_groups(current_joint, "joint")
+    joint = historical_joint(project_origin(project_effects(project_weights(project_tables(current_joint.rstrip()), joint=True)))) + '\n'
+    source = (ROOT / 'src/reduced_schur_runs.hpp').read_text()
+    current_runs = project_rhs_groups(function(source, RUNS_HEAD), "runs")
+    reject_tables_controls(current_runs)
+    current_runs = project_tables(current_runs)
+    reject_effects_controls(current_runs)
+    current_runs = project_effects(current_runs)
+    origin_controls = reject_origin_controls(current_runs, runs=True)
+    runs = project_origin(current_runs, runs=True)
+    begin = source.index(RUNS_HEAD)
+    end = source.index('\n}  // namespace internal', begin)
+    region = project_rhs_groups(source[begin:end].rstrip(), "runs")
+    region = project_origin(project_effects(project_tables(region)), runs=True)
+    assert hashlib.sha256(region.encode()).hexdigest() == RUNS_REGION_SHA256, \
+        'The historical runs region changed'
+    assert hashlib.sha256(runs.encode()).hexdigest() == RUNS_FUNCTION_SHA256, 'The historical runs body changed'
     check(runs, joint)
     controls = negative_controls(runs)
     for name, mutated in controls.items():
@@ -123,7 +154,7 @@ def main():
             continue
         raise AssertionError('negative control passed the check: ' + name)
     print(f'F1_RUNS_SOURCE_PARITY_PASS run_group_runs = run_group_joint + three blocks, '
-          f'{len(controls)} negative controls rejected')
+          f'{len(controls)} historical, {origin_controls} origin and {cyclic_controls} Linux cyclic controls rejected')
 
 
 if __name__ == '__main__':

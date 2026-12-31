@@ -68,6 +68,10 @@ xhdfe_group_fes <- function(y, X, fes, group, individual,
       threads != floor(threads)) {
     stop("threads must be one nonnegative integer", call. = FALSE)
   }
+  require_numeric(y, "y")
+  require_numeric(X, "X")
+  check_flags(list(fit_intercept = fit_intercept, drop_singletons = drop_singletons,
+                   keep_singletons = keep_singletons, symmetric_sweep = symmetric_sweep))
   y <- as.numeric(y)
   if (is.data.frame(X)) X <- as.matrix(X)
   if (!is.matrix(X)) X <- matrix(as.numeric(X), ncol = 1L)
@@ -88,7 +92,7 @@ xhdfe_group_fes <- function(y, X, fes, group, individual,
   opts <- list(se_type = "unadjusted", num_threads = as.integer(threads),
                fit_intercept = isTRUE(fit_intercept),
                drop_singletons = isTRUE(drop_singletons),
-               tol = tol, max_iter = as.integer(maxiter),
+               tol = tol, max_iter = integer_arg(maxiter, "maxiter", minimum = 0L),
                tolerance_mode = tolerance_mode, convergence = convergence,
                absorption_method = absorption_method,
                symmetric_sweep = isTRUE(symmetric_sweep),
@@ -98,7 +102,7 @@ xhdfe_group_fes <- function(y, X, fes, group, individual,
   res <- .xhdfe_cpp_extract_group_fes(
     y, X, fes_use,
     to_ids(group, "group"), to_ids(individual, "individual"),
-    if (is.null(weights)) NULL else as.numeric(weights),
+    if (is.null(weights)) NULL else numeric_weights(weights),
     aggregation, gi, opts)
 
   structure(res, class = "xhdfe_group_fes")

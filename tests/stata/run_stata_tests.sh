@@ -312,8 +312,17 @@ cpu_contract() {  # cpu_contract <do-file stem> <marker stem> [extra arguments]
 block version cpu_contract version_contract VERSION_CONTRACT_PASS
 block saturated_statistics cpu_contract saturated_statistics_contract SATURATED_STATISTICS_CONTRACT_PASS
 block absorb_interaction cpu_contract absorb_interaction_contract ABSORB_INTERACTION_CONTRACT_PASS
+block absorb_terms cpu_contract absorb_terms_contract ABSORB_TERMS_CONTRACT_PASS
+block checked_read cpu_contract checked_read_contract CHECKED_READ_CONTRACT_PASS
 block cluster_interaction cpu_contract cluster_interaction_contract CLUSTER_INTERACTION_CONTRACT_PASS
 block group_interaction cpu_contract group_interaction_contract GROUP_INTERACTION_CONTRACT_PASS
+block xfepout_weights cpu_contract xfepout_weights_contract XFEPOUT_WEIGHTS_CONTRACT_PASS
+
+# The switches of the routes added in 2.44.0: each one is read by the fit it concerns and changes what that fit does.
+route_settings() {
+  stata_marker "${OUT_DIR}" route_settings_contract.log ROUTE_SETTINGS_PASS "${SCRIPT_DIR}/route_settings_contract.do"
+}
+block route_settings route_settings
 
 # ---------------------------------------------------------------------------
 # String identifiers coded in a temporary frame (_xhdfe_string_group) against
@@ -694,6 +703,17 @@ contract_slope_team_indexers() {
 }
 block contract:slope_team_indexers contract_slope_team_indexers
 
+# A CUDA slope fit whose first solve is slow (29dec2026): its refinement when it met every target, against explicit least
+# squares and the CPU, and the first solve published when the refinement fails.
+contract_cuda_slope_slow() {
+  require_cuda
+  LC_ALL=C grep -aq XHDFE_CUDA_SLOPE_SLOW_REFINE "${XHDFE_STATA_ADOPATH}/xhdfe.plugin" ||
+    skip "the plugin has no refinement of a slow first solve (XHDFE_CUDA_SLOPE_SLOW_REFINE)"
+  contract_run cuda_slope_slow 'CUDA_SLOPE_SLOW_CONTRACT_PASS' \
+    bash "${SCRIPT_DIR}/cuda_slope_slow_contract.sh" "${XHDFE_STATA_ADOPATH}" "$(scratch cuda_slope_slow)"
+}
+block contract:cuda_slope_slow contract_cuda_slope_slow
+
 contract_cluster_shared_passes() {
   require_reference
   contract_run cluster_shared_passes 'CSP_CONTRACT_PASS' \
@@ -790,6 +810,39 @@ contract_reduced_cuda_request() {
 }
 block contract:reduced_cuda_request contract_reduced_cuda_request
 
+# The product that replaces the residual in the CUDA tier, on the device or on the CPU
+# (optsettings(reduced_pcg_cuda_replacement())): the same fits within the contract, with both products compared at every
+# replacement. A reference that is a CUDA build with the switch adds a leg: with it off, the same bits.
+contract_reduced_cuda_replacement() {
+  require_cuda
+  contract_run reduced_cuda_replacement 'REPLACEMENT_CONTRACT_PASS' \
+    bash "${SCRIPT_DIR}/reduced_cuda_replacement_contract.sh" "${XHDFE_STATA_ADOPATH}" \
+    "${XHDFE_TEST_REFERENCE_ADOPATH:-}" "$(scratch reduced_cuda_replacement)"
+}
+block contract:reduced_cuda_replacement contract_reduced_cuda_replacement
+
+# What a CUDA fit chooses with no setting (29dec2026): the device controller, the tiled normal equations and the joint
+# factor computed on the CPU; a request prevails, and a fit out of their scope is the one without them.
+contract_cuda_automatic() {
+  require_cuda
+  LC_ALL=C grep -aq XHDFE_TEST_READY_RESIDENT_LATE "${XHDFE_STATA_ADOPATH}/xhdfe.plugin" ||
+    skip "the plugin has no resident device hook (XHDFE_TEST_READY_RESIDENT_LATE)"
+  contract_run cuda_automatic 'CUDA_AUTOMATIC_CONTRACT_PASS' \
+    bash "${SCRIPT_DIR}/cuda_automatic_contract.sh" "${XHDFE_STATA_ADOPATH}" "$(scratch cuda_automatic)"
+}
+block contract:cuda_automatic contract_cuda_automatic
+
+# The start of CUDA beside the read of the data in the first CUDA fit of a session (29dec2026): the same results, codes and
+# messages with it on and off, and no early start outside its scope.
+contract_cuda_warmup() {
+  require_cuda
+  LC_ALL=C grep -aq XHDFE_CUDA_WARMUP "${XHDFE_STATA_ADOPATH}/xhdfe.plugin" ||
+    skip "the plugin has no early start of CUDA (XHDFE_CUDA_WARMUP)"
+  contract_run cuda_warmup 'CUDA_WARMUP_CONTRACT_PASS' \
+    bash "${SCRIPT_DIR}/cuda_warmup_contract.sh" "${XHDFE_STATA_ADOPATH}" "$(scratch cuda_warmup)"
+}
+block contract:cuda_warmup contract_cuda_warmup
+
 # ---------------------------------------------------------------------------
 # Standalone do-files of tests/ that no other launcher runs, each in a fresh
 # process from its own folder under OUT_DIR/standalone: the log must hold the
@@ -817,27 +870,165 @@ standalone_do() {  # standalone_do <name> <marker, or -> <cuda 0|1> <do-file und
 }
 block standalone:runtime_options_parser standalone_do runtime_options_parser XHDFE_RUNTIME_PARSER_PASS 0 \
   stata/runtime_options_parser.do
+block standalone:route_settings standalone_do route_settings ROUTE_SETTINGS_PASS 0 stata/route_settings_contract.do
+block standalone:reghdfe_syntax_parity standalone_do reghdfe_syntax_parity "REGHDFE_SYNTAX_PARITY_CONTRACT PASS" 0 \
+  stata/reghdfe_syntax_parity_contract.do
+block standalone:large_mean_psd standalone_do large_mean_psd "LARGE_MEAN_PSD_CONTRACT PASS" 0 \
+  stata/large_mean_psd_contract.do
+block standalone:paridade_a3_sintaxe standalone_do paridade_a3_sintaxe PARIDADE_A3_SINTAXE_OK 0 \
+  stata/paridade_a3_sintaxe.do "${XHDFE_STATA_ADOPATH}" 4
+block standalone:paridade_a3_decisoes standalone_do paridade_a3_decisoes PARIDADE_A3_DECISOES_PASS 0 \
+  stata/paridade_a3_decisoes.do "${XHDFE_STATA_ADOPATH}" 4
+block standalone:paridade_a3_opcoes standalone_do paridade_a3_opcoes PARIDADE_A3_OPCOES_OK 0 \
+  stata/paridade_a3_opcoes.do "${XHDFE_STATA_ADOPATH}" 4
+block standalone:paridade_a3_savefe standalone_do paridade_a3_savefe PARIDADE_A3_SAVEFE_OK 0 \
+  stata/paridade_a3_savefe.do "${XHDFE_STATA_ADOPATH}" 4
+block standalone:paridade_a3_custodia standalone_do paridade_a3_custodia PARIDADE_A3_CUSTODIA_OK 0 \
+  stata/paridade_a3_custodia.do "${XHDFE_STATA_ADOPATH}" 4
+block standalone:reghdfe_compat standalone_do reghdfe_compat REGHDFE_COMPAT_CONTRACT_PASS 0 \
+  stata/reghdfe_compat_contract.do "${XHDFE_STATA_ADOPATH}" 4
+block standalone:lagged_factor standalone_do lagged_factor "lagged_factor_contract PASS" 0 \
+  stata/lagged_factor_contract.do
+block standalone:vanished_level standalone_do vanished_level "VANISHED_LEVEL_CONTRACT PASS" 0 \
+  stata/vanished_level_contract.do
+block standalone:tolerance_message standalone_do tolerance_message "TOLERANCE_MESSAGE_CONTRACT PASS" 0 \
+  stata/tolerance_message_contract.do
+block standalone:hand_omitted_term standalone_do hand_omitted_term "HAND_OMITTED_TERM_CONTRACT PASS" 0 \
+  stata/hand_omitted_term_contract.do
+block standalone:estat_cluster_interaction standalone_do estat_cluster_interaction \
+  "ESTAT_CLUSTER_INTERACTION_CONTRACT PASS" 0 stata/estat_cluster_interaction_contract.do
+block standalone:xfepout_groupvar standalone_do xfepout_groupvar "XFEPOUT_GROUPVAR_CONTRACT PASS" 0 \
+  stata/xfepout_groupvar_contract.do
+block standalone:akm_control_levels standalone_do akm_control_levels "AKM_CONTROL_LEVELS_CONTRACT PASS" 0 \
+  stata/akm_control_levels_contract.do
+block standalone:joint_recovery standalone_do joint_recovery "JOINT_RECOVERY_CONTRACT PASS" 0 \
+  stata/joint_recovery_contract.do
+for backend in cpu cuda; do
+  cuda=0
+  [[ "${backend}" == cpu ]] || cuda=1
+  block "standalone:partial_slope_regressor:${backend}" standalone_do "partial_slope_regressor_${backend}" \
+    "PARTIAL_SLOPE_REGRESSOR_CONTRACT PASS" "${cuda}" stata/partial_slope_regressor_contract.do "${backend}" \
+    "${XHDFE_TEST_REGHDFE_ADOPATH:-}"
+  block "standalone:slope_without_effect:${backend}" standalone_do "slope_without_effect_${backend}" \
+    "SLOPE_WITHOUT_EFFECT_CONTRACT PASS" "${cuda}" stata/slope_without_effect_contract.do "${backend}"
+  block "standalone:group_sum_constant:${backend}" standalone_do "group_sum_constant_${backend}" \
+    "GROUP_SUM_CONSTANT_CONTRACT PASS" "${cuda}" stata/group_sum_constant_contract.do "${backend}"
+  block "standalone:group_sum_no_regressors:${backend}" standalone_do "group_sum_no_regressors_${backend}" \
+    "GROUP_SUM_NO_REGRESSORS_CONTRACT PASS" "${cuda}" stata/group_sum_no_regressors_contract.do "${backend}"
+done
+block standalone:joint_effect_slope standalone_do joint_effect_slope "JOINT_EFFECT_SLOPE_CONTRACT PASS" 0 \
+  stata/joint_effect_slope_contract.do
+block standalone:plugin_revision standalone_do plugin_revision PLUGIN_REVISION_CONTRACT_PASS 0 \
+  stata/plugin_revision_contract.do
 block standalone:xhdfegelbach_remediation standalone_do xhdfegelbach_remediation XHDFEGELBACH_REMEDIATION_P0_OK 0 \
   stata/xhdfegelbach_remediation_20260725.do
 block standalone:issue18_large_controls standalone_do issue18_large_controls ISSUE18_LARGE_CONTROLS_PASS 0 \
   stata/issue18_large_controls.do "${XHDFE_STATA_ADOPATH}"
 block standalone:xfepout_option_spelling standalone_do xfepout_option_spelling XFEPOUT_OPTION_SPELLING_PASS 0 \
   stata/xfepout_option_spelling_contract.do "${XHDFE_STATA_ADOPATH}"
+block standalone:xfepout_syntax standalone_do xfepout_syntax "XFEPOUT_SYNTAX_CONTRACT PASS" 0 \
+  stata/xfepout_syntax_contract.do
 block standalone:akm_bounded_nonconvergence_notes standalone_do akm_bounded_nonconvergence_notes \
   AKM_BOUNDED_NONCONVERGENCE_NOTES_SMOKE_OK 0 stata/akm_bounded_nonconvergence_notes_smoke.do
 block standalone:akm_small_sample standalone_do akm_small_sample "AKM_SMALL_SAMPLE_CONTRACT PASS" 0 \
   stata/akm_small_sample_contract.do
+block standalone:akm_simulation standalone_do akm_simulation "AKM_SIMULATION_STATA_CONTRACT PASS" 0 \
+  stata/akm_simulation_contract.do
 block standalone:gelbach_bootstrap_sample standalone_do gelbach_bootstrap_sample \
   "GELBACH_BOOTSTRAP_SAMPLE_CONTRACT PASS" 0 stata/gelbach_bootstrap_sample_contract.do
 block standalone:gelbach_exact_labels standalone_do gelbach_exact_labels "GELBACH_EXACT_LABELS_CONTRACT PASS" 0 \
   stata/gelbach_exact_labels_contract.do
+# Only this worktree can have the frozen pre-integration producers. An
+# assembled package, a partial merge or a fresh checkout runs every check.
+pending_producers() {
+  local file
+  [[ "${XHDFE_STATA_ADOPATH}" == "${REPO_ROOT}/stata" ]] || return 1
+  for file in "$@"; do
+    cmp -s "${XHDFE_STATA_ADOPATH}/${file}.ado" "${REPO_ROOT}/build/paridade_F/stata_referencia/${file}.ado" || return 1
+  done
+}
+for companion in xhdfeakm xhdfeconnected xhdfegelbach xhdfe_p xhdfegelbachetable xhdfegelbachbootstrap \
+                 xhdfegelbachcoefplot xhdfe_estat xhdfe_caminhos xhdfe_saidas xhdfe_rgpu; do
+  marker="$(printf '%s' "${companion}" | tr '[:lower:]' '[:upper:]')_PARIDADE_PASS"
+  for threads in 4 24; do
+    if [[ "${companion}" == xhdfe_p ]] && pending_producers xhdfe; then
+      block "standalone:${companion}_paridade_${threads}" skip "pre-integration xhdfe cannot stamp residuals for predict"
+      continue
+    fi
+    if [[ "${companion}" == xhdfe_estat ]] && pending_producers xhdfe xhdfe_estat; then
+      block "standalone:${companion}_paridade_${threads}" skip "pre-integration xhdfe and xhdfe_estat lack the IV first-stage changes"
+      continue
+    fi
+    if [[ "${companion}" == xhdfe_rgpu ]] && pending_producers xhdfe xhdfe_rgpu; then
+      block "standalone:${companion}_paridade_${threads}" skip "pre-integration xhdfe and xhdfe_rgpu lack fvwrap() validation"
+      continue
+    fi
+    if [[ "${companion}" == xhdfe_caminhos ]] && pending_producers xhdfe xfepout; then
+      block "standalone:${companion}_paridade_${threads}" skip "pre-integration xhdfe and xfepout lack the plugin path changes"
+      continue
+    fi
+    F_THREADS="${threads}" block "standalone:${companion}_paridade_${threads}" standalone_do \
+      "${companion}_paridade_${threads}" "${marker}" 0 "stata/${companion}_paridade_contract.do"
+  done
+done
+if pending_producers xhdfeupload; then
+  block standalone:xhdfeupload_paridade skip "pre-integration xhdfeupload lacks the capture option changes"
+else
+  block standalone:xhdfeupload_paridade standalone_do xhdfeupload_paridade XHDFEUPLOAD_PARIDADE_PASS 0 \
+    stata/xhdfeupload_paridade_contract.do
+fi
+if [[ "$(uname -s)" == Linux ]]; then
+  block standalone:xhdfegpu_paridade standalone_do xhdfegpu_paridade XHDFEGPU_PARIDADE_PASS 0 \
+    stata/xhdfegpu_paridade_contract.do
+else
+  block standalone:xhdfegpu_paridade skip "the simulated installer receipt is a Linux-only contract"
+fi
 block standalone:factor_custody standalone_do factor_custody "STATA_FACTOR_CUSTODY_CONTRACT PASS" 0 \
   stata_factor_custody_contract.do "${XHDFE_STATA_ADOPATH}"
 block standalone:negative_iweight standalone_do negative_iweight "STATA_NEGATIVE_IWEIGHT_CONTRACT PASS" 0 \
   stata_negative_iweight_contract.do "${XHDFE_STATA_ADOPATH}"
+block standalone:comparable_full_scope standalone_do comparable_full_scope COMPARABLE_FULL_SCOPE_STATA_PASS 0 \
+  stata/comparable_full_scope_contract.do
+block standalone:fvrevar_cleanup standalone_do fvrevar_cleanup STATA_FVREVAR_CLEANUP_CONTRACT_PASS 0 \
+  analytic_precision/stata_fvrevar_cleanup_contract.do "${XHDFE_STATA_ADOPATH}"
+block standalone:group_fweight standalone_do group_fweight STATA_GROUP_FREQUENCY_CONTRACT_PASS 0 \
+  analytic_precision/stata_group_fweight_contract.do "${XHDFE_STATA_ADOPATH}"
+block standalone:group_slopes standalone_do group_slopes "GROUP_SLOPES_PASS cpu" 0 \
+  stata/group_slopes_contract.do "${XHDFE_STATA_ADOPATH}" cpu
+block standalone:slope_only_cluster_df standalone_do slope_only_cluster_df STATA_SLOPE_ONLY_CLUSTER_DF_CONTRACT_PASS 0 \
+  analytic_precision/stata_slope_only_cluster_df_contract.do "${XHDFE_STATA_ADOPATH}"
+
+standalone_reghdfe_do() {  # standalone_reghdfe_do <name> <marker> <do-file under tests/> [arguments after the folders...]
+  local name="$1" marker="$2" do_file="$3"
+  shift 3
+  [[ -f "${XHDFE_TEST_REGHDFE_ADOPATH:-}/reghdfe.ado" && -f "${XHDFE_TEST_REGHDFE_ADOPATH:-}/ftools.ado" ]] ||
+    skip "it compares with reghdfe: set XHDFE_TEST_REGHDFE_ADOPATH to a folder that holds reghdfe.ado and ftools.ado"
+  standalone_do "${name}" "${marker}" 0 "${do_file}" "${XHDFE_STATA_ADOPATH}" "${XHDFE_TEST_REGHDFE_ADOPATH}" "$@"
+}
+shared_slope_savefe() {  # shared_slope_savefe <cpu|cuda>
+  [[ -f "${XHDFE_TEST_REGHDFE_ADOPATH:-}/reghdfe.ado" && -f "${XHDFE_TEST_REGHDFE_ADOPATH:-}/ftools.ado" ]] ||
+    skip "it compares with reghdfe: set XHDFE_TEST_REGHDFE_ADOPATH to a folder that holds reghdfe.ado and ftools.ado"
+  standalone_do "shared_slope_savefe_$1" "SHARED_SLOPE_SAVEFE_CONTRACT_PASS $1" "$([[ $1 == cuda ]] && echo 1 || echo 0)" \
+    stata/shared_slope_savefe_contract.do "${XHDFE_STATA_ADOPATH}" "$1" "${XHDFE_TEST_REGHDFE_ADOPATH}"
+}
+block standalone:shared_slope_savefe:cpu shared_slope_savefe cpu
+block standalone:shared_slope_savefe:cuda shared_slope_savefe cuda
+block standalone:slope_main_effect_omission standalone_reghdfe_do slope_main_effect_omission \
+  STATA_SLOPE_MAIN_EFFECT_OMISSION_CONTRACT_PASS analytic_precision/stata_slope_main_effect_omission_contract.do
+for reader in columns fused team team_serial_wide; do
+  block "standalone:signed_categorical_ids:${reader}" standalone_reghdfe_do "signed_categorical_ids_${reader}" \
+    "STATA_SIGNED_CATEGORICAL_IDS_CONTRACT_PASS ${reader}" \
+    analytic_precision/stata_signed_categorical_ids_contract.do "${reader}"
+done
 block standalone:gelbach_absorbed_target_cuda standalone_do gelbach_absorbed_target_cuda \
   "XHDFEGELBACH ABSORBED-TARGET CPU/CUDA PARITY PASSED" 1 stata/xhdfegelbach_absorbed_target_cpu_gpu_smoke.do
 block standalone:savefe_cuda standalone_do savefe_cuda XHDFE_SAVEFE_CUDA_CURRENT_BYTES_PASS 1 stata/savefe-cuda.do
+block standalone:group_slopes_cuda standalone_do group_slopes_cuda "GROUP_SLOPES_PASS cuda" 1 \
+  stata/group_slopes_contract.do "${XHDFE_STATA_ADOPATH}" cuda
+for leg in weights 40 2020; do
+  block "standalone:group_slopes_cuda:${leg}" standalone_do "group_slopes_cuda_${leg}" "GROUP_SLOPES_PASS cuda ${leg}" 1 \
+    stata/group_slopes_contract.do "${XHDFE_STATA_ADOPATH}" cuda "${leg}"
+done
 block standalone:xfepout_cache_cuda standalone_do xfepout_cache_cuda XFEPOUT_CUDA_CPU_HINT_GUARD_PASS 1 \
   stata/xfepout-cache-cuda.do
 

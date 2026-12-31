@@ -40,7 +40,9 @@ assert `"`r(fn)'"' == `"`adopath'/xfepout.plugin"'
 * the option (package H, 15dec2026; an xfepout before it reads them in every call). The controls on stderr show the
 * route.
 local leg_settings : environment CSP_SETTINGS
-global XHDFE_OPTSETTINGS `"`leg_settings'"'
+* The settings that turn off the changes after 2.43.0, in a package that has them (24dec2026: later_switches.sh).
+local later_settings : environment XH_LATER_SETTINGS
+global XHDFE_OPTSETTINGS `"`leg_settings' `later_settings'"'
 display as text `"cluster_shared_passes_contract settings: $XHDFE_OPTSETTINGS"'
 local xfepout_compat = cond("`compat'" == "compat", "compatibility(environment)", "")
 
@@ -201,6 +203,7 @@ if ("`mode'" == "fit") {
         `xfepout_compat'
     local scalars : e(scalars)
     foreach s of local scalars {
+        if (strpos("`s'", "auto_retry_") == 1) continue  // xfepout posts them since 2.44.0
         file write `fh' "xfepout `s' " %21x (e(`s')) _n
     }
     csp_sums `fh' xfepout po_

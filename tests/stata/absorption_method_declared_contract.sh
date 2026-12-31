@@ -24,6 +24,7 @@ OUT=${3:?new scratch directory}
 STATA=${STATA:-stata-mp}
 PYTHON=${PYTHON:-python3}
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/later_switches.sh"
 if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
 mkdir -p "$OUT" && cp "$HERE/absorption_method_declared_contract.do" "$OUT/" && cd "$OUT" || exit 2
 # Package T (16dec2026): xhdfe reads its switches from the fit's settings, not from the process environment
@@ -47,7 +48,8 @@ for arm in new frozen; do
       xfepout_profile|xhdfe_profile) extra=("AMD_PROFILE=$OUT/amd_profile_krylov_${arm}_profile_make.txt") ;;
     esac
     mkdir -p "stata_tmp_${leg}"
-    "${clean[@]}" "STATATMP=$OUT/stata_tmp_${leg}" "XHDFE_STATA_ADOPATH=$pkg" "${extra[@]}" \
+    "${clean[@]}" "STATATMP=$OUT/stata_tmp_${leg}" "XHDFE_STATA_ADOPATH=$pkg" "XH_LATER_SETTINGS=$(later_off "$pkg")" \
+      XHDFE_PARTIAL_OUT_FINISH=0 "${extra[@]}" \
       "$STATA" -q -b do absorption_method_declared_contract.do "$mode" "$leg" 2> "stderr_${leg}.txt"
     mv absorption_method_declared_contract.log "log_${leg}.log"
     if grep -q "^AMD_PASS $mode" "log_${leg}.log" && ! grep -q "^r([0-9]*);" "log_${leg}.log"; then

@@ -46,6 +46,7 @@ class Snapshot:
     values: object
     pool: object
     geometry_cache: dict | None = None
+    projection: object | None = None
 
 
 _standalone = None
@@ -53,7 +54,7 @@ _witness = None
 _CHUNK = 131_072
 _HERE = Path(__file__).resolve().parent
 _STATA_DIR = globals().get("_RGPU_STATA_DIR", _HERE)
-_VERSION = "2.43.0.20261217"
+_VERSION = "2.47.0.20261231"
 
 
 def _module(name, origin, stata_dir=None):
@@ -342,13 +343,15 @@ def _verify_frame(snapshot, source, kind, names, indices):
         raise FrameMismatch("host-snapshot", "the provider has no comparable FP64 host copy", kind)
     if Data.getObsTotal() != n:
         raise FrameMismatch("frame-observations", "the current frame has a different number of observations", kind)
-    for name in names:
+    for name, column in zip(names, indices):
         try:
             index = Data.getVarIndex(name)
         except ValueError as exc:
             raise FrameMismatch("frame-columns", f"{name} is absent from the current frame", kind) from exc
         if index < 0 or Data.getVarName(index) != name or Data.getVarType(index).startswith("str"):
             raise FrameMismatch("frame-columns", f"{name} is absent or is not numeric in the current frame", kind)
+        if snapshot.projection is not None and Data.getVarType(index) != snapshot.projection.types[column]:
+            raise FrameMismatch("frame-storage", f"the storage type of {name} has changed", kind)
 
     size = n * len(names) * np.dtype(np.float64).itemsize
     module = _sibling("xhdfe_rgpu_binding")
@@ -422,7 +425,62 @@ def _native_selection(qualifiers, n):
     return keep
 
 
-def _gpu_fit(cp, source, names, fes, cluster, qualifiers, live_selection, absorption, inference):
+_PROJECTION = "xhdfe_private_projection_v1"
+
+
+@dataclass
+class _Projection:
+    key: tuple
+    geometry: object
+    data: object
+    absorbed: object
+    posted: bool = False
+
+
+@dataclass(frozen=True)
+class PreparedProjection:
+    """One upload-owned, certified projection, independent of the last fitted model."""
+    names: tuple
+    types: tuple
+    signature: tuple
+    prepared: object
+    absorbed: object
+    copy_bytes: int
+    seconds: float
+    absorb_seconds: float
+
+    @property
+    def nbytes(self):
+        return self.copy_bytes + self.absorbed.block.nbytes
+
+
+def projection_signature(values, fes, project_mode, tolerance, maxiter):
+    return (values.device.id, values.data.ptr, values.shape, fes, bool(Macro.getLocal("keepsingletons")),
+            "reghdfe-comparable", tolerance, maxiter, project_mode)
+
+
+def commit_projection():
+    """Only the owning Stata command can commit after posting and display."""
+    snapshot = _sibling("xhdfe_rgpu_upload").current()
+    if snapshot is not None and snapshot.geometry_cache is not None:
+        entry = snapshot.geometry_cache.get(_PROJECTION)
+        if entry is not None:
+            entry.posted = True
+
+
+def _same_bits(cp, x, y):
+    if x.shape != y.shape or x.dtype != y.dtype or x.device.id != y.device.id:
+        return False
+    # Bounded scratch, including for an array with hundreds of millions of rows.
+    # Both matrices come from prepare(), which gathers in Fortran order.
+    a = x.ravel(order="F").view(cp.uint64)
+    b = y.ravel(order="F").view(cp.uint64)
+    block = 1 << 23
+    return all(bool(cp.array_equal(a[i:i+block], b[i:i+block])) for i in range(0, a.size, block))
+
+
+def _gpu_fit(cp, source, names, fes, cluster, qualifiers, live_selection, absorption, inference,
+             project_mode, previous=None, anchor=None):
     values = source.values
     qualified_columns = sorted(qualifiers.names) if qualifiers is not None else ()
     needed = dict.fromkeys((*names, *fes, *cluster, *qualified_columns))
@@ -432,6 +490,22 @@ def _gpu_fit(cp, source, names, fes, cluster, qualifiers, live_selection, absorp
         selection = qualifiers.mask(cp, columns, values.shape[1])
     else:
         selection = cp.asarray(live_selection, blocking=True) if live_selection is not None else None
+    tolerance = float(Macro.getLocal("tolerance"))
+    maxiter = int(Macro.getLocal("maxiter"))
+    if (anchor is not None and anchor.signature == projection_signature(values, fes, project_mode, tolerance, maxiter)
+            and all(name in anchor.names for name in names)):
+        positions = tuple(anchor.names.index(name) for name in names)
+        cluster_effect = fes.index(cluster[0]) if cluster and cluster[0] in fes else None
+        selected = absorption.select_projection(
+            anchor.prepared, anchor.absorbed, positions,
+            tuple(columns[name] for name in (*names, *fes, *cluster)), selection,
+            columns[cluster[0]] if cluster else None, cluster_effect)
+        if selected is not None:
+            prepared, projected, borrowed = selected
+            fit = inference.infer(prepared, projected, vce=Macro.getLocal("rgpu_vce"),
+                                  intercept=not Macro.getLocal("noconstant"), tolerance=tolerance)
+            return prepared, projected, fit, True, borrowed
+
     cache_key = (id(source), names, fes, cluster) if source.geometry_cache is not None else None
     try:
         prepared = absorption.prepare(columns[y], tuple(columns[name] for name in x),
@@ -445,11 +519,20 @@ def _gpu_fit(cp, source, names, fes, cluster, qualifiers, live_selection, absorp
         raise ModelError(198, str(exc)) from exc
     if prepared.n_obs == 0:
         raise ModelError(2000, "There are no eligible observations in the resident snapshot.")
+    if prepared.n_obs == 1:
+        raise ModelError(2001, "Insufficient observations in the resident snapshot.")
 
-    tolerance = float(Macro.getLocal("tolerance"))
+    # A pointer match alone is insufficient. prepare() checked all FE and
+    # cluster keys and both selection masks; check the gathered y/X words too.
+    hit = (previous is not None and prepared.geometry_cache_hit
+           and previous.geometry is prepared.geometry
+           and _same_bits(cp, prepared._data, previous.data))
     try:
-        projected = absorption.absorb(prepared, tol=tolerance, maxiter=int(Macro.getLocal("maxiter")),
-                                      mode="reghdfe-comparable")
+        if hit:
+            projected = previous.absorbed
+        else:
+            projected = absorption.absorb(prepared, tol=tolerance, maxiter=maxiter,
+                                          mode="reghdfe-comparable", project_mode=project_mode)
     except absorption.ConvergenceError as exc:
         raise ModelError(430, str(exc)) from exc
     except ValueError as exc:
@@ -458,7 +541,7 @@ def _gpu_fit(cp, source, names, fes, cluster, qualifiers, live_selection, absorp
         raise ModelError(430, "Resident CUDA absorption did not converge within maxiter().")
     fit = inference.infer(prepared, projected, vce=Macro.getLocal("rgpu_vce"),
                           intercept=not Macro.getLocal("noconstant"), tolerance=tolerance)
-    return prepared, projected, fit
+    return prepared, projected, fit, hit, None
 
 
 def _store_sample(name, mask, binding):
@@ -516,8 +599,8 @@ def _post_aggregates(fit, prepared, projected, names, fes, cluster, extra, autom
         _matrix("dof_table", np.column_stack((counts, redundant, counts - redundant, inexact, nested)))
         Macro.setLocal("rgpu_has_dof_table", "1")
 
-    # Only aggregate solver state crosses to Stata. The mask, if requested,
-    # has already been posted and no per-observation results are retained.
+    # Only aggregate solver state crosses to Stata. The optional projection
+    # remains on the device, attached to its owning upload.
     numeric = {key: fit[key] for key in (
         "df_m", "df_r", "df_r_unadj", "df_a", "df_a_exact", "df_a_redundant", "df_a_nested", "rank",
         "rss", "tss", "tss_within", "mss", "r2", "r2_a", "r2_within", "r2_a_within", "rmse",
@@ -528,6 +611,10 @@ def _post_aggregates(fit, prepared, projected, names, fes, cluster, extra, autom
                    df_a_levels=fit["df_a_levels"], F=fit["f"], p=fit["p"], iterations=projected.iterations,
                    converged=projected.converged, rgpu_geometry_cache_hit=prepared.geometry_cache_hit,
                    **projected.certificate, **extra)
+    if extra.get("rgpu_projection_cache_hit"):
+        numeric["iterations"] = 0
+    if extra.get("rgpu_prepared_hit"):
+        numeric["refinements"] = 0
     if cluster:
         numeric.update(N_clust=fit["n_clusters"], cluster_scale=fit["cluster_scale"])
     Macro.setLocal("rgpu_stats", " ".join(numeric))
@@ -566,6 +653,24 @@ def _estimate():
         if automatic:
             raise RouteDeclined("cuda-unavailable", "the resident CUDA device is unavailable") from exc
         raise
+    store = snapshot.geometry_cache if kind == "upload" else None
+    previous = store.pop(_PROJECTION, None) if store is not None else None
+    requested = Macro.getLocal("rt_rgpu_projection_cache")
+    once = Macro.getLocal("rt_rgpu_project_once")
+    project_mode = ({"on": 1, "verify": 2}.get(once, 0)
+                    if kind == "upload" and not automatic and len(fes) == 3 else 0)
+    enabled = (requested == "1" and project_mode != 2 and store is not None and not automatic
+               and not Macro.getLocal("nosample") and bool(fes))
+    anchor = snapshot.projection if enabled else None
+    key = None
+    if enabled:
+        key = (id(snapshot), snapshot.values.device.id, names, fes, cluster, qualifier_text,
+               bool(Macro.getLocal("keepsingletons")), "reghdfe-comparable",
+               float(Macro.getLocal("tolerance")), int(Macro.getLocal("maxiter")),
+               Macro.getLocal("rgpu_vce"), bool(Macro.getLocal("noconstant")), project_mode)
+    if previous is not None and (not previous.posted or previous.key != key):
+        previous = None
+        snapshot.pool.free_all_blocks()
     inputs = tuple(dict.fromkeys((*names, *fes, *cluster, *sorted(qualifiers.names))))
     absent = set(inputs).difference(snapshot.names)
     if absent:
@@ -610,10 +715,21 @@ def _estimate():
         else:
             stream.synchronize()
         try:
-            prepared, projected, fit = _gpu_fit(
-                cp, snapshot, names, fes, cluster, None if automatic else qualifiers,
-                live_selection, absorption, inference,
-            )
+            args = (cp, snapshot, names, fes, cluster, None if automatic else qualifiers,
+                    live_selection, absorption, inference, project_mode)
+            retry = False
+            try:
+                prepared, projected, fit, hit, borrowed = _gpu_fit(*args, previous=previous, anchor=anchor)
+            except cp.cuda.memory.OutOfMemoryError:
+                if previous is None:
+                    raise
+                retry = True
+            # Leave the exception scope before releasing the old references.
+            previous = None
+            if retry:
+                stream.synchronize()
+                pool.free_all_blocks()
+                prepared, projected, fit, hit, borrowed = _gpu_fit(*args, anchor=anchor)
             stream.synchronize()
             fit_seconds = perf_counter() - fit_start
 
@@ -648,6 +764,22 @@ def _estimate():
                          rgpu_sample_read_bytes=bytes_read, rgpu_sample_check_d2h_bytes=bytes_verified,
                          rgpu_sample_mask_bytes=bytes_mask,
                          rgpu_input_upload_bytes=0, rgpu_device_id=values.device.id)
+            prepared_hit = borrowed is not None
+            retain = (enabled and not prepared_hit and not retry and projected.converged
+                      and projected.certificate["precision_certified"])
+            if snapshot.projection is not None or requested:
+                extra.update(rgpu_prepared_hit=prepared_hit, rgpu_borrowed=bool(borrowed),
+                             rgpu_origin_iterations=projected.iterations if prepared_hit else 0,
+                             rgpu_origin_refinements=projected.certificate["refinements"] if prepared_hit else 0,
+                             rgpu_origin_once=prepared_hit and project_mode == 1 and projected.iterations > 0)
+            if once:
+                used = project_mode if not hit and projected.iterations else 0
+                extra.update(rgpu_project_once_used=bool(used), rgpu_product_check=used == 2)
+            if requested:
+                projection_bytes = anchor.nbytes if prepared_hit else (2 * prepared._data.nbytes if retain else 0)
+                extra.update(rgpu_projection_enabled=enabled, rgpu_projection_cache_hit=hit,
+                             rgpu_projection_retry=retry, rgpu_projection_source_iters=projected.iterations,
+                             rgpu_projection_bytes=projection_bytes)
             if automatic:
                 extra.update(rgpu_qualifier_seconds=qualifier_seconds,
                              rgpu_qualifier_upload_bytes=0 if live_selection is None else live_selection.nbytes)
@@ -659,11 +791,14 @@ def _estimate():
             Macro.setLocal("rgpu_absorption_method", str(projected.method))
             binding_label = "none" if nosample and not automatic else ("sfi-fp64" if binding is None else binding.label)
             Macro.setLocal("rgpu_sample_binding", binding_label)
+            if retain:
+                stream.synchronize()
+                store[_PROJECTION] = _Projection(key, prepared.geometry, prepared._data, projected)
         except (selector.QualifierError, RecursionError) as exc:
             raise ModelError(198, f"xhdfe, rgpu: {exc}") from exc
         finally:
             stream.synchronize()
-            prepared = projected = fit = None
+            previous = prepared = projected = fit = None
             pool.free_all_blocks()
 
 

@@ -59,6 +59,7 @@ required_entries=(
   "xhdfe-src/third_party/eigen-3.4.0/Eigen/Core"
   "xhdfe-src/third_party/pybind11-2.11.1/include/pybind11/pybind11.h"
   "xhdfe-src/stata/tools/build-plugin.sh"
+  "xhdfe-src/stata/tools/build-plugin-windows.py"
   "xhdfe-src/stata/tools/build-xfepout-plugin.sh"
   "xhdfe-src/stata/tools/build-rgpu-absorb.sh"
   "xhdfe-src/stata/tools/build-rgpu-binding.sh"
@@ -154,6 +155,7 @@ command -v python3 >/dev/null 2>&1 || {
 python3 -m py_compile \
   "${source_root}/xhdfe/_formula.py" \
   "${source_root}/xhdfe/_maketables.py" \
+  "${source_root}/stata/tools/build-plugin-windows.py" \
   "${source_root}/tests/test_formula_frontend.py" \
   "${source_root}/tests/test_maketables_integration.py" \
   "${source_root}/tests/test_windows_runtime_packaging.py" \

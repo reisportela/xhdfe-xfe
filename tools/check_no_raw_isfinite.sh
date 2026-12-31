@@ -17,6 +17,12 @@ sources=(
   src/reduced_schur_joint.hpp
   src/reduced_schur_runs.cpp
   src/reduced_schur_runs.hpp
+  src/moment_kernels.hpp
+  src/reduced_schur_border.hpp
+  src/reduced_schur_short.hpp
+  src/reduced_schur_weighted.hpp
+  src/reduced_schur_ssor.hpp
+  src/slope_auto.hpp
   src/sparse_rank.hpp
 )
 

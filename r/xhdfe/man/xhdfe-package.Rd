@@ -119,7 +119,8 @@ exact elimination of the fixed effect with the most levels and
 Jacobi-preconditioned conjugate gradients on the remaining system, for two
 to five fixed effects, with up to eight columns per pass, a limit of 1,500
 iterations for that stage and a stall test of the same form (the residual
-must halve within each window of iterations). As that paper notes, the
+must halve within each window of iterations). Since 2.44.0 \pkg{xhdfe} also
+applies it on the CPU to more than five fixed effects. As that paper notes, the
 elimination is the block reduction of Somaini and Wolak (2016), and
 iterative solutions have precedents in Abowd, Creecy and Kramarz (2002) and
 in Mittag (2019). \pkg{xhdfe} does not implement what Schmieder (2026)
@@ -150,7 +151,7 @@ acknowledged. The usual disclaimer applies.
 
 \references{
 Portela, Miguel, and Tiago Tavares. 2026. "xhdfe: High-dimensional fixed
-effects regression via a C++ backend." Version 2.43.0.
+effects regression via a C++ backend." Version 2.47.0.
 \url{https://github.com/reisportela/xhdfe-xfe}
 
 Cornelissen, Thomas. 2008. "The Stata command felsdvreg to fit a linear

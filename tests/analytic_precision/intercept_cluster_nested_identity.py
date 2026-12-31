@@ -25,7 +25,9 @@ build is never a PASS: identical refusals are UNSUPPORTED, others FAIL. On
 deterministic one-thread CPU routes the slope block, b and the DoF must equal
 the reference build bit for bit, and controls (non-nested cluster, robust,
 multi-way, IV, xhdfe-fast, slope-only nested dimension, a saturated design)
-must reproduce the whole reference fit. On CUDA, which is never
+must reproduce the whole reference fit. Those bits are compared with the later
+changes off (tests/later_switches.py); a second pass on the CPU grades every row
+of the default as the multithreaded ones. On CUDA, which is never
 bit-reproducible, and on multithreaded rows, b and V_bb are graded by the
 project's Comparable contracts against the reference (|db_j| <= 1e-9 max(1,|b_j|),
 |dV_jk| <= 1e-8 sqrt(V_jj V_kk)), the DoF exactly, and a CUDA control must not
@@ -49,6 +51,8 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from later_switches import LATER  # noqa: E402
 
 U = 2.0 ** -53
 U_LD = 2.0 ** -64 if platform.machine() in ('x86_64', 'AMD64') else U
@@ -171,7 +175,8 @@ def synthetic_rows(backend):
         add('control_robust', 'control', se='robust', identity_false=True)
         add('control_multiway', 'control', cluster=['worker', 'year'])
         add('control_fast', 'control', mode='xhdfe-fast')
-        add('control_iv', 'control', iv=True)
+        # Since 23dec2026 Auto takes the reduced tier with instruments: one route for both builds.
+        add('control_iv', 'control', method='gs', iv=True)
         add('control_slope_only_nested', 'control', slopes=[(0, 'z', False)])
         add('control_saturated', 'control', 'g1', data='tiny', dofadjustments='pairwise')
         add('one_cluster_k0', 'one_cluster', 'single', regressors='X_empty')
@@ -297,7 +302,7 @@ def worker(spec_path, result_path):
     os.environ.update(XHDFE_GPU_BACKEND=spec['backend'], XHDFE_ABSORPTION_CACHE_MODE='off',
                       XHDFE_MOBILITY_MODE='off', XHDFE_FE_STRUCTURE_MODE='off',
                       XHDFE_AUTO_TEAM_COORDINATION='0', CUDA_CACHE_DISABLE='1',
-                      OPENBLAS_NUM_THREADS='1', OMP_DYNAMIC='FALSE')
+                      OPENBLAS_NUM_THREADS='1', OMP_DYNAMIC='FALSE', **spec['switches'])
     module = importlib.util.spec_from_file_location('py_hdfe_v11', spec['module'])
     core = importlib.util.module_from_spec(module)
     module.loader.exec_module(core)
@@ -373,11 +378,11 @@ def worker(spec_path, result_path):
     Path(result_path).write_text(json.dumps(out, indent=1) + '\n')
 
 
-def run_worker(module, backend, rows, data_dir, scratch, label):
+def run_worker(module, backend, rows, data_dir, scratch, label, switches=None):
     spec = scratch / f'{label}.spec.json'
     result = scratch / f'{label}.result.json'
     spec.write_text(json.dumps(dict(module=str(module), backend=backend, rows=rows,
-                                    data_dir=str(data_dir))))
+                                    data_dir=str(data_dir), switches=switches or {})))
     env = {k: v for k, v in os.environ.items() if k != 'LD_LIBRARY_PATH'}
     proc = subprocess.run([sys.executable, '-B', __file__, '--worker', str(spec), str(result)],
                           env=env, capture_output=True, text=True)
@@ -497,7 +502,7 @@ FIT_KEYS = ['coef', 'cov', 'se', 't', 'p', 'ci', 'omitted', 'nobs', 'df_resid', 
 DOF_KEYS = ['nobs', 'df_resid', 'df_a', 'df_a_nested', 'num_clusters', 'cluster_scale']
 
 
-def grade(row, cand, ref, backend):
+def grade(row, cand, ref, backend, bits=True):
     out = dict(name=row['name'], kind=row['kind'], data=row['data'], cluster=row['cluster'],
                method_requested=row['method'], tol=row['tol'], threads=row['threads'])
     if 'error' in cand or (ref is not None and 'error' in ref):
@@ -512,7 +517,7 @@ def grade(row, cand, ref, backend):
                                      'nobs', 'num_clusters', 'data_sha256']})
     check = identity_check(cand, row.get('exact_zero', False))
     out['identity'] = check
-    deterministic = backend == 'cpu' and row['threads'] == 1
+    deterministic = bits and backend == 'cpu' and row['threads'] == 1
     gpu_ok = backend == 'cpu' or cand['gpu_used']
     certified = cand['converged'] and cand['precision_certified']
     p = len(cand['coef']) - 1
@@ -555,8 +560,9 @@ def grade(row, cand, ref, backend):
             rcov = [floats(r) for r in ref['cov']]
             out['reference_convention'] = all(inference_missing(ref, j) and rcov[j][j] == SENTINEL
                                               for j in identified)
-            ok = ok and out['reference_convention'] and out['slope_block_bit_identical']
-            if check['k'] == 0:
+            ok = ok and out['reference_convention'] and (out['slope_block_bit_identical'] if bits else
+                                                         out['coefficient_difference_vs_reference'] <= B_CONTRACT)
+            if check['k'] == 0 and bits:
                 ok = ok and out['fit_bit_identical']
     else:  # control: the generic computation is kept
         ok = certified and gpu_ok and bool(ref)
@@ -627,9 +633,14 @@ def main():
     scratch = args.output.parent / (args.output.stem + '_work')
     scratch.mkdir(parents=True, exist_ok=False)
     started = time.time()
-    cand = run_worker(module, args.backend, rows, args.data_dir, scratch, 'candidate')
+    cpu = args.backend == 'cpu'
+    cand = run_worker(module, args.backend, rows, args.data_dir, scratch, 'candidate', LATER if cpu else None)
     ref = run_worker(reference, args.backend, rows, args.data_dir, scratch, 'reference')
     graded = [grade(row, cand[row['name']], ref.get(row['name']), args.backend) for row in rows]
+    if cpu:
+        default = run_worker(module, args.backend, rows, args.data_dir, scratch, 'default')
+        graded += [grade(dict(row, name=row['name'] + ' by default'), default[row['name']], ref.get(row['name']),
+                         args.backend, bits=False) for row in rows]
     for g in graded:
         print(json.dumps({k: g.get(k) for k in ['name', 'status', 'method', 'iterations', 'gpu_used']}
                          | {'dev_rel': g.get('identity', {}).get('dev_cc_rel'),

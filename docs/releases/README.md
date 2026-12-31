@@ -5,6 +5,7 @@ on installation, build, and package metadata.
 
 | Version | Date | Notes |
 | --- | --- | --- |
+| 2.47.0 | 31 December 2026 | [Stata projections in RAM and VRAM, estimation and inference fixes, CPU and CUDA paths](RELEASE_NOTES_2.47.0.20261231.md) · [validation and scope](VALIDATION_2.47.0.20261231.md) |
 | 2.43.0 | 17 December 2026 | [Monthly-panel runs, Stata settings outside the process environment and corrections](RELEASE_NOTES_2.43.0.20261217.md) · [validation and scope](VALIDATION_2.43.0.20261217.md) |
 | 2.42.0 | 13 December 2026 | [Runtime settings, optimisation diagnostics and CUDA corrections](RELEASE_NOTES_2.42.0.20261213.md) · [validation and scope](VALIDATION_2.42.0.20261213.md) |
 | 2.41.0 | 8 December 2026 | [Corrections, performance in reghdfe-comparable mode, new options and commands](RELEASE_NOTES_2.41.0.20261208.md) · [validation and scope](VALIDATION_2.41.0.20261208.md) |

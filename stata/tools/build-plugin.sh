@@ -3,6 +3,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 STATA_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+# The qualified native Windows CPU profile has per-unit flags and requires
+# an isolated output directory. Keep the generic/cross build below intact.
+if [[ "${1:-}" == "--windows-cpu" ]]; then
+  shift
+  exec "${PYTHON:-python}" "${SCRIPT_DIR}/build-plugin-windows.py" "$@"
+fi
+
 source "${SCRIPT_DIR}/cuda-common.sh"
 
 BUILD_DIR="${SCRIPT_DIR}/_build"
@@ -66,11 +74,13 @@ OUT_PLUGIN="${STATA_DIR}/xhdfe.plugin"
 usage() {
   cat <<'EOF'
 Usage: build-plugin.sh [--windows|--linux] [--openmp|--no-openmp] [--cuda [auto|ARCH]|--cuda-arch ARCH|--cuda-archs LIST]
+       build-plugin.sh --windows-cpu --out NEW_BUILD_DIR [--cxx COMPILER] [--jobs N]
 
 Builds the Stata plugin `xhdfe.plugin` in the repository root.
 
 Targets:
   --windows    Build a Windows (PE/DLL) plugin using mingw-w64.
+  --windows-cpu  Qualified native Windows CPU/OpenMP profile, isolated output.
   --linux      Build a Linux (ELF) plugin using the native toolchain.
 
 OpenMP:
@@ -533,21 +543,30 @@ compile_plugin() {
       nvcc_flags+=( "${cuda_gencode_flags[@]}" )
 
       # Local, explicitly compiled H100 study. The outer paired reduction is
-      # tied to the authenticated GCC/native Stata build of 2.35.1.
+      # tied to the code that a qualified GCC emits for the native Stata build.
+      # Two system compilers are qualified, each by the SHA-256 of g++ and of
+      # cc1plus: the one of the authenticated build of 2.35.1 (GCC 11.5.0-11,
+      # AlmaLinux 9.7) and GCC 11.5.0-17 (AlmaLinux 9.9), qualified on 24dec2026
+      # by the lockstep trajectory test recorded in
+      # audit/transferencia_athena_20261224/controlador_gcc17/RESULTADO.md.
+      # Any other compiler needs that test before its hashes are added.
       if [[ ${XHDFE_BUILD_READY_RESIDENT_STATA:-0} == 1 ]]; then
         local resident_include=${XHDFE_READY_RESIDENT_CUDA_INCLUDE:-}
         local resident_gcc=$(command -v "${CXX}")
         local resident_cc1=$("${CXX}" -print-prog-name=cc1plus)
         if [[ "${TARGET}" != linux || "${buildinfo_sms}" != 90 || "${build_openmp}" != 1 ||
               "${MARCH_NATIVE_MODE}" != on || ! -f "${resident_include}/cuda_runtime_api.h" ]] ||
-           [[ $(sha256sum "${resident_gcc}" | cut -d ' ' -f1) != e82e1d0c22315f632cb185ff62ea270b159315b398dc5fedc6bbc908590adf43 ]] ||
-           [[ $(sha256sum "${resident_cc1}" | cut -d ' ' -f1) != 4ef7f491d406c5a3f130fbece20ba7b0afaf55c80b931ff470c80f03ab225907 ]] ||
+           [[ ! $(sha256sum "${resident_gcc}" | cut -d ' ' -f1) =~ ^(e82e1d0c22315f632cb185ff62ea270b159315b398dc5fedc6bbc908590adf43|9011c2f7c962c1c72a2f0a0a4915ecf77566e9ad00e95774ac9489f747d47d4a)$ ]] ||
+           [[ ! $(sha256sum "${resident_cc1}" | cut -d ' ' -f1) =~ ^(4ef7f491d406c5a3f130fbece20ba7b0afaf55c80b931ff470c80f03ab225907|33df15df1decd09d3883f15f7fca41462393f2afbd58295770df1ece08096bb1)$ ]] ||
            ! [[ " ${cxx_flags[*]} " == *" -march=native "* ]] ||
            ! "${CXX}" -march=native -Q --help=target | grep -E '^[[:space:]]*-march=[[:space:]]+sapphirerapids' >/dev/null; then
           echo "Error: the resident Ready study requires the qualified Linux GCC/OpenMP SM90 recipe" >&2
           return 1
         fi
         cxx_flags+=( -DXHDFE_READY_RESIDENT_TEST_API -I"${resident_include}" )
+        # Match the private RAM4 host-side panel and periodic solver build.
+        cxx_flags+=( -DXHDFE_LINUX_CYCLIC_STUDY -DXHDFE_PERIODIC_PCG_SEARCH
+                     -DXHDFE_JOINT_GROUNDED_BAND -DXHDFE_JOINT_KERNEL_RIDGE )
         nvcc_flags+=( -DXHDFE_READY_RESIDENT_TEST_API )
       fi
 

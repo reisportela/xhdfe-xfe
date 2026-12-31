@@ -16,8 +16,10 @@ import numpy as np
 for key in list(os.environ):
     if key.startswith("XHDFE_"):
         del os.environ[key]
+# The reduced tier, on by default on the device since 2.37.0, solves this fit in 41 iterations and never reaches the
+# warm completion: without it the fit takes the route under test.
 os.environ.update(XHDFE_GPU_BACKEND="cuda", XHDFE_ABSORPTION_CACHE_MODE="off",
-                  XHDFE_MOBILITY_MODE="off", XHDFE_FE_STRUCTURE_MODE="off")
+                  XHDFE_MOBILITY_MODE="off", XHDFE_FE_STRUCTURE_MODE="off", XHDFE_REDUCED_PCG_CUDA="0")
 spec = importlib.util.spec_from_file_location("py_hdfe_v11", args.module)
 core = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(core)

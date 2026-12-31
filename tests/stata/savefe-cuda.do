@@ -4,12 +4,14 @@ clear all
 set more off
 set linesize 255
 
-local repo "`c(pwd)'/../.."
-adopath ++ "`repo'/stata"
+* The package under test: the folder the suite exports, or the one of this tree when run by hand from tests/stata.
+local package : environment XHDFE_STATA_ADOPATH
+if ("`package'" == "") local package "`c(pwd)'/../../stata"
+adopath ++ "`package'"
 discard
-
 which xhdfe
 findfile xhdfe.ado
+assert `"`r(fn)'"' == `"`package'/xhdfe.ado"'
 tempname source
 file open `source' using `"`r(fn)'"', read text
 file read `source' header

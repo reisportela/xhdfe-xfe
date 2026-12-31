@@ -119,8 +119,10 @@ expect profile "reason mobility_profile" "$(why profile mobility_profile)" $((1 
 expect profile "reason gpu" "$(why profile gpu)" $((1 - B))
 expect profile "CUDA accepted" "$(cuda_ok profile)" 1
 expect profile "final lines" "$(finals profile)" 3
-# invalid: the fit with saved effects prints its own line; the refused call prints nothing.
-expect invalid "reason savefe" "$(why invalid savefe)" 1
+# invalid: the fit with saved effects prints one line, the CPU tier's own since 2.44.0 (in 2.43.0 it was
+# outside the tier, reason savefe); the refused call prints nothing.
+expect invalid "CPU accepted" "$(cpu_ok invalid)" 1
+expect invalid "reason savefe" "$(why invalid savefe)" 0
 expect invalid "final lines" "$(finals invalid)" 1
 # savefe: the twin's CUDA tier fit, and the fit with saved effects, whose projection is published
 # by the CUDA tier: the fit's final line is the projection's (accepted on the device), as it reports.
@@ -130,10 +132,12 @@ expect savefe "operator lines with products" "$(calls savefe)" 2
 expect savefe "projection published" "$(published savefe)" 1
 expect savefe "projection not published (the twin has none)" "$(unpublished savefe)" 1
 # savefefatal: three fits with saved effects; the second one's projection meets the injected fatal
-# error (no operator line, no published projection, no estimates: its line stays savefe); the first
-# and the third publish it, and their final lines are the projection's (accepted on the device).
+# error (no operator line, no published projection, no estimates: since 25dec2026 the tier goes first,
+# and its line says not_reached, no longer savefe); the first and the third publish it, and their
+# final lines are the projection's (accepted on the device).
 # The failed fit leaves no e(), hence no REQUEST_PROJECTION line.
-expect savefefatal "reason savefe" "$(why savefefatal savefe)" 1
+expect savefefatal "reason savefe" "$(why savefefatal savefe)" 0
+expect savefefatal "reason not_reached" "$(why savefefatal not_reached)" 1
 expect savefefatal "CUDA accepted" "$(cuda_ok savefefatal)" 2
 expect savefefatal "final lines" "$(finals savefefatal)" 3
 expect savefefatal "operator lines with products" "$(calls savefefatal)" 2

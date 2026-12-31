@@ -151,7 +151,9 @@ if "`mode'" == "restart" {
         if e(cuda_tail_code) == 3 {
             local route restart
         }
-        else if e(cuda_tail_code) == 0 & e(absorption_method_used) == 1 {
+        else if (e(cuda_tail_code) == 0 & e(absorption_method_used) == 1) | ///
+            (e(cuda_tail_code) == 1 & e(absorption_method_used) == 5 & e(auto_retry_status_code) == 2) {
+            * Since 25dec2026 a CG stage that ends after more than 200 iterations is solved again by the device LSMR.
             local route cg_converged
         }
         else {
@@ -174,7 +176,7 @@ if "`mode'" == "restart" {
             local restarted = 1
             continue, break
         }
-        assert "`e(cuda_tail)'" == "none"
+        assert inlist("`e(cuda_tail)'", "none", "device-lsmr")
         assert e(gpu_used) == 1 & "`e(gpu_backend)'" == "cuda" & "`e(gpu_status)'" == "used"
         display "DEVICE_ROUTE_UNGRADED_RESIDUALS attempt=`a' route=`route' rel=" %21.14e dr
     }

@@ -1,22 +1,23 @@
 * Package 3-lite (17 November 2026): the residual replacement S x on the device (on by default
-* within the requested CUDA tier since 17 November 2026; XHDFE_REDUCED_PCG_CUDA_REPLACEMENT=0
+* within the requested CUDA tier since 17 November 2026; optsettings(reduced_pcg_cuda_replacement(off))
 * keeps the CPU product), through Stata. Synthetic data only: the fixture of reduced_cuda_request_contract.do (49 152 rows,
 * worker-firm-year) and its low-mobility panel for saved effects (whose projection is published by
 * the CUDA tier); numthreads(4), gpubackend(cuda) reducedpcgcuda(on).
-* tests/stata/reduced_cuda_replacement_contract.sh runs each mode in a fresh Stata process (the
-* switch XHDFE_REDUCED_PCG_CUDA_REPLACEMENT is read once per process):
+* tests/stata/reduced_cuda_replacement_contract.sh runs each mode in a fresh Stata process, with its
+* settings in RP_SETTINGS (29dec2026), which this do-file makes the session list $XHDFE_OPTSETTINGS:
 *
-*   off          the switch at 0: the fit and the fit with saved effects, saved
-*   p2boff       the same through build_p2b's package (the reference of the OFF proof), saved
-*   on           no variable (the default): the same fits, saved; the CUDA tier publishes both
-*   onexplicit   the switch at 1: the fit, saved
+*   off          the switch off: the fit and the fit with saved effects, saved
+*   reference    the same through an earlier package (the reference of the OFF proof), saved
+*   on           no setting of the switch (the default): the same fits, saved; the CUDA tier publishes both
+*   onexplicit   the switch on: the fit, saved
 *   offcompare   the qualification mode with the switch off: the fit, saved
 *   oncompare    the qualification mode with the switch on: the fit, saved
 *   fatal        the default and XHDFE_TEST_REDUCED_PCG_CUDA_FAIL=replacement: the fit fails
 *                without estimates (the fatal error at the first device replacement, once per
 *                process), then the same process fits again; saved
-*   compare      off = p2boff bit for bit (both fits); offcompare = off and oncompare = on bit
-*                for bit; on within the limits of the runtime contract of off (both fits);
+*   compare      offcompare = off and oncompare = on bit for bit; with the argument reference,
+*                off = reference bit for bit (both fits);
+*                on within the limits of the runtime contract of off (both fits);
 *                fatal's second fit = on bit for bit; onexplicit = on bit for bit
 *
 * "The limits of the runtime contract": b within 1e-8*max(1,|b|), V within 1e-8*sqrt(Vjj*Vkk),
@@ -26,7 +27,7 @@ clear all
 set more off
 set linesize 255
 set processors 4
-args mode
+args mode reference
 local adopath : env XHDFE_STATA_ADOPATH
 while (strlen(`"`adopath'"') > 1 & substr(`"`adopath'"', -1, 1) == "/") {
     local adopath = substr(`"`adopath'"', 1, strlen(`"`adopath'"') - 1)
@@ -76,6 +77,18 @@ program define rp_check
     assert e(converged) == 1 & e(gpu_used) == 1 & "`e(gpu_backend)'" == "cuda" & "`e(gpu_status)'" == "used"
 end
 
+* Whether the projection of a fit with saved effects supplied the published results: the row savefe_projection of
+* e(opt_diagnostics), in a line that the launcher counts.
+capture program drop rp_projection
+program define rp_projection
+    args tag
+    tempname D
+    matrix `D' = e(opt_diagnostics)
+    local r = rownumb(`D', "savefe_projection")
+    assert !missing(`r')
+    display as text "REPLACEMENT_PROJECTION `tag' used=" `D'[`r', colnumb(`D', "used")]
+end
+
 * The fit, then the fit with saved effects on the low-mobility panel; each saved.
 capture program drop rp_fits
 program define rp_fits
@@ -91,6 +104,7 @@ program define rp_fits
         quietly xhdfe y x1 x2, absorb(worker firm year, savefe) vce(cluster worker) numthreads(4) ///
             gpubackend(cuda) reducedpcgcuda(on)
         rp_check `tag'_savefe
+        rp_projection `tag'_savefe
         quietly ds __hdfe*
         assert wordcount("`r(varlist)'") == 3
         foreach v of varlist __hdfe* {
@@ -161,12 +175,18 @@ if ("`adopath'" != "" & "`mode'" != "compare") {
     assert `"`r(fn)'"' == `"`adopath'/xhdfe.ado"'
     display as text `"xhdfe.ado: `r(fn)'"'
 }
-local switch : env XHDFE_REDUCED_PCG_CUDA_REPLACEMENT
-if inlist("`mode'", "off", "offcompare") assert "`switch'" == "0"
-else if ("`mode'" == "onexplicit") assert "`switch'" == "1"
+local settings : env RP_SETTINGS
+global XHDFE_OPTSETTINGS `"`settings'"'
+display as text `"REPLACEMENT settings: `settings'"'
+local switch
+foreach value in on off {
+    if (strpos("`settings'", "reduced_pcg_cuda_replacement(`value')")) local switch `value'
+}
+if inlist("`mode'", "off", "offcompare", "reference") assert "`switch'" == "off"
+else if ("`mode'" == "onexplicit") assert "`switch'" == "on"
 else assert "`switch'" == ""
 
-if inlist("`mode'", "off", "p2boff", "on") {
+if inlist("`mode'", "off", "reference", "on") {
     rp_fits `mode' savefe
 }
 else if inlist("`mode'", "offcompare", "oncompare", "onexplicit") {
@@ -182,8 +202,10 @@ else if ("`mode'" == "fatal") {
     rp_fits fatal
 }
 else if ("`mode'" == "compare") {
-    rp_same off p2boff
-    rp_same off_savefe p2boff_savefe
+    if ("`reference'" != "") {
+        rp_same off reference
+        rp_same off_savefe reference_savefe
+    }
     rp_same offcompare off
     rp_same oncompare on
     rp_same fatal on

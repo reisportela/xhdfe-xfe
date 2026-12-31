@@ -25,8 +25,9 @@ NEW=${2:?new package stata directory}
 OUT=${3:?new scratch directory}
 STATA=${STATA:-stata-mp}
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/later_switches.sh"
 if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
-mkdir -p "$OUT" && cp "$HERE/wide_id_read_contract.do" "$OUT/" && cd "$OUT" || exit 2
+mkdir -p "$OUT" && cp "$HERE/wide_id_read_contract.do" "$HERE/later_additions.do" "$OUT/" && cd "$OUT" || exit 2
 clean=(env -u XHDFE_SPARSE_RANK -u XHDFE_SPARSE_RANK_VERIFY -u XHDFE_PROFILE_CPU
        -u XHDFE_REDUCED_PCG -u XHDFE_REDUCED_PCG_TRACE -u XHDFE_TEST_REDUCED_PCG_DECLINE
        -u XHDFE_ABSORPTION_CACHE -u XHDFE_ABSORPTION_CACHE_MODE -u XHDFE_GPU_BACKEND
@@ -50,7 +51,8 @@ leg() {
   while [ "$1" != "--" ]; do vars+=("$1"); shift; done
   shift
   mkdir -p "$dir"
-  ( cd "$dir" && "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "WR_SETTINGS=profile_cpu(on)" "${vars[@]}" \
+  ( cd "$dir" && "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "WR_SETTINGS=profile_cpu(on)" \
+      "XH_LATER_SETTINGS=$(later_off "$pkg")" "${vars[@]}" \
       "$STATA" -q -b do ../wide_id_read_contract.do "$@" 2> stderr.txt )
   if grep -q "^WR_PASS" "$dir/wide_id_read_contract.log"; then
     echo "PASS $dir"
@@ -104,10 +106,12 @@ echo "input digests: $nd fits, identical in every leg"
 # What each case displays (the refusals' messages), line by line, without the
 # ado's profile lines.
 segments() {
-  awk '/^WR_CASE_BEGIN /{on=1} on{print} /^WR_CASE_END /{on=0}' "$1" | grep -v '^ado_profile '
+  awk '/^WR_CASE_BEGIN /{on=1} on{print} /^WR_CASE_END /{on=0}' "$1" | grep -v '^ado_profile ' | later_messages |
+    sed -E 's/converged in [0-9,]+ iterations/converged in * iterations/'  # e(iterations) is compared above
 }
+# The reference's header may be that of a package before 27dec2026 (later_header).
 for l in $legs; do
-  diff <(segments old/wide_id_read_contract.log) <(segments "$l/wide_id_read_contract.log") \
+  diff <(segments old/wide_id_read_contract.log | later_header) <(segments "$l/wide_id_read_contract.log") \
     > "output_${l}_vs_old.diff" || fail "output of $l differs from old (output_${l}_vs_old.diff)"
 done
 echo "displayed output compared: $(segments old/wide_id_read_contract.log | grep -c '^WR_CASE_END') cases"
@@ -135,8 +139,10 @@ ns=$(count new 'path=column_reader reason=serial_first_pass ')
 [ "$(count nopretouch 'path=team reason=done ')" -eq 15 ] || fail "control nopretouch: team reads"
 # The four refusals went through the parallel pass, which met the invalid
 # identifier and was discarded (then the serial pass, then the column reader).
+# The first read of the whole frame of checkedread(auto), new in 2.44, is also
+# discarded at a wide identifier; it is another pass and is not counted here.
 for l in old new; do
-  nd=$(grep -c "label=read_parallel_mode .* read=0 .*fallback=1 " "$l/stderr.txt")
+  nd=$(grep "label=read_parallel_mode .* read=0 .*fallback=1 " "$l/stderr.txt" | grep -vc "select_reason=checked_whole_frame ")
   [ "$nd" -eq 4 ] || fail "control $l: $nd discarded parallel passes (want 4: the refusals)"
 done
 [ "$(count anomaly 'path=team ')" -eq 0 ] || fail "control anomaly: a column was read on the team"

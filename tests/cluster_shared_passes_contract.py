@@ -79,6 +79,7 @@ import tempfile
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
 from sparse_rank_contract import (DIAGNOSTICS, REQUIRED, captured_stderr, describe,  # noqa: E402
                                   spread_codes)
 
@@ -595,7 +596,10 @@ def launch(script, module, out, label, scenario, extra=None, hook=None, backend=
     env = {k: v for k, v in os.environ.items() if not k.startswith("XHDFE_")}
     env.update({"XHDFE_GPU_BACKEND": backend, "XHDFE_ABSORPTION_CACHE_MODE": "off",
                 "XHDFE_FE_STRUCTURE_MODE": "off", "XHDFE_MOBILITY_MODE": "off",
-                "XHDFE_PROFILE_CPU": "1", "OMP_WAIT_POLICY": "passive"})
+                "XHDFE_PROFILE_CPU": "1", "OMP_WAIT_POLICY": "passive",
+                # The absorption routes of the frozen module, which the IV fits left
+                # on 23dec2026 (tests/comparable_full_scope_contract.py).
+                "XHDFE_COMPARABLE_FULL_SCOPE": "0", "XHDFE_AUTO_TEAM_COORDINATION": "0", **LATER})
     env.update(EXTRA_ENV.get(scenario, {}))
     if extra:
         env.update(extra)

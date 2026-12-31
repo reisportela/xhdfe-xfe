@@ -90,6 +90,7 @@ struct DimView {
     const int* tr_other[kMaxDims] = {nullptr, nullptr, nullptr, nullptr};  // [jj], jj != j
     const int* tr_mult = nullptr;      // read only when has_mult
     bool has_mult = false;
+    const double* tr_cw = nullptr;     // the weight of each entry, when the geometry has weights
 };
 
 // The CPU geometry as the operator reads it (borrowed pointers; nothing copied).
@@ -101,6 +102,7 @@ struct GeometryView {
     const double* seg_inv = nullptr;   // L: 1 / rows
     const int* cc[kMaxDims] = {nullptr, nullptr, nullptr, nullptr};  // segment-order codes (C each)
     const int* mult = nullptr;         // merged geometry only (C)
+    const double* cw = nullptr;        // a weighted fit: the weight of each cell (C), in place of mult; seg_inv is 1 / weight
     DimView dims[kMaxDims];
 };
 
@@ -495,7 +497,7 @@ inline Plan plan_operator(const GeometryView& g, const Options& o, std::size_t s
             p.entries[j] = d.tr_ptr[d.levels];
             if (p.entries[j] != g.C_op) bad();
             if (p.entries[j] > 0) {  // entries to read: their arrays must exist
-                if (d.tr_seg == nullptr || (d.has_mult && d.tr_mult == nullptr)) bad();
+                if (d.tr_seg == nullptr || (d.has_mult && d.tr_mult == nullptr) || (g.cw && d.tr_cw == nullptr)) bad();
                 for (int jj = 0; jj < g.nb; ++jj)
                     if (jj != j && d.tr_other[jj] == nullptr) bad();
             }
@@ -571,12 +573,14 @@ inline Admission admit(const GeometryView& g, const Options& o, const Plan& p, c
     add_entry(a, "seg_inv", -1, A::Resident, checked_mul(L, D));
     for (int j = 0; j < g.nb; ++j) add_entry(a, "codes", j, A::Resident, checked_mul(C, I));
     if (g.mult != nullptr) add_entry(a, "mult", -1, A::Resident, checked_mul(C, I));
+    if (g.cw != nullptr) add_entry(a, "weights", -1, A::Resident, checked_mul(C, D));
     for (int j = 0; j < g.nb; ++j) {
         if (p.cls[j] != 'T') continue;
         const std::size_t E = static_cast<std::size_t>(p.entries[j]);
         add_entry(a, "level_ptr", j, A::Resident, checked_mul(static_cast<std::size_t>(g.dims[j].levels) + 1U, I));
         add_entry(a, "level_seg_others", j, A::Resident, checked_mul(checked_mul(E, static_cast<std::size_t>(g.nb)), I));
         if (g.dims[j].has_mult) add_entry(a, "level_mult", j, A::Resident, checked_mul(E, I));
+        if (g.cw != nullptr) add_entry(a, "level_weights", j, A::Resident, checked_mul(E, D));
     }
     add_entry(a, "private_outputs", -1, A::Resident, checked_mul(static_cast<std::size_t>(p.S), I));
     add_entry(a, "long_segments", -1, A::Resident, checked_mul(static_cast<std::size_t>(p.n_long), I + sizeof(long long)));
@@ -597,6 +601,7 @@ inline Admission admit(const GeometryView& g, const Options& o, const Plan& p, c
             add_entry(a, "level_ptr", j, A::Build, checked_mul(static_cast<std::size_t>(g.dims[j].levels) + 1U, I));
             add_entry(a, "level_seg_others", j, A::Build, checked_mul(checked_mul(Cop, static_cast<std::size_t>(g.nb)), I));
             if (g.mult != nullptr) add_entry(a, "level_mult", j, A::Build, checked_mul(Cop, I));
+            if (g.cw != nullptr) add_entry(a, "level_weights", j, A::Build, checked_mul(Cop, D));
             if (test_cells) add_entry(a, "level_cell_test_hook", j, A::Build, checked_mul(Cop, I));
             scratch = std::max(scratch, scratch_layout(g, p, j, cub).bytes);
             host_ptrs = checked_add(host_ptrs, checked_mul(static_cast<std::size_t>(g.dims[j].levels) + 1U, I));

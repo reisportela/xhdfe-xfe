@@ -32,7 +32,9 @@ quietly findfile xfepout.plugin
 assert `"`r(fn)'"' == `"`adopath'/xfepout.plugin"'
 local amd_settings "auto_team_coordination(off)"
 if (substr("`mode'", 1, 7) == "forced_") local amd_settings "`amd_settings' use_krylov(on)"
-global XHDFE_OPTSETTINGS "`amd_settings'"
+* The settings that turn off the changes after 2.43.0, in a package that has them (24dec2026: later_switches.sh).
+local later_settings : environment XH_LATER_SETTINGS
+global XHDFE_OPTSETTINGS "`amd_settings' `later_settings'"
 display as text "absorption_method_declared_contract settings: $XHDFE_OPTSETTINGS"
 
 * Ten rows per worker, firms at random (well connected).
@@ -128,7 +130,8 @@ local fast "tolerancemode(xhdfe-fast) tolerance(1e-8) numthreads(4) gpubackend(c
 local comparable "tolerancemode(reghdfe-comparable) tolerance(1e-8) numthreads(4) gpubackend(cpu) absorptioncachemode(off)"
 * xfepout's own default method is symmetric-gauss-seidel; a profile's Krylov suggestion applies only
 * to an Auto request (hdfe_regressor_v11.cpp, partial_out), so every xfepout call here asks for auto.
-local xfe "absorptionmethod(auto) tolerance(1e-8) numthreads(4) gpubackend(cpu) absorptioncachemode(off)"
+* The runner sets XHDFE_PARTIAL_OUT_FINISH=0, which compatibility(environment) reads: the sweeps of 2.43.0.
+local xfe "absorptionmethod(auto) tolerance(1e-8) numthreads(4) gpubackend(cpu) absorptioncachemode(off) compatibility(environment)"
 file open receipt using "amd_`leg'.txt", write text replace
 if inlist("`mode'", "forced_fast", "plain_fast") {
     panel_data

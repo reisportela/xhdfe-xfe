@@ -65,7 +65,7 @@ copy_tree "${ROOT_DIR}/examples" "${PKG}/examples"
 copy_tree "${ROOT_DIR}/stata/src"     "${PKG}/stata/src"
 copy_tree "${ROOT_DIR}/stata/include" "${PKG}/stata/include"
 mkdir -p "${PKG}/stata/tools/_deps"
-for f in build-plugin.sh build-xfepout-plugin.sh build-rgpu-absorb.sh build-rgpu-binding.sh \
+for f in build-plugin.sh build-plugin-windows.py build-xfepout-plugin.sh build-rgpu-absorb.sh build-rgpu-binding.sh \
          cuda-common.sh macos-openmp.sh mingw_stdio_shim.h; do
   cp -a "${ROOT_DIR}/stata/tools/${f}" "${PKG}/stata/tools/${f}"
 done
@@ -171,7 +171,8 @@ inputs). Python runtime dependencies must be present in the local environment.
   Rcpp itself is bundled and does not need to be downloaded or preinstalled.
   \`XHDFE_ALLOW_SERIAL_BUILD=1\` is reserved for explicit diagnostic builds and
   is forbidden for releases.
-- Stata builds: none beyond the C++ (and CUDA) toolchain.
+- Stata builds: none beyond the C++ (and CUDA) toolchain for the generic Linux build.
+- The native Windows build with \`build-plugin.sh --windows-cpu\` also needs Python 3.
 - macOS Stata release builds: CMake >= 3.20, Python 3, the native Apple build
   tools, and the pinned LLVM OpenMP source archive in
   \`third_party/LLVM-OpenMP-20.1.8-source.tar.gz\` on a native macOS build host.

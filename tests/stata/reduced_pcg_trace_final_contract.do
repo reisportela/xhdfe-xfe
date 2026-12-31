@@ -29,7 +29,9 @@ set linesize 255
 set processors 4
 args mode leg
 local settings : env RPCGF_SETTINGS
-global XHDFE_OPTSETTINGS `"`settings'"'
+* The settings that turn off the changes after 2.43.0, in a package that has them (24dec2026: later_switches.sh).
+local later_settings : environment XH_LATER_SETTINGS
+global XHDFE_OPTSETTINGS `"`settings' `later_settings'"'
 display as text `"RPCGF settings: `settings'"'
 local adopath : env XHDFE_STATA_ADOPATH
 while (strlen(`"`adopath'"') > 1 & substr(`"`adopath'"', -1, 1) == "/") {

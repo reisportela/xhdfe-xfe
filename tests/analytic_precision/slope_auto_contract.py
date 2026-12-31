@@ -15,6 +15,8 @@ accelerated loop), the last two with 869 firms (870, a multiple of the 10 period
   natural     auto on the product: when the trigger fires and the network accepts, the result equals slopesolver(schur)
               at entry bit for bit, iterations included; when it does not fire, it equals off; the diagnostics agree;
               the simple design never fires (status not_triggered); a two-way cluster fit consumes the scores;
+  four        (25dec2026) the four-effect form, absorb(worker period firm##c.z firm#c.z2), follows the same rule on the CPU;
+              with z2 nearly constant in one firm the attempt declines (nearly_constant_slope) and the sweeps go on, with the bits of off;
   at rest     the hooks module with its controls at rest equals the product on the same fits;
   declined    forced at the first reading with k >= 25 of phase 1 (plain and accelerated loops): a decline before
               assembly, after assembly, after 20 iterations, from a worker's std::bad_alloc in the assembly and from a
@@ -38,8 +40,8 @@ accelerated loop), the last two with 869 firms (870, a multiple of the 10 period
               declines for the rank: auto accepts within the release's contract of off (b 1e-9, V 1e-8, off's
               df_a), or declines for another reason with off's bits; off itself is the frozen module's;
   explicit    schur and direct: the candidate equals the frozen module bit for bit and in the existing diagnostics;
-  vetoes      weights (a vector of ones), the four-effect form, xhdfe-fast, saved effects, a forced method and an
-              explicit criterion: ineligible with their reasons and the bits of off;
+  vetoes      weights (a vector of ones), xhdfe-fast, saved effects, a forced method and an explicit criterion:
+              ineligible with their reasons and the bits of off;
   ordinary    a fit without slopes, comparable and fast: the candidate equals the frozen module bit for bit.
 
     python3 -B slope_auto_contract.py --module <..so> --hooks-module <..so> --frozen-module <..so> --output <new json>
@@ -138,9 +140,13 @@ def run_child(module_path, cases_path, out_path):
         slopes = [dict(fe_index=2, include_intercept=True, values=p["z"])]
         kw = {}
         shape = case.get("shape", "single")
-        if shape == "four":
+        if shape.startswith("four"):
             fes = fes + [p["firm"].copy()]
-            slopes = slopes + [dict(fe_index=3, include_intercept=False, values=p["z"] ** 2)]
+            z2 = p["z"] ** 2
+            if shape == "four_near":
+                near = p["firm"] == 0
+                z2[near] = 1.0 + np.ldexp(np.random.default_rng(1).choice([-1.0, 1.0], int(near.sum())), -22)
+            slopes = slopes + [dict(fe_index=3, include_intercept=False, values=z2)]
         elif shape == "none":
             slopes = None
         if case.get("weights"):
@@ -251,8 +257,12 @@ def child_cases():
         product.append(dict(name=f"difficult_200k_rank/{solver}", panel="difficult_200k_rank", solver=solver))
     frozen.append(dict(name="difficult_100k_rank/off", panel="difficult_100k_rank", solver="off"))
     frozen.append(dict(name="difficult_200k_rank/off", panel="difficult_200k_rank", solver="off"))
+    for solver in ("off", "auto", "schur"):
+        for p in ("difficult_100k", "simple_100k"):
+            product.append(dict(name=f"{p}_four/{solver}", panel=p, solver=solver, shape="four"))
+        product.append(dict(name=f"difficult_20k_four_near/{solver}", panel="difficult_20k", solver=solver, shape="four_near"))
     # Vetoes on the small difficult panel, each against off with the same options.
-    vetoes = {"weights": dict(weights=True), "four_effects": dict(shape="four"),
+    vetoes = {"weights": dict(weights=True),
               "fast": dict(options=dict(tolerance_mode="xhdfe-fast")), "savefe": dict(options=dict(retain_fes=True)),
               "method": dict(options=dict(absorption_method="gauss-seidel")),
               "criterion": dict(options=dict(convergence="reghdfe"))}
@@ -333,7 +343,7 @@ def compare(product, hooks, frozen, check):
     for mode in ("reghdfe-comparable", "xhdfe-fast"):
         check(f"identity/ordinary/{mode}", same_outcome(product[f"ordinary/{mode}"], frozen[f"ordinary/{mode}"]))
     # natural auto on the product
-    for p in ("difficult_100k", "difficult_199990", "difficult_200k"):
+    for p in ("difficult_100k", "difficult_199990", "difficult_200k", "difficult_100k_four", "simple_100k_four"):
         a, off, schur = product[f"{p}/auto"], product[f"{p}/off"], product[f"{p}/schur"]
         diag = d(a)
         fired = diag["trigger_phase"] > 0
@@ -349,6 +359,10 @@ def compare(product, hooks, frozen, check):
               iterations=a.get("num_iterations_"), off_iterations=off.get("num_iterations_"))
         summary[f"natural/{p}"] = dict(diag, seconds_auto=a["seconds"], seconds_off=off["seconds"],
                                        seconds_schur=schur["seconds"], off_iterations=off["num_iterations_"])
+    check("natural/four_accepted", d(product["difficult_100k_four/auto"])["status"] == "accepted",
+          **d(product["difficult_100k_four/auto"]))
+    a, off = product["difficult_20k_four_near/auto"], product["difficult_20k_four_near/off"]
+    check("natural/four_near", same_bits(a, off) and d(a)["status"] == "declined" and d(a)["reason"] == "nearly_constant_slope", **d(a))
     a = product["simple_100k/auto"]
     check("natural/simple_100k", same_bits(a, product["simple_100k/off"]) and d(a)["status"] == "not_triggered" and
           d(a)["reason"] == "not_triggered" and d(a)["trigger_phase"] == 0, **d(a))
@@ -386,7 +400,7 @@ def compare(product, hooks, frozen, check):
         summary[f"genuine/{label}"] = dict(diag, seconds_auto=a["seconds"], seconds_off=off["seconds"],
                                            off_iterations=off.get("num_iterations_"))
     # vetoes
-    reasons = {"weights": "weights", "four_effects": "auto_shape", "fast": "tolerance_mode", "savefe": "savefe",
+    reasons = {"weights": "weights", "fast": "tolerance_mode", "savefe": "savefe",
                "method": "method", "criterion": "criterion"}
     for name, reason in reasons.items():
         a, off = product[f"veto/{name}/auto"], product[f"veto/{name}/off"]

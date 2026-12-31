@@ -22,6 +22,7 @@ OUT=${3:?new scratch directory}
 CUDA=${4:-}
 STATA=${STATA:-stata-mp}
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/later_switches.sh"
 if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
 mkdir -p "$OUT" && cp "$HERE/sparse_rank_contract.do" "$OUT/" && cd "$OUT" || exit 2
 # Package T (16dec2026): xhdfe reads its switches from the fit's settings, not from the process environment
@@ -44,7 +45,8 @@ leg() {
   local vars=()
   while [ "$1" != "--" ]; do vars+=("$1"); shift; done
   shift
-  "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "SR_SETTINGS=$every" "${vars[@]}" "$STATA" -q -b do sparse_rank_contract.do \
+  "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "SR_SETTINGS=$every" "XH_LATER_SETTINGS=$(later_off "$pkg")" "${vars[@]}" \
+    "$STATA" -q -b do sparse_rank_contract.do \
     "$@" 2> "stderr_${name}.txt"
   mv sparse_rank_contract.log "log_${name}.log"
   if grep -q "^SR_PASS" "log_${name}.log"; then

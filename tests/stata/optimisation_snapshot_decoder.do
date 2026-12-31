@@ -361,7 +361,12 @@ end
 matrix snapshot_firststage = (0, 0)
 global XHDFE_UPLOAD_ACTIVE "1"
 snapshot_iv_result `"`source_snapshot'"'
-xhdfe_estat firststage, sample(touse)
+program define snapshot_firststage_marker, eclass
+    ereturn local _firststage_sample touse
+    xhdfe_estat firststage
+    ereturn local _firststage_sample ""
+end
+snapshot_firststage_marker
 assert snapshot_firststage[1,1] == 2 & snapshot_firststage[1,2] == 2
 matrix snapshot_firststage_r = r(first)
 assert snapshot_firststage_r[1,1] == .5 & _b[x] == 42

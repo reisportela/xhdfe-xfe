@@ -15,7 +15,7 @@ Three parts, on the CPU module given with --module:
           interactions, SVD) for the sample, the rank, b, the residuals, df_a and every
           entry of V, unadjusted, robust, one- and two-way cluster, and the fit with the
           solver off (release contract: |db| <= 1e-9 max(1, |b|), |dV| <= 1e-8 sqrt(VjjVkk)).
-  vetoes  network mode, weights (a vector of ones), saved effects, a pure slope, two slopes; and the same
+  vetoes  network mode, weights (also on a ring where auto fires), saved effects, a pure slope, two slopes; and the same
           vetoes under slope_solver auto (G7 stage 3).
 With a module built with the slopesolver(auto) test controls (_slope_auto_test_hooks), the oracle part adds an
 auto arm whose one attempt is forced at the first reading: schur's result bit for bit and the same oracle.
@@ -199,6 +199,15 @@ def cyclic_panel(seed=20261207):
     workers, periods, firms = 30, 10, 15
     row = np.arange(workers * periods)
     return finish_panel(rng, row // periods, row % periods, row % firms)
+
+
+def ring_panel(firms=16, per_firm=12, periods=6, seed=7):
+    # Firms on a ring, one mover in twelve workers, to the next firm: thousands of sweeps, so slope_solver auto fires.
+    rng = np.random.default_rng(seed)
+    worker, period = np.divmod(np.arange(firms * per_firm * periods), periods)
+    home = worker // per_firm
+    moves = (worker % per_firm == 0) & (period >= periods // 2)
+    return finish_panel(rng, worker, period, np.where(moves, (home + 1) % firms, home))
 
 
 def finish_panel(rng, worker, period, firm):
@@ -398,9 +407,10 @@ def oracle_contract(native, check):
 def veto_contract(native, check):
     panel = connected_panel()
     rows = {}
+    weights = 1.0 + np.arange(panel["y"].size) % 3
     cases = (
         ("network", "network", "single_slope_network", {}),
-        ("weights", "schur", "weights", dict(weights=np.ones_like(panel["y"]))),
+        ("weights", "schur", "weights", dict(weights=weights)),
         ("savefe", "schur", "savefe", dict(retain_fes=True)),
         ("pure_slope", "schur", "shape",
          dict(slopes=[dict(fe_index=2, include_intercept=False, values=panel["z"])])),
@@ -408,7 +418,7 @@ def veto_contract(native, check):
          dict(slopes=[dict(fe_index=2, include_intercept=True, values=panel["z"]),
                       dict(fe_index=1, include_intercept=False, values=panel["z"])])),
         # slopesolver(auto) keeps the same vetoes (G7 stage 3).
-        ("auto_weights", "auto", "weights", dict(weights=np.ones_like(panel["y"]))),
+        ("auto_weights", "auto", "weights", dict(weights=weights)),
         ("auto_savefe", "auto", "savefe", dict(retain_fes=True)),
         ("auto_pure_slope", "auto", "shape",
          dict(slopes=[dict(fe_index=2, include_intercept=False, values=panel["z"])])),
@@ -423,6 +433,25 @@ def veto_contract(native, check):
         check(f"veto/{name}", result["status"] == "ineligible" and result["reason"] == reason and
               same_bits(m, off) and dof(m) == dof(off), status=result["status"], reason=result["reason"])
         rows[name] = result
+    # The solver knows no weights and must not take a weighted fit, whatever refuses it first: on 24 December 2026 the
+    # reduced tier began to take weights, this veto stood only in the tier's list, and slopesolver(schur) published
+    # b 0.18 standard errors away. On the ring the solver takes the unweighted fit under every mode.
+    # Whether its certificate passes depends on the last digits of the build (24dec2026: seed 7 leaves 1.2e-9 at iteration
+    # 32 with gcc 16 and 3.0e-10 with clang, for a limit of 1e-9): the first of four rings that every mode takes.
+    for seed in (7, 8, 9, 10):
+        ring = ring_panel(seed=seed)
+        plain = {solver: diagnostics(fit(native, ring, solver))["status"] for solver in ("schur", "direct", "auto")}
+        if set(plain.values()) == {"accepted"}:
+            break
+    ones = np.ones_like(ring["y"])
+    for solver in ("schur", "direct", "auto"):
+        check(f"veto/ring_{solver}_unweighted", plain[solver] == "accepted", status=plain[solver], seed=seed)
+        for tag, w in (("ones", ones), ("weights", 1.0 + np.arange(ones.size) % 3)):
+            m, off = fit(native, ring, solver, weights=w), fit(native, ring, "off", weights=w)
+            result = diagnostics(m)
+            check(f"veto/ring_{solver}_{tag}", result["status"] == "ineligible" and result["reason"] == "weights" and
+                  same_bits(m, off) and dof(m) == dof(off), status=result["status"], reason=result["reason"])
+            rows[f"ring_{solver}_{tag}"] = result
     return rows
 
 

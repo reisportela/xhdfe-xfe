@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.1.0  17dec2026}{...}
+{* *! version 1.1.1  31dec2026}{...}
 {vieweralsosee "xhdfegelbach" "help xhdfegelbach"}{...}
 {vieweralsosee "xhdfegelbachetable" "help xhdfegelbachetable"}{...}
 {vieweralsosee "xhdfegelbachcoefplot" "help xhdfegelbachcoefplot"}{...}
@@ -9,7 +9,7 @@
 {p2col :{cmd:xhdfegelbachbootstrap} {hline 2}}Full-refit pairs bootstrap for Gelbach coefficient-movement accounting{p_end}
 {p2colreset}{...}
 
-{pstd}{bf:Version 1.1.0 (17dec2026), distributed with xhdfegelbach 1.7.0.}{p_end}
+{pstd}{bf:Version 1.1.1 (31dec2026), distributed with xhdfegelbach 1.7.3.}{p_end}
 
 
 {title:Syntax}
@@ -29,7 +29,7 @@
 {synopt :{opth bootcluster(varname)}}explicit resampling unit for {cmd:cluster_pairs}{p_end}
 {synopt :{opt reps(#)}}attempted replications; default 999, minimum 2{p_end}
 {synopt :{opt seed(#)}}nonnegative reproducibility seed; default 0{p_end}
-{synopt :{opt minvalid(#)}}minimum successful refits, from 2 through reps. Default ceil(0.9*reps).{p_end}
+{synopt :{opt minvalid(#)}}minimum successful refits, from 2 through reps. Omit for ceil(0.9*reps). Zero gives error r(198).{p_end}
 {synopt :{opt bootci(type)}}{cmd:percentile} (default) or {cmd:basic}{p_end}
 {synopt :{opt level(#)}}bootstrap confidence level; default {cmd:c(level)}{p_end}
 {synopt :{opt requiregpu}}require real CUDA use for the point estimate and every counted refit{p_end}
@@ -78,13 +78,19 @@ keeps the requested VCE. Replications use unadjusted VCE because only their
 re-estimated point functionals enter the empirical bootstrap distribution.{p_end}
 
 {pstd}
-The caller's Stata RNG state is restored on success and on a fail-closed
-completion. Use the same seed to repeat the Stata resampling sequence.
+The command evaluates the {cmd:if} condition and the analytic weight
+expression once, before resampling. The point estimate and all refits use
+the same stored weights. Wildcards in {opt x2groups()} are expanded once
+against the input columns, before temporary sample variables are created.
+The Stata RNG state immediately before resampling is restored on success,
+failure or interruption. Use the same seed to repeat the resampling sequence.
 Python and R use their own random-number streams. Every
 attempted draw is retained in
 {cmd:r(bootstrap_ledger)} with validity, return code, drawn/retained rows,
 singletons, identity gap and GPU use. Fewer than {opt minvalid()} successful
-refits is an error.{p_end}
+refits is an error. An interrupted draw or refit stops the command with
+return code 1. The original data are restored and no partial bootstrap
+results are returned.{p_end}
 
 {pstd}
 Frequency-weight bootstrap is refused because resampling a compressed row is
@@ -118,7 +124,11 @@ point covariance contract {cmd:r(cov)}, {cmd:r(total_cov)},
 {cmd:r(cov_total_bbase)}.{p_end}
 
 {pstd}Each bootstrap interval matrix has rows {cmd:low}, {cmd:high},
-{cmd:se}, and {cmd:valid_count}. Share matrices store fractions.{p_end}
+{cmd:se}, and {cmd:valid_count}. Share matrices store fractions.
+The valid count is the number of finite draws for that particular cell.
+For both percentile and basic intervals, fewer than two such draws leave
+the SE and both limits missing. A defined point estimate remains available,
+even when the count for a share is below the number of successful refits.{p_end}
 
 {synoptset 38 tabbed}{...}
 {synopt:{cmd:r(bootstrap_delta_draws)}}group-major contribution draws{p_end}

@@ -187,6 +187,28 @@ inline bool slope_auto_handed_over() noexcept {
     return handover != nullptr && handover->accepted;
 }
 
+// True on the calling thread during the primary absorption of a fit with regressors and without saved effects, which the
+// regressor marks. Only there may absorb_fixed_effects_v6 refine a certified but slow first solve on CUDA (its
+// slow_primary). The same absorber also serves the projection of a fit with saved effects and the refinement of stored
+// residuals, which stay out.
+inline bool& slope_slow_refine_scope() noexcept {
+    static thread_local bool open = false;
+    return open;
+}
+
+class ScopedSlopeSlowRefine {
+public:
+    explicit ScopedSlopeSlowRefine(bool open) noexcept : previous_(slope_slow_refine_scope()) {
+        slope_slow_refine_scope() = open;
+    }
+    ~ScopedSlopeSlowRefine() noexcept { slope_slow_refine_scope() = previous_; }
+    ScopedSlopeSlowRefine(const ScopedSlopeSlowRefine&) = delete;
+    ScopedSlopeSlowRefine& operator=(const ScopedSlopeSlowRefine&) = delete;
+
+private:
+    bool previous_;
+};
+
 #if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
 // Test builds only (no production build defines XHDFE_SLOPE_AUTO_TEST_HOOKS; tests/slope_auto_contract.py): controls of
 // the hand-over that the rule and the data cannot reach on a small panel.

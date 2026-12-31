@@ -1,6 +1,6 @@
 # xhdfe Python help
 
-Package documentation version: 2.43.0.20261217. Use `python -m xhdfe --version`
+Package documentation version: 2.47.0.20261231. Use `python -m xhdfe --version`
 to inspect the installed package rather than relying on this static document.
 
 Version 2.32.0 adds the reduced-system tier, on by default for eligible CPU
@@ -459,21 +459,24 @@ Main options:
   of this regressor that run on CUDA: `True` requests it, `False` does not,
   `None` (default) the process default (see "Reduced-system tier" below). It
   has no effect on CPU fits. Any other value raises `TypeError`.
-- `reduced_pcg_joint`: the joint factor of the CPU tier for the fits of this
-  regressor (on by default since 2.37.0): `True` on, `False` off, `None`
-  (default) the process value (see "Joint factor of the tier" below). Any other
-  value raises `TypeError`.
+- `reduced_pcg_joint` enables the joint factor for this regressor. On the CPU
+  the tier probes for it during the solve. In the CUDA Python module an
+  eligible CUDA fit can try it after a stall. `True` enables it, `False`
+  disables it and `None` (default) follows the process setting. Any other
+  value raises `TypeError`. See "Joint factor of the tier" below.
 - `reduced_pcg_device` accepts `True`, `False` or `None` (default) and is inert
-  in the CMake Python modules. The request controls the experimental
+  in the CMake Python modules. The request controls the
   device PCG controller only in builds with the resident Ready study API.
-  In such builds, `None` follows `XHDFE_READY_RESIDENT_TEST`. Any other value
+  In such builds, `None` follows `XHDFE_READY_RESIDENT_TEST` and, without it,
+  uses the controller where the problem is eligible. Any other value
   raises `TypeError`.
 - `tiled_normal` requests tiled accumulation in the original normal-equation
   check for unweighted CUDA OLS in `reghdfe-comparable` mode without slopes
   or retained effects. The tiled kernel requires a GCC build on x86-64 Linux
   with x87 extended-precision `long double`. `True` requests tiling, `False`
   disables it, and `None` (default) follows `XHDFE_ORIGINAL_NORMAL_TILED`
-  (off by default). Any other value raises `TypeError`.
+  (`1` on, `0` off; on without it). The results do not depend on it. Any other
+  value raises `TypeError`.
 - `slope_cg_accept`: in the automatic refinement of a `reghdfe-comparable` CUDA
   fit with heterogeneous slopes, when the slow-mode stall rule stops a stage's
   block conjugate-gradient stage, the iterate it left is accepted if the stage's
@@ -496,7 +499,7 @@ Main options:
   guaranteed. The rule asks for a `reghdfe-comparable` CPU fit with three
   additive effects. The tier eliminates the largest; one of the other two needs more
   than 256 levels and the other 65 to 256. The fit may have up to eight columns,
-  counting the outcome, and no weights, slopes, retained effects, cache or mobility
+  counting the outcome, and no weights, slopes, cache or mobility
   profile. The probe of the joint factor must have found the factor too large for its
   budget with many iterations still ahead, and the runs must average at least eight
   periods. To check the last condition the tier counts the changes of group: one pass
@@ -510,8 +513,8 @@ Main options:
   reduced-system tier for the fits of this regressor, as Stata's
   `reducedpcgsplit()`. It needs a `reghdfe-comparable` CPU fit where the confirmed
   Chat stopping rule applies, with three absorbed effects, leaving one transposed
-  effect and one of 2 to 64 levels after elimination; no weights, slopes or
-  retained effects. The split is subject to a cost and memory check, and with the
+  effect and one of 2 to 64 levels after elimination; no weights or
+  slopes. The split is subject to a cost and memory check, and with the
   joint factor enabled only a definitive refusal without a factor lets it take over.
   It applies to the Jacobi search direction; residual replacement, stopping and the
   certificate use the original operator. Asking for it keeps the runs of
@@ -621,9 +624,14 @@ Arguments:
   parameter.
 - `group`: group-level outcome identifier.
 - `individual`: individual identifier for group/individual fixed effects.
+  Requires `group`.
 - `aggregation`: `mean`, `avg`, `average`, or `sum`.
 - `slopes`: heterogeneous absorbed slopes. Each entry can be
-  `{"fe_index": j, "values": z, "include_intercept": True}`.
+  `{"fe_index": j, "values": z, "include_intercept": True}`. A second slope
+  on the same identifiers is a separate entry of `fes` with
+  `"include_intercept": False, "shares_intercept": True`: its intercept is the
+  one of the first entry, and the degrees of freedom count it once whatever
+  the order of the slope variables.
 - `fweights`: set `True` to read `weights` as positive-integer frequency
   weights (literal row replication) instead of analytic weights. The flag
   applies to that call only.
@@ -652,7 +660,8 @@ raises rather than propagating into the results:
   categories**, so factorized columns containing missing values are
   rejected. Previously a `-1` fixed effect was silently dropped and a `-1`
   cluster silently became an extra cluster, which changed the standard
-  errors without any warning.
+  errors without any warning. Unsigned 64-bit identifiers are accepted in
+  their full range.
 - `weights` must be finite and non-negative; with `fweights=True` they must
   additionally be positive integers representable as `int64`. Note that a
   weight of exactly `0` is accepted and drops the row from the fit without
@@ -697,7 +706,8 @@ reg.fit(
     clusters=[worker_id, firm_id],
     slopes=[
         {"fe_index": 2, "values": firm_seniority, "include_intercept": True},
-        {"fe_index": 3, "values": firm_seniority_sq, "include_intercept": False},
+        {"fe_index": 3, "values": firm_seniority_sq, "include_intercept": False,
+         "shares_intercept": True},
     ],
 )
 ```
@@ -723,8 +733,9 @@ checks the per-fit environment switches `XHDFE_EXPERIMENT_SLOPE_DIRECT=1`,
 `XHDFE_EXPERIMENT_SLOPE_NETWORK=1`, then `XHDFE_EXPERIMENT_SLOPE_SCHUR=1`, and
 otherwise leaves the solver off.
 
-`"auto"` applies on the CPU to three effects and one slope with its intercept,
-with the same conditions. The standard absorber starts, and the fit makes at
+`"auto"` applies on the CPU to three effects and one slope with its intercept
+or, since 2.44.0, two slopes on the same identifiers, with the same conditions.
+The standard absorber starts, and the fit makes at
 most one `"schur"` attempt when a trigger read between its iterations predicts
 a long run: every 12 iterations it reads the update error over the tolerance,
 and with three falling readings above 1 it predicts the remaining iterations
@@ -734,8 +745,9 @@ and at least 16 iterations remain (with two flat intervals there is no
 prediction, and the remaining budget alone decides). An accepted attempt is
 published as `"schur"` would publish it, with `num_iterations_` the solver's
 iterations and the absorber's earlier iterations in
-`slope_solver_discarded_iters_`; a declined one, including a decline for
-memory (`memory`) or for any other error of the solver (`network_error`),
+`slope_solver_discarded_iters_`; a declined one, including a decline for a
+slope absorbed without its intercept that is nearly constant within a level
+(`nearly_constant_slope`), for memory (`memory`) or for any other error of the solver (`network_error`),
 leaves the absorber's iterates, stopping rule and `max_iter` budget as they
 were. The decision reads no
 environment variable, timing or machine load. `slope_solver_tried_` and
@@ -763,7 +775,8 @@ parallel assembly even when a later step declined. Set
 ## Group and individual fixed effects
 
 `group` without `individual` collapses data by group and estimates on the
-collapsed sample.
+collapsed sample. Absorbed slopes are refused with `group`. With `iweights`,
+`nobs_full_` counts every row of a group instead of one; `nobs_` is right.
 
 `group` with `individual` uses the group/individual absorber. In `reg.fit()`,
 include the individual identifier in `fes`. In `feols()`, `group` and
@@ -782,13 +795,122 @@ Explicit `gauss-seidel` and
 `symmetric-gauss-seidel` remain available; `jacobi`, `schwarz`, `mlsmr`, and
 `auto-mlsmr` are unsupported for combined group/individual fits.
 
+## MLSMR retry
+
+In `reghdfe-comparable`, a CPU sweep chosen by `absorption_method="auto"` can
+pass the precision certificate with a verified `abs_residual_rel_` above
+`1e-11`, or below it after more than 200 iterations, when the residual says
+little about the error. In a weighted fit the residual is also computed with
+each level counted by its number of observations instead of its weight, and the
+larger of the two values decides: a few weights far above the others would hide
+the error of the remaining levels. MLSMR then solves the original data again,
+and its result is published if it converges and passes the same certificate;
+otherwise the sweep's result stands. When the sweep's own progress predicts a final
+residual above that level, MLSMR starts before the sweep ends. In a weighted fit
+the sweep goes on until the residual is at most 1e-11, instead of giving way to
+MLSMR, when that is expected to take less work. When the largest weight in the
+sample is more than 65,536 times the smallest, a fit that the reduced-system tier
+below does not serve makes no sweep: MLSMR solves the data from the start, to a
+residual of 1e-14. `auto_routing_retry_status_` reports which of these happened: 0 ineligible, 1 sweep kept, 2 retry used,
+3 retry failed, 4 sweep left early and retry used. Since 2.44.0 the retry serves
+fits with instruments, fits with `groupvar`, any number of fixed effects with or
+without weights, and every `tol` of at most `1e-8`. Earlier versions published
+the sweep for several of them, and on weakly connected data their coefficients
+could be more than `1e-8`, or their standard errors more than `1e-7` in relative
+terms, away from those of the same fit at `tol=1e-12`. A fit with `groupvar` now
+takes the same route as without it, and one with `group` but not `individual`
+that of the regression on one observation per group. Fits with heterogeneous
+slopes or `individual` keep their own routes.
+
+On CUDA, since 2.44.0, the sweeps of the same fits end by the same rule, with
+a solver on the device instead of MLSMR: it solves the original data again when the
+residual is above `1e-11`, after more than 200 iterations, or when the weights are
+more than 65,536 times apart, within what is left of `max_iter`. With weights more
+than 4 times apart the rule holds at every `tol`. In a weighted fit with two to
+five fixed effects and no cache or mobility profile that solver is the
+reduced-system tier, with its products on the device; in the other fits, and when
+the tier declines, it is LSMR. A solve that passes
+200 iterations stops there. If LSMR fails, the sweep runs to its own end and stands.
+Unweighted fits with three effects keep the LSMR completion that they already had.
+Earlier versions published the sweep, and with five or more effects, weights, saved
+effects or instruments some coefficients were up to `7e-7`, and some standard errors
+up to `9e-6` in relative terms, away from those of the CPU. With `retain_fes=True`,
+the same solver also gives the effects of the fits that it solves.
+
+Weights more than `1e9` times others in the same levels can leave a CPU fit less
+exact. In tests on small panels `absorption_method="auto"` kept a relative error
+of at most `1e-7` in the standard errors up to `1e9`; at `1e10`, one panel in ten
+of the hardest designs was off by up to `3e-6`, and at `1e12` up to half of them
+were, one by 3 per cent. A sweep requested by name in `absorption_method` can be
+wrong from `1e6` on, by a tenth of a standard error at `1e9`.
+
+Each of the environment variables `XHDFE_COMPARABLE_FULL_SCOPE`,
+`XHDFE_REDUCED_PCG_WEIGHTS` (weighted fits in the reduced-system tier),
+`XHDFE_REDUCED_PCG_NARROW` (the memory and the work the tier may spend on a fit
+with one or two regressors), `XHDFE_WEIGHTED_SWEEP_FINISH`, `XHDFE_SLOW_SWEEP_RETRY`,
+`XHDFE_CUDA_FINISH` (the end of the sweeps on CUDA),
+`XHDFE_SAVEFE_PROJECTION_FIRST` and `XHDFE_REDUCED_PCG_JOINT_NULL`, set to `0`
+before the first fit of the process, brings back one step of the automatic
+route as it was before 2.44.0 (diagnostic). With `XHDFE_COMPARABLE_FULL_SCOPE`,
+`XHDFE_SLOW_SWEEP_RETRY` or `XHDFE_CUDA_FINISH` at `0` some fits are less accurate; with
+`XHDFE_REDUCED_PCG_NARROW` at `0` some take longer. `XHDFE_FUSED_PASSES` and
+`XHDFE_REDUCED_PCG_JOINT_BLOCKS` at `0` restore the earlier passes over the rows after
+the absorption and the earlier assembly of the joint factor: they change only the time
+and, at most, the last digits of the results.
+
+### CPU passes after absorption
+
+These four diagnostic switches default to `1` for eligible
+`reghdfe-comparable` fits. In Python, set a switch to `0` before the
+first fit of a fresh process to restore the earlier operation. In Stata
+use the corresponding lower-case name without `XHDFE_` in `optsettings()`.
+Stata ignores process values for all four switches, even in compatibility mode.
+
+- `XHDFE_FIT_STATS_BESIDE` allows each sum of squares to run in full on
+  one thread while other threads form cross-products. This needs compatible
+  floating-point controls, several threads and the default serial sums.
+- `XHDFE_GRAM_REUSE_NARROW` lets OLS reuse unweighted cross-products in
+  one-way clustered fits with explicit threads and up to eight regressors
+  before the rank check. With automatic threads and at least 4,194,304
+  retained rows, the limit is 64 before that check for one cluster, or
+  nine to 64 after it without clustering. The fit needs the fixed
+  collinearity pass, no explicit constant column and compatible thread teams.
+- `XHDFE_CLUSTER_FIXED_SUM` specialises the final sum in the fused cluster
+  pass for unweighted fits with one ordered cluster variable and one to
+  eight retained regressors. It keeps the cluster order and requires a
+  build with fused multiply-add instructions.
+  Stata also uses `cluster_fixed_sum(on)` for the final sum alone with nine
+  to 16 retained regressors in unweighted Comparable fits with one cluster
+  variable. This extension requires CPU dispatch and execution on the native
+  Linux x86-64 Stata build with GCC 11.5.0, OpenMP, Eigen AVX-512 and fused multiply-add
+  instructions. Dense tables follow identifier order and skip absent groups.
+  Sparse tables follow first appearance. The Python switch covers only the
+  original one-to-eight range.
+- `XHDFE_RESIDUALS_MOVE` transfers the OLS residual vector after inference
+  in ordinary unweighted fixed-effect fits. The original copy must be
+  serial or use the full team already observed. Saved effects, mobility
+  groups, instruments, heterogeneous slopes and active caches retain the copy.
+
+The first three paths require Linux x86-64, GCC and OpenMP. The residual
+transfer is available on Linux. A profile records actual use of each
+operation. The sums of squares count as concurrent only when the work overlaps.
+
+### Stata input and sample settings
+
+The settings `parallel_read_dynamic`, `wide_id_code_in_read`, `fe_read_facts`,
+`cluster_view`, `singleton_counts_fused`, `singleton_waves_team`,
+`retained_fe_codes`, `filter_runs` and `cuda_warmup` apply only in the Stata plugin.
+Use `optsettings()` or the Stata global `XHDFE_OPTSETTINGS`. Python has no
+corresponding arguments. The matching `XHDFE_` environment variables do
+not select these optimisations in Python, although they may affect cache keys.
+
 ## Reduced-system tier
 
 The reduced-system tier is on by default. Before the route chosen by
 `absorption_method="auto"` runs, an ordinary fit with
-`tolerance_mode="reghdfe-comparable"`, `convergence="auto"`, two to five fixed
+`tolerance_mode="reghdfe-comparable"`, `convergence="auto"`, two or more fixed
 effects and no CUDA or Metal request (`XHDFE_GPU_BACKEND`), and without
-weights, instruments, slopes, `retain_fes=True`, `groupvar`, `group` or the
+slopes, `individual` or the
 writing of a mobility profile, eliminates exactly the fixed effect with the
 most levels and solves for the others by preconditioned conjugate gradients on
 the CPU, with the fit's threads, in at most `min(max_iter, 1500)` iterations.
@@ -805,8 +927,42 @@ published fit reports `absorption_method_used` equal to
 in Stata and R), `reduced_pcg_status_ == 1` and the tier's iterations in
 `num_iterations_` (plus those of a normal-equation correction, should one
 follow); the CPU Auto retry does not run. The method is reported, never
-requested. The design follows fereg 0.6.0 (Schmieder 2026); see
-"Acknowledgements and references" below.
+requested. With `retain_fes=True` the tier runs before any effect-capturing sweep
+and supplies the effects. Before 2.44.0 it ran only after a certified sweep
+stopped above the floor of the mode, and excluded fits with weights, instruments,
+`groupvar`, `group` or more than five fixed effects. The design follows fereg
+0.6.0 (Schmieder 2026); see "Acknowledgements and references" below.
+
+On Linux x86-64 builds with GCC and OpenMP, the CPU tier can form the
+right-hand sides in groups of columns, preserving the summation order.
+The number of groups depends on the columns, row partitions and threads.
+A single group requires a build with AVX-512. This optimisation applies
+automatically to eligible unweighted Auto fits in `reghdfe-comparable`
+mode with two to four fixed effects. Saved effects, active caches, mobility
+profiles, `reduced_pcg_runs=False`, incompatible floating-point controls
+and CUDA retain the earlier calculation. Only Stata offers the switch
+`reduced_pcg_rhs_groups`. Python ignores `XHDFE_REDUCED_PCG_RHS_GROUPS`.
+With `XHDFE_PROFILE_CPU=1` or `XHDFE_REDUCED_PCG_TRACE=2`, the event
+`rhs_groups` describes each block attempted. Check the final fit status
+to distinguish an accepted solve from a discarded attempt.
+
+The Stata settings `reduced_pcg_full_diagonal`, `certificate_compact` and
+`singleton_rank` apply only to the native Stata plugin. Python ignores
+`XHDFE_REDUCED_PCG_FULL_DIAGONAL`, `XHDFE_CERTIFICATE_COMPACT` and
+`XHDFE_SINGLETON_RANK`.
+
+Only Stata offers the SSOR assembly setting `reduced_pcg_ssor_setup`.
+In eligible Stata CPU fits it also groups consecutive levels when building
+the unweighted SSOR block for one short effect with 2 to 64 levels.
+Python ignores `XHDFE_REDUCED_PCG_SSOR_SETUP` and retains integer colours
+and the original block calculation.
+
+In a weighted fit a column stops only when its moments, on the scale of the
+weights, meet the tolerance too, and the `1e-11` also applies to the residual with
+each level counted by its observations. The attempt declines with reason
+`weights` when the largest weight is more than about `1e24` times the smallest, or
+when the eliminated effect leaves less than about `1e-12` of the weight of some
+level of the others.
 
 Otherwise the attempt declines: `reduced_pcg_status_ == 2`,
 `reduced_pcg_reason_` names the reason (for example `stall`, `ceiling`,
@@ -816,8 +972,11 @@ discarded and the route runs from the original data with its own `max_iter`
 budget, so the estimates, `num_iterations_`, `absorption_method_used` and the
 thread diagnostics are those of the route, as with the tier off. The attempt
 declines with reason `memory` when its working-memory estimate exceeds the
-larger of 1 GiB and 16 bytes per observation for each of the outcome, the
-regressors and the fixed effects, or when an allocation fails.
+larger of 1 GiB and 16 bytes per observation for each column and each fixed
+effect, or when an allocation fails. The columns are the outcome, the
+regressors and the weight; fewer than eight count as eight. Up to three effects
+count one by one; from four on, each pair counts. Weights double the count of
+effects, which stops at 24.
 
 A fit outside the conditions above, or whose solver a matching mobility
 profile forces, reports `reduced_pcg_status_ == 0` and the condition in
@@ -888,18 +1047,19 @@ factor in a few hundredths of a second), the tier runs as without the factor,
 bit for bit. The result stays within the precision contract either way; the
 certificate and the acceptance trigger of the tier are unchanged, and a failure
 of the factor repeats the tier without it. The constructor argument
-`reduced_pcg_joint` sets it for the fits of one regressor: `True` on, `False`
-off, `None` (default) the process value, the environment variable
-`XHDFE_REDUCED_PCG_JOINT` (`0` off, `1` on; read once per process), and
-otherwise on (since 2.37.0). It acts only where the CPU tier takes the fit
-(`reghdfe-comparable` mode, unweighted, no slopes, two to five absorbed
-effects); it is ignored on CUDA and in `xhdfe-fast`. The idea of a joint factor
+`reduced_pcg_joint` takes precedence over the environment. With `None`
+(default), Python reads `XHDFE_REDUCED_PCG_JOINT` once per process.
+`0` disables the factor, `1` enables it and the built-in default is on.
+On the CPU the factor has been enabled by default since 2.37.0. It applies
+in the CPU tier with `reghdfe-comparable`, two or more absorbed effects
+and no slopes. Weighted fits have been eligible since 2.44.0. The idea of a joint factor
 decided by an early probe, the probe's iterations and its hard budgets follow
 Leo Liu's [fixreg](https://github.com/leoliu0/fixreg), then named `fereg`.
 
 The tier has a CUDA variant, on by default since 2.37.0 and the one
 exception to the condition of no CUDA request above. A fit that runs on CUDA
-(`XHDFE_GPU_BACKEND=cuda`), meets the other conditions, requests the variant
+(`XHDFE_GPU_BACKEND=cuda`), meets the other conditions, has at most five fixed
+effects, no weights, no instruments and no `groupvar`, requests the variant
 and uses no mobility profile, absorption cache or FE-structure cache attempts
 the tier with the products of the reduced system computed on the GPU; the
 recurrence, the stopping rule, the acceptance trigger and the certificate are
@@ -935,6 +1095,48 @@ on the CPU, are unchanged. The formula
 interface passes the argument through
 (`xhdfe.feols(..., reduced_pcg_cuda=True)`).
 
+### Joint factor after a CUDA stall in Python
+
+The CUDA-enabled Python extension can retry a stalled reduced-system solve
+with a joint preconditioner. This uses the existing `reduced_pcg_joint`
+argument. Set `reduced_pcg_joint=False` to restore the earlier CUDA route.
+An explicit `True` enables the retry even with `XHDFE_REDUCED_PCG_JOINT=0`.
+The controller checks eligibility for each fit.
+
+The fit must enter the CUDA tier with `absorption_method="auto"`,
+`convergence="auto"`, `tolerance_mode="reghdfe-comparable"` and the
+confirmed residual stopping rule described above. It needs two to four
+absorbed effects and at least one regressor. Weights, instruments, groups,
+heterogeneous slopes, retained effects, mobility profiles and absorption
+or FE-structure caches exclude the retry.
+
+The first attempt uses diagonal preconditioning. Only a stall can trigger
+one retry from the original data. The CPU builds and applies the joint
+factor while the GPU computes the reduced operator products. The fit
+continues on CUDA. Acceptance requires convergence, the precision
+certificate and `abs_residual_rel_ <= 1e-11`. If the retry declines, the
+usual solver sequence resumes from the original stall.
+
+Each attempt has the original iteration limit. `num_iterations_` reports
+the accepted solve and any subsequent normal-equation correction. The
+elapsed time includes the work of earlier attempts, even when
+`reduced_pcg_discarded_iterations_` is zero.
+
+For Python diagnostics, set `XHDFE_REDUCED_PCG_TRACE=1` before the first
+fit. To confirm that the published result used the joint factor, check
+the following in the same fit.
+
+- `event=stall_retry` follows the diagonal attempt.
+- The retry records `event=cpu_joint decision=accepted` with
+  `selection=automatic`, positive `builds` and positive `applications`.
+  Its `event=operator` records positive `calls` and `device_payload`.
+- The trace ends the tier with `event=final status=accepted` and
+  `backend=cuda`. The returned fit has `absorption_method_used` equal to
+  `xhdfe.AbsorptionMethod.reduced_pcg`, `reduced_pcg_status_ == 1`,
+  `gpu_used_ == 1`, `gpu_status_code_ == 1` and `cuda_tail_ == "none"`.
+  Check `converged_`, `precision_certified_` and `abs_residual_rel_`
+  on that result.
+
 For comparison with the former stopping criterion, set
 `XHDFE_REDUCED_PCG_CHAT_STOP=0` before starting Python. This process switch
 restores that criterion; it does not switch the tier off or change its
@@ -959,8 +1161,9 @@ tolerances below `1.25e-12` retain the former criterion with either setting.
 - With `retain_fes=True` in Comparable mode, a fit can publish a
   separate certified within projection and recover its effects afterwards.
   The outcome reconstruction is then limited by the accuracy of FE recovery.
-  Explicit-method, IV, heterogeneous-slope and grouped routes can publish
-  the effect-capturing sweep, whose accuracy is design-dependent.
+  Explicit-method, heterogeneous-slope and `individual` routes, and IV with a
+  GPU request, can publish the effect-capturing sweep, whose accuracy is
+  design-dependent.
 - On CUDA, `residuals_` has the accuracy of the CUDA fit (for example 8.4e-4
   relative for `xhdfe-fast` and 1.3e-6 for `reghdfe-comparable` on a
   path-like two-FE public fixture).
@@ -980,6 +1183,18 @@ tolerances below `1.25e-12` retain the former criterion with either setting.
   (`slope_accuracy_retry_stages_` counts them); the default
   `convergence="auto"` checks the slope block. `xhdfe-fast` keeps its
   aggregate certificate without the Comparable block continuation.
+- On CUDA, a first solve with heterogeneous slopes that takes more than 200
+  iterations converges slowly, and can meet every residual target with relative
+  errors above 1e-7 in the clustered standard errors. An automatic, unweighted
+  `reghdfe-comparable` fit with regressors, `tol` above 1e-10 and no retained
+  effects then runs one refinement stage all the same, the first of the sequence,
+  at an internal tolerance a hundred times below `tol`. The 200 include the work
+  that `num_iterations_` leaves out: the few finishing sweeps and, when the
+  conjugate-gradient stage ends the solve, the accelerated sweeps before it. The
+  first solve is published only if the refinement does not converge within the
+  budget, misses its checks or runs out of memory.
+  `XHDFE_CUDA_SLOPE_SLOW_REFINE=0`, set before the first fit of the process,
+  publishes the first solve at once, as earlier versions did (diagnostic).
 - `aggregation="sum"` without an ordinary absorbed fixed effect: the
   constant is in the span of the membership columns only for a uniform team
   size or through a data-dependent combination of individual columns, which
@@ -1023,6 +1238,24 @@ reg = xhdfe.HdfeRegressor(retain_fes=True)
 reg.fit(y, X, fes=[firm_id, year_id])
 effects = reg.fe_effects_
 ```
+
+Effects captured during absorption are accepted when one more sweep would move
+none of them by more than `fe_tolerance`; otherwise a recovery completes them.
+Since 2.44.0, a `reghdfe-comparable` fit with `absorption_method="auto"` goes first
+to the reduced-system tier when it meets the tier's conditions on the CPU, or those
+of the tier's CUDA variant on CUDA. A fit that
+the tier accepts has the coefficients, covariance and residuals of the fit with
+`retain_fes=False`. The effects are those that formed its residuals, so
+`y = Xb + effects + residuals` holds to rounding, or to about `fe_tolerance` when
+recovery sweeps had to complete them. In the other fits, the projection of the fit
+without retained effects replaces an effect-capturing sweep that stops above the
+floor of the mode (`1e-11` at the default tolerance) or needs more than 200
+iterations, and the sweep stops as soon as it is predicted to end that way;
+`num_iterations_` then counts both solves, and can exceed `max_iter`. On the CPU,
+MLSMR completes the effects of a sweep that stopped early or needed more than 200
+iterations, those of fits with instruments, and those that 200 recovery sweeps
+leave short of `fe_tolerance`. The identity then holds to about `1e-10` of the
+range of `y`.
 
 Recovery diagnostics:
 
@@ -1212,8 +1445,8 @@ the certificate and still lie outside the comparable contract against
 4.5e-7 and standard errors up to 2.8e-5 relative). The dimensions are counted
 as `fit` receives them, before redundant ones are removed: `fes=[a, a]` is two.
 A weighted fit with `group` and without `individual` is the collapsed weighted
-fit and is routed too; its CPU fit runs, as before, without the routing retry
-and without the saved-effects projection (the `group` entry turns both off).
+fit and is routed too; since 2.44.0 its CPU fit is that of the regression on one
+observation per group, with the routing retry and the saved-effects projection.
 With `individual` a fit keeps the GPU route and was not measured against the
 contract on CUDA; `xhdfe-fast`, unweighted fits and fits with one absorbed
 effect keep the GPU route. A routed fit takes the time of
@@ -1358,7 +1591,8 @@ Correia) and builds on the work of other researchers:
   levels and Jacobi-preconditioned conjugate gradients on the remaining
   system, for two to five fixed effects, with up to eight columns per pass, a
   limit of 1,500 iterations for that stage and a stall test of the same form
-  (the residual must halve within each window of iterations). As that paper
+  (the residual must halve within each window of iterations). Since 2.44.0 xhdfe
+  also applies it on the CPU to more than five fixed effects. As that paper
   notes, the elimination is the block reduction of Somaini and Wolak (2016),
   and iterative solutions have precedents in Abowd, Creecy and Kramarz (2002)
   and in Mittag (2019). `xhdfe` does not implement what Schmieder (2026)

@@ -1,4 +1,5 @@
-* A failed GPU primary and its repair share the requested iteration budget.
+* A failed GPU primary and its repair share the requested iteration budget. The reduced tier, on by default on the
+* device since 2.37.0, would solve the fit before the repair: reducedpcgcuda(off) keeps the route under test.
 version 18
 clear all
 set more off
@@ -12,7 +13,7 @@ do "`oracle'"
 
 quietly xhdfe y x1 x2 x3 x4, absorb(worker firm year) vce(cluster worker) ///
     tolerance(1e-8) tolerancemode(reghdfe-comparable) maxiter(1000) ///
-    absorptionmethod(auto) absorptioncachemode(off) numthreads(1) gpubackend(cuda)
+    absorptionmethod(auto) absorptioncachemode(off) numthreads(1) gpubackend(cuda) reducedpcgcuda(off)
 assert e(converged) == 1
 assert e(gpu_used) == 1
 assert "`e(gpu_backend)'" == "cuda"
@@ -29,7 +30,7 @@ display "CUDA_WARM_BUDGET_TAIL `e(cuda_tail)'"
 
 capture noisily xhdfe y x1 x2 x3 x4, absorb(worker firm year) vce(cluster worker) ///
     tolerance(1e-8) tolerancemode(reghdfe-comparable) maxiter(150) ///
-    absorptionmethod(auto) absorptioncachemode(off) numthreads(1) gpubackend(cuda)
+    absorptionmethod(auto) absorptioncachemode(off) numthreads(1) gpubackend(cuda) reducedpcgcuda(off)
 local failure = _rc
 assert `failure' != 0
 assert "`e(cmd)'" == ""

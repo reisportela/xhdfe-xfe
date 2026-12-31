@@ -18,6 +18,12 @@ Decline run_group_joint_dispatch(int lanes, const Problem& p, const Config& cfg,
         case 1: return run_group_joint<1>(p, cfg, g, team, work, col0, width, rep);
         case 2: return run_group_joint<2>(p, cfg, g, team, work, col0, width, rep);
         case 4: return run_group_joint<4>(p, cfg, g, team, work, col0, width, rep);
+#if RPCG_FIXED_LOOPS
+        case 3: return run_group_joint<3>(p, cfg, g, team, work, col0, width, rep);
+        case 5: return run_group_joint<5>(p, cfg, g, team, work, col0, width, rep);
+        case 6: return run_group_joint<6>(p, cfg, g, team, work, col0, width, rep);
+        case 7: return run_group_joint<7>(p, cfg, g, team, work, col0, width, rep);
+#endif
         default: return run_group_joint<8>(p, cfg, g, team, work, col0, width, rep);
     }
 }

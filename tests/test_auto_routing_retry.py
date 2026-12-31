@@ -319,9 +319,15 @@ def parent(args) -> int:
                 "XHDFE_ABSORPTION_CACHE": str(early_cache_path),
                 "XHDFE_ABSORPTION_CACHE_MODE": "read",
             })
+        # The scope of 23dec2026 (tests/comparable_full_scope_contract.py), and the
+        # former one with its switch at 0.
+        former_scope = {"XHDFE_COMPARABLE_FULL_SCOPE": "0"}
         custom, _ = run_child(
             script, root, "custom", args.module, args.module_sha256,
             tolerance=1e-10)
+        custom_former, _ = run_child(
+            script, root, "custom_former", args.module, args.module_sha256,
+            tolerance=1e-10, environment=former_scope)
         fast, _ = run_child(
             script, root, "fast", args.module, args.module_sha256,
             tolerance_mode="xhdfe-fast")
@@ -331,6 +337,8 @@ def parent(args) -> int:
         retained, _ = run_child(
             script, root, "retained", args.module, args.module_sha256,
             retain_fes=True)
+        run_child(script, root, "retained_former", args.module, args.module_sha256,
+                  retain_fes=True, environment={"XHDFE_SAVEFE_PROJECTION_FIRST": "0"})
         actual_mlsmr, _ = run_child(
             script, root, "actual_mlsmr", args.module, args.module_sha256,
             environment={
@@ -342,11 +350,20 @@ def parent(args) -> int:
         five_fe, _ = run_child(
             script, root, "five_fe", args.module, args.module_sha256,
             fe_count=5)
+        five_fe_former, _ = run_child(
+            script, root, "five_fe_former", args.module, args.module_sha256,
+            fe_count=5, environment=former_scope)
         huge_four_fe, _ = run_child(
             script, root, "huge_four_fe", args.module, args.module_sha256,
             dataset="synthetic_huge4", fe_count=4)
+        huge_four_fe_former, _ = run_child(
+            script, root, "huge_four_fe_former", args.module, args.module_sha256,
+            dataset="synthetic_huge4", fe_count=4, environment=former_scope)
         iv_fit, _ = run_child(
             script, root, "iv", args.module, args.module_sha256, iv=True)
+        iv_former, _ = run_child(
+            script, root, "iv_former", args.module, args.module_sha256, iv=True,
+            environment=former_scope)
         one_thread, _ = run_child(
             script, root, "one_thread", args.module, args.module_sha256,
             threads=1)
@@ -395,7 +412,19 @@ def parent(args) -> int:
         assert same_arrays(failed_arrays, disabled_arrays)
         assert below["policy"] and below["eligible"] and not below["fired"]
         assert below["status"] == 1 and below["abs_residual_rel"] <= 1e-11
-        for excluded in (custom, fast, weighted):
+        assert not fast["eligible"] and not fast["fired"]
+        # Tolerances up to 1e-8, weights (since 2.31.0 with up to three effects),
+        # five effects, four above 2 M rows and instruments: a certified sweep is
+        # kept at or below the trigger and replaced above it. A primary that is
+        # already MLSMR (custom and weighted on this dataset) has no retry.
+        for included in (custom, weighted, five_fe, huge_four_fe, iv_fit):
+            assert included["policy"]
+            assert included["eligible"] == (included["primary_method"] != 6)
+            assert included["fired"] == (included["eligible"] and included["primary_rel"] > 1e-11)
+            assert included["abs_residual_rel"] <= 1e-11
+        assert five_fe["fired"] and iv_fit["fired"] and huge_four_fe["eligible"]
+        for excluded in (custom_former, five_fe_former, huge_four_fe_former, iv_former):
+            assert excluded["policy"]
             assert not excluded["eligible"] and not excluded["fired"]
         # retain_fes keeps the alpha-capturing Gauss-Seidel path, which stops
         # on credit2 at a relative residual above the comparable tolerance
@@ -409,15 +438,13 @@ def parent(args) -> int:
         assert retained["eligible"] and retained["fired"]
         for scenario in (fired, explicit, disabled, old, failed, below, custom, fast,
                          weighted, actual_mlsmr, five_fe, huge_four_fe, iv_fit,
+                         custom_former, five_fe_former, huge_four_fe_former, iv_former,
                          one_thread, one_thread_explicit, cache_write, cache_read,
                          generation_miss):
             assert scenario.get("returned", True), scenario.get("error", "")
         assert actual_mlsmr["method"] == 6
         assert actual_mlsmr["primary_method"] == 6
         assert not actual_mlsmr["eligible"] and not actual_mlsmr["fired"]
-        for excluded in (five_fe, huge_four_fe, iv_fit):
-            assert excluded["policy"]
-            assert not excluded["eligible"] and not excluded["fired"]
         assert one_thread["precision"] and one_thread["eligible"]
         assert one_thread["fired"] and one_thread["status"] == 2
         assert same_arrays(np.load(root / "one_thread.npz"),
@@ -530,6 +557,10 @@ def parent(args) -> int:
                 ("stays", {"dataset": "synthetic-uniform-hard"}, stays_arrays, True),
                 ("handoff", {"dataset": "patents", "environment": handoff_cap},
                  handoff_arrays, True),
+                # Since 2.44.0 (instruments no longer keep a CPU fit out of the tier).
+                ("iv", {"iv": True}, np.load(root / "iv.npz"), True),
+                # Nor do saved effects, and the fit has the bits of the one without them.
+                ("retained", {"retain_fes": True}, fired_arrays, True),
             )
             tier_fired = None
             for label, kwargs, reference, policy in published:
@@ -544,11 +575,14 @@ def parent(args) -> int:
                 assert within_contract(arrays, reference, exact_fit=label == "huge_four_fe"), label
                 if label == "fired":
                     tier_fired = arrays
+                if label == "retained":
+                    assert same_arrays(arrays, tier_fired)
                 tier_published += 1
             # Declined by the tier: the retry route runs from the original data.
             tier_gate, tier_gate_arrays = run_child(
                 script, root, "tier_gate", args.module, args.module_sha256,
-                dataset="github", tier=True)
+                dataset="github", tier=True,
+                environment={"XHDFE_REDUCED_PCG_JOINT": "0"})  # the joint factor solves it
             assert tier_gate["tier_status"] == 2 and tier_gate["status"] == 4, tier_gate
             assert tier_gate["method"] == 6 and same_arrays(tier_gate_arrays, gate_arrays)
             tier_identities += 1
@@ -556,15 +590,17 @@ def parent(args) -> int:
             ineligible = (
                 ("explicit", {"method": "mlsmr"}, "method"),
                 ("fast", {"tolerance_mode": "xhdfe-fast"}, "tolerance_mode"),
-                ("weighted", {"weights": True}, "weights"),
-                ("retained", {"retain_fes": True}, "savefe"),
-                ("iv_fit", {"iv": True}, "iv"),
+                # By default the tier takes weights since 24dec2026 (reduced_pcg_weights_contract.py).
+                ("weighted", {"weights": True, "environment": {"XHDFE_REDUCED_PCG_WEIGHTS": "0"}}, "weights"),
+                ("retained_former", {"retain_fes": True, "environment": {
+                    "XHDFE_SAVEFE_PROJECTION_FIRST": "0"}}, "savefe"),
+                ("iv_former", {"iv": True, "environment": former_scope}, "iv"),
             )
             for label, kwargs, reason in ineligible:
                 record, arrays = run_child(
                     script, root, f"tier_{label}", args.module, args.module_sha256,
                     tier=True, **kwargs)
-                reference = np.load(root / f"{label if label != 'iv_fit' else 'iv'}.npz")
+                reference = np.load(root / f"{label}.npz")
                 assert record["tier_status"] == 0 and record["tier_reason"] == reason, (label, record)
                 assert same_arrays(arrays, reference), label
                 tier_identities += 1
@@ -591,8 +627,8 @@ def parent(args) -> int:
 
     print(
         "AUTO_ROUTING_RETRY_PASS fired_bitidentical=1 kill_switch_old_identity=1 "
-        "failure_primary_identity=1 below_trigger=1 exclusions=4 "
-        "actual_mlsmr_no_retry=1 promotion_band_exclusions=2 iv_excluded=1 "
+        "failure_primary_identity=1 below_trigger=1 fast_excluded=1 full_scope=5 "
+        "former_scope_exclusions=4 actual_mlsmr_no_retry=1 "
         "cache_roundtrip=1 old_generation_miss=1 one_thread_bitidentical=1 "
         "early_taken_bitidentical=1 early_failsafe_identity=1 early_not_taken=2 "
         f"early_handoff=1 early_handoff_today_mlsmr={int(handoff_off['method'] == 6)} "

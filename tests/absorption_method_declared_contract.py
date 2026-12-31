@@ -36,6 +36,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
+
 KRYLOV = {"XHDFE_USE_KRYLOV": "1"}
 # The automatic Schwarz/Jacobi-PCG gate (fe_absorption.cpp, absorb_fixed_effects_v6) on small data:
 # the default auto-MLSMR selector, which otherwise consumes from_auto for up to three effects, off;
@@ -171,7 +174,7 @@ def run(script, module, arm, extra):
     env.update(XHDFE_GPU_BACKEND="cpu", XHDFE_MOBILITY_MODE="off", XHDFE_ABSORPTION_CACHE_MODE="off",
                XHDFE_FE_STRUCTURE_MODE="off", XHDFE_AUTO_TEAM_COORDINATION="0", XHDFE_DEBUG_SOLVER="1",
                OMP_WAIT_POLICY="passive")
-    env.update(extra)
+    env.update({**LATER, **extra})
     done = subprocess.run([sys.executable, "-B", "-I", str(script), "--child", str(module), "--arm", arm],
                           env=env, capture_output=True, text=True)
     lines = [l for l in done.stdout.splitlines() if l.startswith("RESULT ")]

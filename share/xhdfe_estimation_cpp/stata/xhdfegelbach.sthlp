@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.7.0  17dec2026}{...}
+{* *! version 1.7.3  31dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xhdfeakm" "help xhdfeakm"}{...}
 {vieweralsosee "xhdfegelbachbootstrap" "help xhdfegelbachbootstrap"}{...}
@@ -12,8 +12,8 @@
 {p2colreset}{...}
 
 {pstd}
-{bf:Version 1.7.0 (17dec2026), distributed with shared package}
-{bf:2.43.0.20261217.} The shared package includes common HDFE, selectable connectivity
+{bf:Version 1.7.3 (31dec2026), distributed with shared package}
+{bf:2.47.0.20261231.} The shared package includes common HDFE, selectable connectivity
 diagnostics, retained-sample provenance, conservative inference gates, and the
 bootstrap/table/waterfall companion commands.{p_end}
 
@@ -188,17 +188,23 @@ is decomposed. {bf:Required}.
 {phang}{cmd:aweight} and {cmd:fweight} apply the same strictly positive weight
 to the base, full and auxiliary projections. Frequency weights must be positive
 integers; their sum defines {cmd:r(n_obs_effective)}. Probability, importance
-and survey weights are not implemented by this command.{p_end}
+and survey weights are not implemented by this command. With weights, the
+command evaluates the {cmd:if} condition once and evaluates the weight
+expression once on the rows selected by {cmd:if} and {cmd:in}. The same
+stored values determine the sample and enter the projections.{p_end}
 
 {phang}{opt x2groups(spec)} names the covariate groups added in the full model
 with the b1x2-style syntax {cmd:x2groups("A = a1 a2 : B = b1 b2 b3")} (groups
 separated by colons; each group is {it:name} {cmd:=} {it:varlist}). Each named
-group becomes one column of the contribution matrix.
+group must contain numeric variables and becomes one column of the
+contribution matrix. Leading, trailing and consecutive separators create
+empty blocks and are rejected. Wildcards in the group varlist select input
+variables, excluding the temporary column used to preserve row order.{p_end}
 
 {phang}{opth fes(varlist)} gives fixed-effect dimensions (numeric categorical
 identifiers) added in the full model, each absorbed with the xhdfe backend and
-treated as its own group (always gamma0-style). Raw codes outside the signed
-32-bit range, and non-integer numeric labels, are compacted internally without
+treated as its own group (always gamma0-style). Negative codes, codes above
+2,147,483,647 and non-integer numeric labels are compacted internally without
 changing category membership or results.
 
 {phang}{opth commonfes(varlist)} gives fixed-effect dimensions absorbed in both
@@ -251,9 +257,11 @@ supplying the same ordered complete-case input rows.{p_end}
 
 {phang}{opth generate(newvar)} requests the same hash and creates
 {it:newvar}=1 for retained marked rows, 0 for recursively dropped marked rows,
-and missing outside the marked input. The variable is created only after a
-successful backend call and its name is returned in
-{cmd:r(sample_variable)}.{p_end}
+and missing outside the marked input. The variable is published only after
+the calculation, reporting and preparation of the returned results succeed.
+Its name is returned in {cmd:r(sample_variable)}. A name already in use
+gives error r(110). A collision with an internal temporary that would
+remove the output on return gives error r(198).{p_end}
 
 {phang}{opt shares(type)} adds signed share estimates and stores their
 full-precision matrices. {cmd:shares(movement)} divides each contribution by
@@ -546,7 +554,9 @@ followed by the FE dimensions in {opt fes()} order. {cmd:r(total)} has the same
 rows and columns {cmd:delta} and {cmd:se}. {cmd:r(b_base)}, {cmd:r(b_full)} and
 {cmd:r(absorbed_mask)} contain only the X1 columns, not the intercept.
 {opt commonfes()} never adds a contribution column. With common FEs, every
-{cmd:_cons} point, SE and covariance entry is missing by contract.{p_end}
+{cmd:_cons} point, SE and covariance entry is missing by contract, including
+the aggregate contribution and SE in {cmd:r(fe_total)}. A missing aggregate
+variance yields a missing SE.{p_end}
 
 {pstd}
 {cmd:r(cov)} is group-major. If {it:k1 = number of X1 columns + 1}, its ordering
@@ -602,6 +612,10 @@ makes its share, SE and interval missing and adds a warning to {cmd:r(notes)}.
 {cmd:r(share_denominator_t)} reports the denominator t-statistic and
 {cmd:r(share_interval_status_code)} distinguishes first-order-valid from
 weak-denominator diagnostic rows.
+If the denominator variance is missing, its t-statistic is missing and the
+status code is 0. If the share variance is missing, for example after
+arithmetic overflow in the delta method, both the share SE and its interval
+are missing. A defined share retains its point estimate.
 {cmd:r(residual_share)} is defined only for X1 rows under a base-coefficient
 denominator; it is missing for movement shares and for undefined denominators.
 Stored shares are fractions even though the display multiplies them by 100.{p_end}

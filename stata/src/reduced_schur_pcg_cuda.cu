@@ -13,9 +13,9 @@
 #include <chrono>
 #include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #if defined(XHDFE_READY_RESIDENT_TEST_API)
-#include <cstdio>
 #include <cstdlib>
 #endif
 #include <limits>
@@ -191,6 +191,7 @@ struct K1Params {
     const int* op_seg;  // the geometry's order (K1L)
     const int* k1_seg;  // K1's order: the same segments grouped by length (k1_segment_order)
     const int* cell_ptr; const double* seg_inv; const int* mult;
+    const double* cw;  // read only by the kernels of a weighted fit (Weighted), in place of mult
     Dims d;
     int npriv; int priv_j[kMaxDims]; int priv_base[kMaxDims]; int S;
     int L_op; int short_max;
@@ -212,7 +213,7 @@ __device__ __forceinline__ double gather_u(const K1Params& p, int c, int lane) {
 // deviations). The final combination: one owner per output (strided), groups added
 // in group order, after a barrier that every thread reaches.
 // Four blocks of 256 threads per multiprocessor fit in registers (at most 64 each).
-template <int CACHE>
+template <int CACHE, bool Weighted>
 __global__ void __launch_bounds__(kThreads, 4) k1_segments(K1Params p) {
     extern __shared__ double acc[];  // G x S x ws, private to each group
     int g, lane;
@@ -240,7 +241,7 @@ __global__ void __launch_bounds__(kThreads, 4) k1_segments(K1Params p) {
                         const int c = c0 + k;
                         const double u = gather_u(p, c, lane);
                         uc[k] = u;
-                        const double mc = p.mult ? static_cast<double>(__ldg(p.mult + c)) : 1.0;
+                        const double mc = Weighted ? __ldg(p.cw + c) : p.mult ? static_cast<double>(__ldg(p.mult + c)) : 1.0;
                         t += mc * u;
                     }
                 }
@@ -251,7 +252,7 @@ __global__ void __launch_bounds__(kThreads, 4) k1_segments(K1Params p) {
                     for (int k = 0; k < CACHE; ++k) {
                         if (k < n) {
                             const int c = c0 + k;
-                            const double mc = p.mult ? static_cast<double>(__ldg(p.mult + c)) : 1.0;
+                            const double mc = Weighted ? __ldg(p.cw + c) : p.mult ? static_cast<double>(__ldg(p.mult + c)) : 1.0;
                             const double dev = mc * (uc[k] - mean);
                             for (int q = 0; q < p.npriv; ++q)
                                 mine[static_cast<std::size_t>(p.priv_base[q] + __ldg(p.d.cc[p.priv_j[q]] + c)) * p.ws + lane] += dev;
@@ -263,7 +264,7 @@ __global__ void __launch_bounds__(kThreads, 4) k1_segments(K1Params p) {
             double t = 0.0;
             for (int c = c0; c < c1; ++c) {
                 const double u = gather_u(p, c, lane);
-                const double mc = p.mult ? static_cast<double>(p.mult[c]) : 1.0;
+                const double mc = Weighted ? p.cw[c] : p.mult ? static_cast<double>(p.mult[c]) : 1.0;
                 t += mc * u;
             }
             const double mean = t * p.seg_inv[l];
@@ -271,7 +272,7 @@ __global__ void __launch_bounds__(kThreads, 4) k1_segments(K1Params p) {
             if (p.S > 0) {
                 for (int c = c0; c < c1; ++c) {
                     const double u = gather_u(p, c, lane);
-                    const double mc = p.mult ? static_cast<double>(p.mult[c]) : 1.0;
+                    const double mc = Weighted ? p.cw[c] : p.mult ? static_cast<double>(p.mult[c]) : 1.0;
                     const double dev = mc * (u - mean);
                     for (int q = 0; q < p.npriv; ++q)
                         mine[static_cast<std::size_t>(p.priv_base[q] + p.d.cc[p.priv_j[q]][c]) * p.ws + lane] += dev;
@@ -299,6 +300,7 @@ struct K1LParams {
     const int* long_pos; const long long* long_base; double* PL; int item; int pa_first;
 };
 
+template <bool Weighted>
 __global__ void k1_long(K1LParams q) {
     const K1Params& p = q.k;
     extern __shared__ double acc[];
@@ -321,7 +323,7 @@ __global__ void k1_long(K1LParams q) {
                 double u = 0.0;
                 for (int j = 0; j < p.d.nb; ++j)
                     u += p.in[static_cast<std::size_t>(p.d.off[j] + p.d.cc[j][c]) * p.ws + lane];
-                const double mc = p.mult ? static_cast<double>(p.mult[c]) : 1.0;
+                const double mc = Weighted ? p.cw[c] : p.mult ? static_cast<double>(p.mult[c]) : 1.0;
                 t += mc * u;
             }
             PL[static_cast<std::size_t>(it) * p.ws + lane] = t;
@@ -352,7 +354,7 @@ __global__ void k1_long(K1LParams q) {
                 double u = 0.0;
                 for (int j = 0; j < p.d.nb; ++j)
                     u += p.in[static_cast<std::size_t>(p.d.off[j] + p.d.cc[j][c]) * p.ws + lane];
-                const double mc = p.mult ? static_cast<double>(p.mult[c]) : 1.0;
+                const double mc = Weighted ? p.cw[c] : p.mult ? static_cast<double>(p.mult[c]) : 1.0;
                 const double dev = mc * (u - mean);
                 for (int k = 0; k < p.npriv; ++k)
                     mine[static_cast<std::size_t>(p.priv_base[k] + p.d.cc[p.priv_j[k]][c]) * p.ws + lane] += dev;
@@ -374,11 +376,12 @@ __global__ void k1_long(K1LParams q) {
 struct K2Params {
     const double* in; const double* T; double* out; double* PB;
     const int* u_level; const int* u_begin; const int* u_end; const int* u_slot; const int* order; long long units;
-    const int* seg; const int* other[kMaxDims]; const int* mult;
+    const int* seg; const int* other[kMaxDims]; const int* mult; const double* cw;
     int j; Dims d;
     int ws, gpw, G;
 };
 
+template <bool Weighted>
 __global__ void k2_levels(K2Params p) {
     int g, lane;
     bool in_group;
@@ -398,7 +401,7 @@ __global__ void k2_levels(K2Params p) {
         double v = 0.0;
         for (int jj = 0; jj < p.d.nb; ++jj)
             v += jj == p.j ? own : p.in[static_cast<std::size_t>(p.d.off[jj] + p.other[jj][a]) * p.ws + lane];
-        const double mc = p.mult ? static_cast<double>(p.mult[a]) : 1.0;
+        const double mc = Weighted ? p.cw[a] : p.mult ? static_cast<double>(p.mult[a]) : 1.0;
         acc += mc * (v - p.T[static_cast<std::size_t>(l) * p.ws + lane]);
     }
     dst[lane] = acc;
@@ -514,8 +517,8 @@ __global__ void b_level_offsets(int* H, const int* ptr, int tiles, int levels) {
 // them. No atomic decides a position.
 struct BScatter {
     const int* code; const int* qcell; const int* qseg; long long C_op; int tile; int levels; int j;
-    const int* H; Dims d; const int* mult;
-    int* seg; int* other[kMaxDims]; int* omult; int* cell;
+    const int* H; Dims d; const int* mult; const double* cw;
+    int* seg; int* other[kMaxDims]; int* omult; double* ocw; int* cell;
 };
 
 __global__ void b_scatter(BScatter p) {
@@ -549,6 +552,7 @@ __global__ void b_scatter(BScatter p) {
             for (int jj = 0; jj < p.d.nb; ++jj)
                 if (jj != p.j) p.other[jj][pos] = p.d.cc[jj][c];
             if (p.omult) p.omult[pos] = p.mult[c];
+            if (p.ocw) p.ocw[pos] = p.cw[c];
 #if defined(XHDFE_REDUCED_CUDA_TEST_HOOKS)
             if (p.cell) p.cell[pos] = c;
 #endif
@@ -574,8 +578,8 @@ __global__ void b_ptr_from_sorted(const int* keys, long long n, int levels, int*
     ptr[lev] = static_cast<int>(lo);
 }
 struct BGather {
-    const int* vals; const int* qcell; const int* qseg; long long n; int j; Dims d; const int* mult;
-    int* seg; int* other[kMaxDims]; int* omult; int* cell;
+    const int* vals; const int* qcell; const int* qseg; long long n; int j; Dims d; const int* mult; const double* cw;
+    int* seg; int* other[kMaxDims]; int* omult; double* ocw; int* cell;
 };
 __global__ void b_gather(BGather p) {
     const long long a = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -586,6 +590,7 @@ __global__ void b_gather(BGather p) {
     for (int jj = 0; jj < p.d.nb; ++jj)
         if (jj != p.j) p.other[jj][a] = p.d.cc[jj][c];
     if (p.omult) p.omult[a] = p.mult[c];
+    if (p.ocw) p.ocw[a] = p.cw[c];
 #if defined(XHDFE_REDUCED_CUDA_TEST_HOOKS)
     if (p.cell) p.cell[a] = c;
 #endif
@@ -632,10 +637,11 @@ struct Operator::State {
     std::size_t k1_static = 0, k1l_static = 0;
     // resident
     DeviceArray<int> cell_ptr, op_seg, k1_seg, mult;
-    DeviceArray<double> seg_inv;
+    DeviceArray<double> seg_inv, cw;
     DeviceArray<int> cc[kMaxDims];
     struct Level {
         DeviceArray<int> ptr, seg, mult, cell;
+        DeviceArray<double> cw;
         DeviceArray<int> other[kMaxDims];
         DeviceArray<int> u_level, u_begin, u_end, u_slot, order;
         long long units = 0;
@@ -658,9 +664,13 @@ struct Operator::State {
     void setup(const GeometryView& view, const Options& options, Admission* record);
     void build_b(int j, unsigned char* scratch, bool inject, std::vector<int>& host_ptr);
 #if defined(XHDFE_READY_RESIDENT_TEST_API)
-    void run_kernels(const double* product_in, double* product_out);
+    template <bool Weighted> void run_kernels_of(const double* product_in, double* product_out);
+    void run_kernels(const double* product_in, double* product_out) {
+        if (g.cw) run_kernels_of<true>(product_in, product_out); else run_kernels_of<false>(product_in, product_out);
+    }
 #else
-    void run_kernels();
+    template <bool Weighted> void run_kernels_of();
+    void run_kernels() { if (g.cw) run_kernels_of<true>(); else run_kernels_of<false>(); }
 #endif
     void record_event(int k) {
         if (o.profile) check(cudaEventRecord(ev[k].value, stream.value), "event");
@@ -686,28 +696,49 @@ void Operator::State::setup(const GeometryView& view, const Options& options, Ad
         from = now;
     };
     auto from = Clock::now();
+    // Inside device_seconds (trace only): one clock per call, because the first use of the
+    // device in a process starts the driver, the context and the kernels' module in them.
+    // Printed here and not kept in Statistics, whose size the host admission counts.
+    double start_ms[8] = {};
+    auto start_from = from;
+    const auto start_lap = [&](int k) {
+        if (!o.profile) return;
+        const auto now = Clock::now();
+        start_ms[k] += std::chrono::duration<double, std::milli>(now - start_from).count();
+        start_from = now;
+    };
 
     // The device first: the classes depend on its shared memory.
     int devices = 0;
     check(cudaGetDeviceCount(&devices), "device count", ErrorKind::Memory);
     if (!devices) throw Error(ErrorKind::Unavailable, "CUDA reduced operator: no device");
+    start_lap(0);
     check(cudaStreamCreateWithFlags(&stream.value, cudaStreamNonBlocking), "stream creation", ErrorKind::Memory);
+    start_lap(1);
     int device = 0;
     check(cudaGetDevice(&device), "device", ErrorKind::Memory);
     check(cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device), "shared memory", ErrorKind::Memory);
+    start_lap(2);
     cudaFuncAttributes fa{};
-    check(cudaFuncGetAttributes(&fa, k1_segments<kK1Cache>), "kernel attributes");
+    // The kernels of this fit: with its weights, or as they were without.
+    const auto k1_kernel = g.cw ? &k1_segments<kK1Cache, true> : &k1_segments<kK1Cache, false>;
+    const auto k1_long_kernel = g.cw ? &k1_long<true> : &k1_long<false>;
+    check(cudaFuncGetAttributes(&fa, k1_kernel), "kernel attributes");
     k1_static = fa.sharedSizeBytes;
-    check(cudaFuncGetAttributes(&fa, k1_long), "kernel attributes");
+    start_lap(3);
+    check(cudaFuncGetAttributes(&fa, k1_long_kernel), "kernel attributes");
     k1l_static = fa.sharedSizeBytes;
+    start_lap(4);
     if (o.profile)
         for (Event& e : ev) check(cudaEventCreate(&e.value), "event creation", ErrorKind::Memory);
+    start_lap(5);
     const std::size_t smem_static = std::max(k1_static, k1l_static);
     const std::size_t smem_limit = static_cast<std::size_t>(smem_optin) > smem_static ? static_cast<std::size_t>(smem_optin) - smem_static : 0;
     lap(st.device_seconds, from);
 
     plan = plan_operator(g, o, smem_limit);
     lap(st.plan_seconds, from);
+    start_from = from;
 
     // CUB's own temporary sizes for these shapes, before the admission (C3).
     for (int j = 0; j < g.nb; ++j) {
@@ -726,8 +757,14 @@ void Operator::State::setup(const GeometryView& view, const Options& options, Ad
     }
     adm = admit(g, o, plan, cub, cells);
     adm.budget = o.budget;
+    start_lap(6);
     std::size_t free_b = 0, total_b = 0;
     check(cudaMemGetInfo(&free_b, &total_b), "available memory", ErrorKind::Memory);
+    start_lap(7);
+    if (o.profile)
+        std::fprintf(stderr, "xhdfe reduced_cuda event=device_start count_ms=%.3f stream_ms=%.3f attribute_ms=%.3f k1_ms=%.3f "
+                     "k1l_ms=%.3f events_ms=%.3f cub_ms=%.3f memory_ms=%.3f\n", start_ms[0], start_ms[1], start_ms[2], start_ms[3],
+                     start_ms[4], start_ms[5], start_ms[6], start_ms[7]);
     adm.free_at_entry = free_b;
     if (record) *record = adm;
     if (o.host_budget && (o.host_reserved > o.host_budget || adm.host_setup > o.host_budget - o.host_reserved))
@@ -767,6 +804,7 @@ void Operator::State::setup(const GeometryView& view, const Options& options, Ad
     upload(seg_inv, g.seg_inv, L, "seg_inv");
     for (int j = 0; j < g.nb; ++j) upload(cc[j], g.cc[j], C, "codes");
     if (g.mult) upload(mult, g.mult, C, "mult");
+    if (g.cw) upload(cw, g.cw, C, "weights");
     for (int j = 0; j < g.nb; ++j) {
         if (plan.cls[j] != 'T') continue;
         const DimView& d = g.dims[j];
@@ -777,6 +815,7 @@ void Operator::State::setup(const GeometryView& view, const Options& options, Ad
             if (jj != j) upload(lv[j].other[jj], d.tr_other[jj], E, "level_others");
         lv[j].has_mult = d.has_mult;  // has_mult == false: multiplicity one, .mult never read
         if (d.has_mult) upload(lv[j].mult, d.tr_mult, E, "level_mult");
+        if (g.cw) upload(lv[j].cw, d.tr_cw, E, "level_weights");
     }
     std::size_t host_early = 0;  // the real host peak of the lists below (capacities)
     {
@@ -895,9 +934,9 @@ void Operator::State::setup(const GeometryView& view, const Options& options, Ad
     // K1's dynamic shared memory above 48 KiB needs the explicit opt-in. The same
     // value (the device's limit) every time, so that concurrent fits agree.
     if (plan.k1_smem > (std::size_t{48} << 10)) {
-        check(cudaFuncSetAttribute(k1_segments<kK1Cache>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        check(cudaFuncSetAttribute(k1_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                    static_cast<int>(static_cast<std::size_t>(smem_optin) - k1_static)), "shared memory opt-in");
-        check(cudaFuncSetAttribute(k1_long, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        check(cudaFuncSetAttribute(k1_long_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                    static_cast<int>(static_cast<std::size_t>(smem_optin) - k1l_static)), "shared memory opt-in");
     }
 
@@ -958,6 +997,7 @@ void Operator::State::build_b(int j, unsigned char* scratch, bool inject, std::v
         if (jj != j) lj.other[jj].allocate(ledger, static_cast<std::size_t>(Cop), "level_others");
     lj.has_mult = g.mult != nullptr;
     if (lj.has_mult) lj.mult.allocate(ledger, static_cast<std::size_t>(Cop), "level_mult");
+    if (g.cw) lj.cw.allocate(ledger, static_cast<std::size_t>(Cop), "level_weights");
     int* cell_out = nullptr;
 #if defined(XHDFE_REDUCED_CUDA_TEST_HOOKS)
     if (o.test_source_cells) {
@@ -990,9 +1030,10 @@ void Operator::State::build_b(int j, unsigned char* scratch, bool inject, std::v
         check(cudaGetLastError(), "b_level_offsets");
         BScatter sc{};
         sc.code = cc[j].ptr; sc.qcell = qcell; sc.qseg = qseg; sc.C_op = Cop; sc.tile = kTile; sc.levels = mj; sc.j = j;
-        sc.H = H; sc.d = dd; sc.mult = mult.ptr; sc.seg = lj.seg.ptr;
+        sc.H = H; sc.d = dd; sc.mult = mult.ptr; sc.cw = cw.ptr; sc.seg = lj.seg.ptr;
         for (int jj = 0; jj < g.nb; ++jj) sc.other[jj] = lj.other[jj].ptr;
         sc.omult = lj.has_mult ? lj.mult.ptr : nullptr;
+        sc.ocw = g.cw ? lj.cw.ptr : nullptr;
         sc.cell = cell_out;
         constexpr int warps = 4;
         const std::size_t smem = static_cast<std::size_t>(warps) * static_cast<std::size_t>(mj) * sizeof(int);
@@ -1014,10 +1055,11 @@ void Operator::State::build_b(int j, unsigned char* scratch, bool inject, std::v
         b_ptr_from_sorted<<<blocks_for(static_cast<long long>(mj) + 1, kThreads), kThreads, 0, s>>>(keys.Current(), Cop, mj, lj.ptr.ptr);
         check(cudaGetLastError(), "b_ptr");
         BGather bg{};
-        bg.vals = vals.Current(); bg.qcell = qcell; bg.qseg = qseg; bg.n = Cop; bg.j = j; bg.d = dd; bg.mult = mult.ptr;
+        bg.vals = vals.Current(); bg.qcell = qcell; bg.qseg = qseg; bg.n = Cop; bg.j = j; bg.d = dd; bg.mult = mult.ptr; bg.cw = cw.ptr;
         bg.seg = lj.seg.ptr;
         for (int jj = 0; jj < g.nb; ++jj) bg.other[jj] = lj.other[jj].ptr;
         bg.omult = lj.has_mult ? lj.mult.ptr : nullptr;
+        bg.ocw = g.cw ? lj.cw.ptr : nullptr;
         bg.cell = cell_out;
         b_gather<<<blocks_for(Cop, kThreads), kThreads, 0, s>>>(bg);
         check(cudaGetLastError(), "b_gather");
@@ -1028,10 +1070,11 @@ void Operator::State::build_b(int j, unsigned char* scratch, bool inject, std::v
     check(cudaStreamSynchronize(s), "level build");
 }
 
+template <bool Weighted>
 #if defined(XHDFE_READY_RESIDENT_TEST_API)
-void Operator::State::run_kernels(const double* product_in, double* product_out) {
+void Operator::State::run_kernels_of(const double* product_in, double* product_out) {
 #else
-void Operator::State::run_kernels() {
+void Operator::State::run_kernels_of() {
 #endif
     const cudaStream_t s = stream.value;
     Dims d{};
@@ -1047,14 +1090,14 @@ void Operator::State::run_kernels() {
     k.in = in.ptr; k.T = T.ptr; k.PA = PA.ptr; k.op_seg = op_seg.ptr; k.k1_seg = k1_seg.ptr; k.cell_ptr = cell_ptr.ptr;
 #endif
     k.seg_inv = seg_inv.ptr;
-    k.mult = g.mult ? mult.ptr : nullptr; k.d = d; k.npriv = plan.npriv; k.S = plan.S;
+    k.mult = g.mult ? mult.ptr : nullptr; k.cw = cw.ptr; k.d = d; k.npriv = plan.npriv; k.S = plan.S;
     for (int q = 0; q < plan.npriv; ++q) { k.priv_j[q] = plan.priv_j[q]; k.priv_base[q] = plan.priv_base[q]; }
     k.L_op = g.L_op; k.short_max = o.short_seg;
     k.ws = org.ws; k.gpw = org.gpw; k.G = org.groups;
     const long long blocks = k1_blocks(g.L_op, width);
     const std::size_t smem = k1_smem_bytes(plan.S, width);
     if (blocks > 0) {
-        k1_segments<kK1Cache><<<static_cast<unsigned>(blocks), kThreads, smem, s>>>(k);
+        k1_segments<kK1Cache, Weighted><<<static_cast<unsigned>(blocks), kThreads, smem, s>>>(k);
         check(cudaGetLastError(), "k1");
     }
     record_event(3);
@@ -1062,7 +1105,7 @@ void Operator::State::run_kernels() {
         K1LParams q{};
         q.k = k; q.long_pos = long_pos.ptr; q.long_base = long_base.ptr; q.PL = PL.ptr; q.item = o.item;
         q.pa_first = static_cast<int>(blocks);
-        k1_long<<<static_cast<unsigned>(plan.n_long), kThreads, smem, s>>>(q);
+        k1_long<Weighted><<<static_cast<unsigned>(plan.n_long), kThreads, smem, s>>>(q);
         check(cudaGetLastError(), "k1l");
     }
     record_event(4);
@@ -1081,8 +1124,9 @@ void Operator::State::run_kernels() {
         p.seg = lj.seg.ptr;
         for (int jj = 0; jj < g.nb; ++jj) p.other[jj] = jj == j ? nullptr : lj.other[jj].ptr;
         p.mult = lj.has_mult ? lj.mult.ptr : nullptr;
+        p.cw = lj.cw.ptr;
         p.j = j; p.d = d; p.ws = org.ws; p.gpw = org.gpw; p.G = org.groups;
-        k2_levels<<<blocks_for(lj.units, org.groups), kThreads, 0, s>>>(p);
+        k2_levels<Weighted><<<blocks_for(lj.units, org.groups), kThreads, 0, s>>>(p);
         check(cudaGetLastError(), "k2");
     }
     record_event(5);

@@ -1657,6 +1657,8 @@ bool slope_auto_network_attempt(SlopeAutoAttempt &a, const SlopeAutoHandover &ha
                      handover.fire_phase, handover.fire_phase_iteration, handover.fire_iteration, remaining);
     }
     try {
+        if (a.nearly_constant_slope && a.nearly_constant_slope())
+            throw MixedNetworkDecline("nearly_constant_slope");
         a.network->emplace(absorb_mixed_network(*a.y, *a.X, *a.fes, *a.slopes, options, MixedNetworkMode::Diagonal,
                                                 false, a.clusters, a.capture, a.csr_owner_requested,
                                                 *a.csr_owner_used));

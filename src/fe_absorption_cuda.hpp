@@ -31,6 +31,7 @@ struct GpuFeCertificateView {
     int num_groups = 0;
     bool groups_contiguous = false;
     const double* weight_sums = nullptr;
+    const double* row_factors = nullptr;  // rows over weight of each level, only for AbsorptionResult::cuda_level_rel
 };
 
 // CUDA-only post-solve certificate.  Its implementation deliberately lives
@@ -156,6 +157,23 @@ bool thread_cuda_forward_probe_requested() noexcept;
 
 #ifdef HDFE_USE_CUDA
 bool cuda_backend_available();
+
+// The part of the start of CUDA that the first fit of a process on the device
+// pays once: the driver with its list of devices (the first call of the
+// runtime) and the primary context of the current device (its first use). The
+// thread that calls CUDA for the fit may run it earlier, while other threads do
+// work that never calls CUDA. It decides nothing: it returns only its clocks,
+// prints nothing and reads no setting; it leaves no error behind, and every
+// check of the fit stays where it is and meets the error there.
+// cuda_warmup_pending() is false once this or cuda_backend_available() was
+// called in the process, whatever they found: it says that nothing is left to
+// start here, never that a device is available.
+struct CudaWarmupClocks {
+    double devices_ms = 0.0;
+    double context_ms = 0.0;
+};
+bool cuda_warmup_pending() noexcept;
+CudaWarmupClocks cuda_warmup() noexcept;
 
 bool complete_ordinary_projection_cuda(
     const Eigen::Ref<const Eigen::VectorXd>& y,

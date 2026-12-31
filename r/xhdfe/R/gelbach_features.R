@@ -194,6 +194,7 @@ xhdfe_gelbach_bootstrap <- function(
     stop("share_tol must be finite and nonnegative", call. = FALSE)
   }
 
+  require_numeric(y, "y")
   y_vector <- as.numeric(y)
   n <- length(y_vector)
   x1_matrix <- as.matrix(x1)
@@ -206,6 +207,7 @@ xhdfe_gelbach_bootstrap <- function(
   }
   common_fes <- as.list(dots$common_fes %||% list())
   weights <- dots$weights
+  if ("fweights" %in% names(dots)) check_flags(list(fweights = dots[["fweights"]]))
   if (isTRUE(dots$fweights)) {
     stop(
       "frequency-weight pairs bootstrap is not exposed because record-level ",
@@ -232,6 +234,8 @@ xhdfe_gelbach_bootstrap <- function(
       stop("cluster_pairs requires a non-missing bootstrap_cluster of length n",
            call. = FALSE)
     }
+    check_ids(bootstrap_cluster, "bootstrap_cluster")
+    bootstrap_cluster <- id_values(bootstrap_cluster)
     cluster_code <- match(bootstrap_cluster, unique(bootstrap_cluster))
     cluster_groups <- split(seq_len(n), cluster_code)
     if (length(cluster_groups) < 2L) {

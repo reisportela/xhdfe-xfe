@@ -26,7 +26,10 @@ Checks (each failure prints one FAIL line; the last line is PASS or the count):
      bit for bit, status 0 with the exact reason, 0 discarded (savefe: its
      effect-capturing sweep, run with XHDFE_SAVEFE_ACCURATE_PROJECTION=0; by
      default, correction E1: either that sweep as before, or the projection
-     that follows it, equal to the plain fit bit for bit with its diagnostics);
+     that follows it, equal to the plain fit bit for bit with its diagnostics;
+     IV: under XHDFE_COMPARABLE_FULL_SCOPE=0; weights: under
+     XHDFE_REDUCED_PCG_WEIGHTS=0; by default, since 23dec2026 and 24dec2026,
+     the tier takes both and they meet the checks of item 2);
   5. reduced-pcg requested (both spellings): rejected with an informative error;
   6. GPU requested (with --cuda-module): status 0, reason "gpu", GPU used;
   7. threads 1, 2, 8, 16: on gives the same bits wherever off does;
@@ -53,6 +56,9 @@ import sys
 import tempfile
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
 
 PUBLIC_FIELDS = (
     "absorption_method_used", "num_iterations_", "abs_residual_", "abs_residual_rel_",
@@ -258,7 +264,9 @@ def parent(args) -> int:
             base = run(script, args.base_module, root, f"{design_name}_base", design_name=design_name, switch="0")
             off = run(script, args.module, root, f"{design_name}_off", design_name=design_name,
                       switch="0", trace=True)
-            if not same_public(base, off):
+            former = run(script, args.module, root, f"{design_name}_former", design_name=design_name,
+                         switch="0", extra=LATER)
+            if not same_public(base, former):
                 fail(f"{design_name}: switch off differs from the base module")
             d = diag(off)
             if (d.get("reduced_pcg_status_"), d.get("reduced_pcg_reason_"),
@@ -308,11 +316,16 @@ def parent(args) -> int:
                 # E1 (Verifications/low_memory_20261116/briefs/E1_SAVEFE_COMPARABLE_PROJECTION_FIRST.md):
                 # the effect-capturing sweep never enters the tier; with XHDFE_SAVEFE_ACCURATE_PROJECTION=0
                 # it is the whole fit, as before E1 (the projection that may follow it is checked below).
-                e1_former = {"XHDFE_SAVEFE_ACCURATE_PROJECTION": "0"} if case == "savefe" else None
+                # The tier takes an IV fit since 23dec2026 (tests/comparable_full_scope_contract.py); with
+                # XHDFE_COMPARABLE_FULL_SCOPE=0 it refuses it as before (the default is checked below).
+                # Weighted fits likewise since 24dec2026 (tests/reduced_pcg_weights_contract.py).
+                former = {"savefe": {"XHDFE_SAVEFE_ACCURATE_PROJECTION": "0"},
+                          "weights": {"XHDFE_REDUCED_PCG_WEIGHTS": "0"},
+                          "iv": {"XHDFE_COMPARABLE_FULL_SCOPE": "0"}}.get(case)
                 c_off = run(script, args.module, root, f"{design_name}_{case}_off", design_name=design_name,
-                            case=case, switch="0", extra=e1_former)
+                            case=case, switch="0", extra=former)
                 c_on = run(script, args.module, root, f"{design_name}_{case}_on", design_name=design_name,
-                           case=case, trace=True, extra=e1_former)
+                           case=case, trace=True, extra=former)
                 d = diag(c_on)
                 if not same_public(c_on, c_off):
                     fail(f"{design_name}: ineligible case {case} differs from off")
@@ -321,6 +334,19 @@ def parent(args) -> int:
                 if (d.get("reduced_pcg_status_"), d.get("reduced_pcg_reason_"),
                         d.get("reduced_pcg_discarded_iterations_")) != (0, reason, 0):
                     fail(f"{design_name}: ineligible case {case}: diagnostics {d}")
+
+            for case in ("iv", "weights"):
+                c_off = run(script, args.module, root, f"{design_name}_{case}_scope_off", design_name=design_name,
+                            case=case, switch="0")
+                c_on = run(script, args.module, root, f"{design_name}_{case}_scope_on", design_name=design_name,
+                           case=case, trace=True)
+                d = diag(c_on)
+                if len(c_on[2]) != 1 or "status=accepted" not in c_on[2][0] or \
+                        (d.get("reduced_pcg_status_"), d.get("reduced_pcg_reason_"),
+                         d.get("reduced_pcg_discarded_iterations_")) != (1, "none", 0):
+                    fail(f"{design_name}: {case} by default: final lines {c_on[2]}, diagnostics {d}")
+                if not within_contract(c_on, c_off):
+                    fail(f"{design_name}: {case} by default outside the b/V contract of off")
 
             # E1, default: a certified capturing sweep that stopped above the floor of the mode is followed by
             # the projection, eligible for the tier like the plain fit; the fit with saved effects is then the

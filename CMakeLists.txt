@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(xhdfe VERSION 2.43.0.20261217 LANGUAGES CXX)
+project(xhdfe VERSION 2.47.0.20261231 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -130,7 +130,8 @@ target_include_directories(Eigen3::Eigen INTERFACE "${XHDFE_EIGEN_DIR}")
 # pybind11 (optional)
 if(XHDFE_BUILD_PYTHON)
     find_package(pybind11 CONFIG QUIET)
-    if(NOT pybind11_FOUND)
+    # The bundled copy leaves pybind11_FOUND in the cache, so a second configuration of the same folder would skip it.
+    if(NOT COMMAND pybind11_extension)
         if(EXISTS "${XHDFE_THIRD_PARTY_DIR}/pybind11-2.11.1/CMakeLists.txt")
             message(STATUS "pybind11 not found. Using vendored third_party/pybind11-2.11.1.")
             add_subdirectory("${XHDFE_THIRD_PARTY_DIR}/pybind11-2.11.1" "${CMAKE_BINARY_DIR}/_deps/pybind11-build" EXCLUDE_FROM_ALL)
@@ -161,6 +162,30 @@ else()
     message(STATUS
         "XHDFE_REQUIRE_OPENMP=OFF: diagnostic build; OpenMP is used when "
         "found, otherwise the historical serial fallback is retained.")
+endif()
+
+# The core also uses OpenMP 3.x constructs. Detect the actual MSVC mode
+# selected by the toolchain instead of assuming that /openmp is sufficient.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND OpenMP_CXX_FOUND)
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_LIBRARIES OpenMP::OpenMP_CXX)
+    check_cxx_source_compiles([=[
+        #include <omp.h>
+        int main() {
+            long double worst = 0;
+            #pragma omp parallel for reduction(max:worst)
+            for (int i = 0; i < 2; ++i) {
+                if (i > worst) worst = i;
+            }
+            return omp_get_thread_limit() > 0 && worst == 1 ? 0 : 1;
+        }
+    ]=] XHDFE_MSVC_OPENMP_CORE)
+    cmake_pop_check_state()
+    if(NOT XHDFE_MSVC_OPENMP_CORE)
+        message(FATAL_ERROR "The selected MSVC OpenMP mode must support omp_get_thread_limit and max reduction")
+    endif()
 endif()
 
 # Core library (v11 implementation)
@@ -219,6 +244,32 @@ add_library(xhdfe ${XHDFE_SOURCES})
 
 target_include_directories(xhdfe PUBLIC include)
 target_link_libraries(xhdfe PUBLIC Eigen3::Eigen)
+
+# Some Linux Clang targets lower wide atomic operations to libatomic.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(_xhdfe_atomic_source [=[
+        #include <atomic>
+        std::atomic<long double> a{1.L};
+        int main() {
+            long double v = a.load();
+            return a.compare_exchange_strong(v, 2.L) ? 0 : 1;
+        }
+    ]=])
+    check_cxx_source_compiles("${_xhdfe_atomic_source}" XHDFE_ATOMIC_INLINE)
+    if(NOT XHDFE_ATOMIC_INLINE)
+        set(CMAKE_REQUIRED_LIBRARIES atomic)
+        check_cxx_source_compiles("${_xhdfe_atomic_source}" XHDFE_ATOMIC_LIBRARY)
+        if(NOT XHDFE_ATOMIC_LIBRARY)
+            message(FATAL_ERROR "Clang requires a working atomic runtime")
+        endif()
+        target_link_libraries(xhdfe PUBLIC atomic)
+    endif()
+    cmake_pop_check_state()
+    unset(_xhdfe_atomic_source)
+endif()
 target_compile_definitions(xhdfe PUBLIC HDFE_GPU_BACKEND_DEFAULT="${XHDFE_GPU_BACKEND_DEFAULT}")
 if(XHDFE_SLOPE_AUTO_TEST_HOOKS)
     target_compile_definitions(xhdfe PUBLIC XHDFE_SLOPE_AUTO_TEST_HOOKS)
@@ -412,6 +463,49 @@ if(BUILD_TESTING)
             -fassociative-math -freciprocal-math)
     endif()
     add_test(NAME xhdfe_ols_moments_prelude_unit COMMAND $<TARGET_FILE:xhdfe_ols_moments_prelude_unit>)
+    # 27dec2026: large means without absorbed effects, the constant with several ways of clustering, an omitted column
+    # beside the retained ones, and ssc_t_df with importance weights (tests/centred_rank_iweight_contract.cpp).
+    add_executable(xhdfe_centred_rank_iweight_contract tests/centred_rank_iweight_contract.cpp)
+    target_link_libraries(xhdfe_centred_rank_iweight_contract PRIVATE xhdfe)
+    xhdfe_enable_native_tuning(xhdfe_centred_rank_iweight_contract)
+    add_test(NAME xhdfe_centred_rank_iweight_contract COMMAND $<TARGET_FILE:xhdfe_centred_rank_iweight_contract>)
+    set_tests_properties(xhdfe_centred_rank_iweight_contract PROPERTIES ENVIRONMENT
+        "XHDFE_GPU_BACKEND=cpu;XHDFE_ABSORPTION_CACHE_MODE=off;XHDFE_FE_STRUCTURE_MODE=off;XHDFE_MOBILITY_MODE=off")
+    foreach(_ssor_test IN ITEMS ssor_calendar ssor_orthogonal)
+        add_executable(xhdfe_${_ssor_test} tests/${_ssor_test}.cpp)
+        target_link_libraries(xhdfe_${_ssor_test} PRIVATE xhdfe)
+        xhdfe_enable_native_tuning(xhdfe_${_ssor_test})
+        add_test(NAME xhdfe_${_ssor_test} COMMAND $<TARGET_FILE:xhdfe_${_ssor_test}>)
+    endforeach()
+    add_executable(xhdfe_shared_slope_savefe_contract tests/shared_slope_savefe_contract.cpp)
+    target_link_libraries(xhdfe_shared_slope_savefe_contract PRIVATE xhdfe)
+    # Match the library's native tuning so Eigen uses the same alignment in both targets.
+    xhdfe_enable_native_tuning(xhdfe_shared_slope_savefe_contract)
+    add_test(NAME xhdfe_shared_slope_savefe_contract COMMAND $<TARGET_FILE:xhdfe_shared_slope_savefe_contract>)
+    set_tests_properties(xhdfe_shared_slope_savefe_contract PROPERTIES ENVIRONMENT
+        "XHDFE_GPU_BACKEND=cpu;XHDFE_ABSORPTION_CACHE_MODE=off;XHDFE_FE_STRUCTURE_MODE=off;XHDFE_MOBILITY_MODE=off")
+    add_executable(xhdfe_joint_effect_slope_contract tests/joint_effect_slope_contract.cpp)
+    target_link_libraries(xhdfe_joint_effect_slope_contract PRIVATE xhdfe)
+    xhdfe_enable_native_tuning(xhdfe_joint_effect_slope_contract)
+    add_test(NAME xhdfe_joint_effect_slope_contract COMMAND $<TARGET_FILE:xhdfe_joint_effect_slope_contract>)
+    set_tests_properties(xhdfe_joint_effect_slope_contract PROPERTIES ENVIRONMENT
+        "XHDFE_GPU_BACKEND=cpu;XHDFE_ABSORPTION_CACHE_MODE=off;XHDFE_FE_STRUCTURE_MODE=off;XHDFE_MOBILITY_MODE=off")
+    # 28dec2026: the total about the mean of a grouped fit whose regressors, and not its effects, contain the constant.
+    add_executable(xhdfe_regressor_span_contract tests/regressor_span_contract.cpp)
+    target_link_libraries(xhdfe_regressor_span_contract PRIVATE xhdfe)
+    xhdfe_enable_native_tuning(xhdfe_regressor_span_contract)
+    add_test(NAME xhdfe_regressor_span_contract COMMAND $<TARGET_FILE:xhdfe_regressor_span_contract>)
+    set_tests_properties(xhdfe_regressor_span_contract PROPERTIES ENVIRONMENT
+        "XHDFE_GPU_BACKEND=cpu;XHDFE_ABSORPTION_CACHE_MODE=off;XHDFE_FE_STRUCTURE_MODE=off;XHDFE_MOBILITY_MODE=off")
+    add_executable(xhdfe_akm_simulation_contract tests/akm_simulation_contract.cpp)
+    target_link_libraries(xhdfe_akm_simulation_contract PRIVATE xhdfe)
+    # Match the library's native tuning so Eigen uses the same alignment in both targets.
+    xhdfe_enable_native_tuning(xhdfe_akm_simulation_contract)
+    foreach(_case IN ITEMS se_count trace_count se_nonfinite akm_id graph_id gelbach_missing)
+        add_test(NAME xhdfe_akm_${_case}
+                 COMMAND $<TARGET_FILE:xhdfe_akm_simulation_contract> ${_case})
+        set_tests_properties(xhdfe_akm_${_case} PROPERTIES ENVIRONMENT "XHDFE_GPU_BACKEND=cpu")
+    endforeach()
     # Point 19 (17nov2026): the reduced tier's sum of the remaining levels, formed in 64
     # bits before anything reads it (build_geometry). Header-level; the signed-overflow
     # sanitizer in trap mode (no sanitizer runtime needed) stops the test on any int sum
@@ -453,6 +547,44 @@ if(BUILD_TESTING)
             -fassociative-math -freciprocal-math)
     endif()
     add_test(NAME xhdfe_reduced_pcg_joint_unit COMMAND $<TARGET_FILE:xhdfe_reduced_pcg_joint_unit>)
+    # The joint factor by blocks (24dec2026): the columns of the short effects (src/reduced_schur_short.hpp) against the
+    # general passes, and the factorisation of the dense nodes (src/reduced_schur_border.hpp) against Eigen's, on teams of 1
+    # to 8 (tests/reduced_pcg_short_unit.cpp, tests/reduced_pcg_border_unit.cpp), with the production flags.
+    foreach(_blocks_unit IN ITEMS reduced_pcg_short_unit reduced_pcg_border_unit)
+        add_executable(xhdfe_${_blocks_unit} tests/${_blocks_unit}.cpp src/reduced_schur_escalation.cpp
+                       src/reduced_schur_joint.cpp src/reduced_schur_runs.cpp)
+        target_include_directories(xhdfe_${_blocks_unit} PRIVATE src include tests)
+        target_link_libraries(xhdfe_${_blocks_unit} PRIVATE Eigen3::Eigen)
+        if(OpenMP_CXX_FOUND)
+            target_link_libraries(xhdfe_${_blocks_unit} PRIVATE OpenMP::OpenMP_CXX)
+        endif()
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            xhdfe_enable_native_tuning(xhdfe_${_blocks_unit})
+            target_compile_options(xhdfe_${_blocks_unit} PRIVATE -O3 -ffast-math
+                -fno-finite-math-only -funroll-loops -ftree-vectorize
+                -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math
+                -fassociative-math -freciprocal-math)
+        endif()
+        add_test(NAME xhdfe_${_blocks_unit} COMMAND $<TARGET_FILE:xhdfe_${_blocks_unit}>)
+    endforeach()
+    # The tier with weights (24dec2026, src/reduced_schur_weighted.hpp): the diagonal, the operator and the scaled matrix of
+    # the joint factor against exact integer sums, the solution against its normal equations, and integer weights
+    # against repeated rows (tests/reduced_pcg_weights_unit.cpp), with the production flags.
+    add_executable(xhdfe_reduced_pcg_weights_unit tests/reduced_pcg_weights_unit.cpp src/reduced_schur_escalation.cpp
+                   src/reduced_schur_joint.cpp src/reduced_schur_runs.cpp)
+    target_include_directories(xhdfe_reduced_pcg_weights_unit PRIVATE src include)
+    target_link_libraries(xhdfe_reduced_pcg_weights_unit PRIVATE Eigen3::Eigen)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(xhdfe_reduced_pcg_weights_unit PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        xhdfe_enable_native_tuning(xhdfe_reduced_pcg_weights_unit)
+        target_compile_options(xhdfe_reduced_pcg_weights_unit PRIVATE -O3 -ffast-math
+            -fno-finite-math-only -funroll-loops -ftree-vectorize
+            -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math
+            -fassociative-math -freciprocal-math)
+    endif()
+    add_test(NAME xhdfe_reduced_pcg_weights_unit COMMAND $<TARGET_FILE:xhdfe_reduced_pcg_weights_unit>)
     # Package F, hypothesis 1 (15dec2026): the employment runs and the product through them (src/reduced_schur_runs.hpp)
     # against the explicit product by observation and the cell product, and the recurrence with the runs product
     # (rp::solve with Config::runs), with the production flags and the signed-overflow sanitizer in trap mode.
@@ -608,6 +740,20 @@ if(BUILD_TESTING)
             -funroll-loops)
     endif()
     add_test(NAME xhdfe_wide_id_rank_unit COMMAND $<TARGET_FILE:xhdfe_wide_id_rank_unit>)
+    # C1. Compare the private RHS tables, reduction and statistics in both
+    # native and portable builds. An unavailable target is an explicit skip.
+    add_executable(xhdfe_reduced_rhs_groups_unit tests/reduced_rhs_groups_unit.cpp)
+    target_include_directories(xhdfe_reduced_rhs_groups_unit PRIVATE src include)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(xhdfe_reduced_rhs_groups_unit PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        xhdfe_enable_native_tuning(xhdfe_reduced_rhs_groups_unit)
+        target_compile_options(xhdfe_reduced_rhs_groups_unit PRIVATE -O3 -DNDEBUG -ffast-math
+            -fno-finite-math-only -funroll-loops)
+    endif()
+    add_test(NAME xhdfe_reduced_rhs_groups_unit COMMAND $<TARGET_FILE:xhdfe_reduced_rhs_groups_unit>)
+    set_tests_properties(xhdfe_reduced_rhs_groups_unit PROPERTIES SKIP_RETURN_CODE 77)
     # The reduced-system kernel (src/reduced_schur_pcg.hpp) against a dense long-double oracle, its D10 stopping
     # rule, and the allocations and the coarse repetition of its finer blocks, with the sources solve() reaches
     # (src/reduced_schur_joint.cpp, src/reduced_schur_runs.cpp). They were written for the reference build (GCC with
@@ -764,6 +910,29 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME xhdfe_student_t_precision
              COMMAND $<TARGET_FILE:xhdfe_student_t_precision>)
+
+    # Large degrees of freedom, where the 95 % quantile was refused on Apple
+    # arm64 (long double is double there): 180 references of a 70-digit evaluation.
+    add_executable(xhdfe_student_t_large_df_contract
+                   tests/student_t_large_df_contract.cpp)
+    target_include_directories(xhdfe_student_t_large_df_contract PRIVATE include)
+    target_link_libraries(xhdfe_student_t_large_df_contract PRIVATE Eigen3::Eigen)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        xhdfe_enable_native_tuning(xhdfe_student_t_large_df_contract)
+        target_compile_options(xhdfe_student_t_large_df_contract PRIVATE
+            -O3
+            -ffast-math
+            -fno-finite-math-only
+            -funroll-loops
+            -ftree-vectorize
+            -fomit-frame-pointer
+            -fno-signed-zeros
+            -fno-trapping-math
+            -fassociative-math
+            -freciprocal-math)
+    endif()
+    add_test(NAME xhdfe_student_t_large_df_contract
+             COMMAND $<TARGET_FILE:xhdfe_student_t_large_df_contract>)
 
     # Issue #18: public Student-t entry points under the Windows x64 host x87
     # precision (53 bits) and other control words, imposed and proven by the
@@ -957,7 +1126,12 @@ if(XHDFE_BUILD_PYTHON)
                     gate_krylov_maxiter reduced_pcg_fine_cache reduced_pcg_savefe_restore reduced_pcg_split_python
                     reduced_team tilde_environment_paths fe_structure_cache_route low_memory_multiway
                     low_memory_sweep_inputs slope_absorbed_regressor schwarz_request reduced_pcg_fine_request
-                    savefe_comparable_projection)
+                    savefe_comparable_projection python_input)
+                # The Schwarz request contract asks a CPU module to refuse CUDA, and in a CUDA tree this build's module
+                # is not one: there it runs outside CTest, with both modules (--module CPU.so --cuda-module CUDA.so).
+                if(XHDFE_ENABLE_CUDA AND contract STREQUAL "schwarz_request")
+                    continue()
+                endif()
                 add_test(
                     NAME xhdfe_${contract}_contract
                     COMMAND ${Python3_EXECUTABLE} -B

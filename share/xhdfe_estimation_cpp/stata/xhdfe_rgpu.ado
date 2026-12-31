@@ -1,4 +1,4 @@
-*! version 2.43.0 17dec2026
+*! version 2.47.0 31dec2026
 program define xhdfe_rgpu, eclass
     version 16.0
     quietly timer list
@@ -38,6 +38,8 @@ program define _xhdfe_rgpu_fit, eclass
     if (`automatic') gettoken dispatch 0 : 0
     local rgpu_cmdline : copy local 0
     _parse comma rgpu_model rgpu_optline : 0
+    local rgpu_options : copy local rgpu_optline
+    mata: _xhdfe_rgpu_flags(st_local("rgpu_options"))
     local 0 : copy local rgpu_optline
     capture syntax [, TOLerance(passthru) MAXITer(passthru) *]
     local opt_source_rc = _rc
@@ -51,17 +53,25 @@ program define _xhdfe_rgpu_fit, eclass
         capture syntax varlist(min=1 numeric) [if] [in] [aw fw pw iw], ///
             [A(string asis) AB(string asis) ABSorb(string asis) NOAbsorb ///
             VCE(string asis) CLuster(string asis) ROBust NOConstant CONStant ///
-            NOSAMPle KEEPSINGletons TOLerance(real 1e-8) MAXITer(integer 100000) ///
+            NOSAMPle KEEPSINGletons TOLerance(passthru) MAXITer(integer 100000) ///
             GPUBACKEND(string) TOLERANCEMode(string) OPTSETTINGS(string asis) NOWARN TIMEit ///
-            Level(real 95) NOHeader NOTABle NOFOOTnote NOOMITTED NOEMPty ///
-            NOCI NOPValues BASElevels ALLBASElevels CFORMAT(string asis) ///
+            Level(real `c(level)') NOHeader NOTABle NOFOOTnote NOOMITTED NOEMPty ///
+            NOCI NOPValues NOALLBASElevels NOBASElevels BASElevels ALLBASElevels CFORMAT(string asis) ///
             PFORMAT(string asis) SFORMAT(string asis) FVWrap(integer 0) ///
-            VSQUISH NOLSTRetch NOFVLABEL *]
+            VSQUISH NOLSTRetch NOFVLABEL ///
+            NOABBREV ABBREV NOCNSReport CNSReport FULLCNSReport ///
+            CODING VERSUS COMPARE MARKDOWN CITYPE(passthru) *]
         if (_rc) {
             c_local rgpu_fallback "model-syntax"
             c_local rgpu_fallback_detail "the model or syntax is outside the resident path"
             exit
         }
+        if (`fvwrap' < 0) {
+            di as err "fvwrap() must be a nonnegative integer"
+            exit 198
+        }
+        // A value in quotes is the value, as in xhdfe.ado, and takes the route of the same call without them.
+        mata: _xhdfe_rgpu_unquote("a ab absorb vce cluster cformat pformat sformat", "optsettings")
         // As in xhdfe.ado: the shortest text of the level typed, for cilevel.
         local level = strtrim(string(`level', "%15.0g"))
         local rgpu_names `varlist'
@@ -147,9 +157,12 @@ program define _xhdfe_rgpu_fit, eclass
         local 0 `"`model' `options'"'
         syntax namelist(min=1 name=rgpu_names), RGPU [ABSorb(string asis) NOAbsorb ///
             VCE(string asis) CLuster(string asis) ROBust NOConstant ///
-            NOSAMPle KEEPSINGletons TOLerance(real 1e-8) MAXITer(integer 100000) ///
+            NOSAMPle KEEPSINGletons TOLerance(passthru) MAXITer(integer 100000) ///
             GPUBACKEND(string) TOLERANCEMode(string) NUMThreads(string) THReads(string) OPTSETTINGS(string asis) ///
-            Level(cilevel) NOHeader NOTABle NOFOOTnote NOCI NOPValues TIMEit]
+            Level(cilevel) NOHeader NOTABle NOFOOTnote NOCI NOPValues TIMEit ///
+            NOABBREV ABBREV NOCNSReport CNSReport FULLCNSReport NOALLBASElevels NOBASElevels ///
+            CODING VERSUS COMPARE MARKDOWN CITYPE(passthru)]
+        mata: _xhdfe_rgpu_unquote("absorb vce cluster", "optsettings")
         if (`"`optsettings'$XHDFE_OPTSETTINGS"' != "") {
             _xhdfe_optsettings `"`optsettings'"'
         }
@@ -168,6 +181,8 @@ program define _xhdfe_rgpu_fit, eclass
         di as err "xhdfe, rgpu: specify absorb() or noabsorb"
         exit 198
     }
+    if (`"`tolerance'"' == "" & strpos(`"`rgpu_options'"', "tol")) _xhdfe_rgpu_tolerance omitted `rgpu_options'
+    else _xhdfe_rgpu_tolerance initial `tolerance'
     if (missing(`tolerance') | `tolerance' <= 0 | `maxiter' <= 0 | missing(`maxiter')) {
         di as err "xhdfe, rgpu: tolerance() and maxiter() must be positive"
         exit 198
@@ -208,6 +223,7 @@ program define _xhdfe_rgpu_fit, eclass
         exit 198
     }
     if (`"`rgpu_clusters'"' != "") {
+        if (substr("`rgpu_clusters'", 1, 2) == "c.") local rgpu_clusters = substr("`rgpu_clusters'", 3, .)
         local nclusters : word count `rgpu_clusters'
         capture confirm name `rgpu_clusters'
         if (_rc | `nclusters' != 1 | (`automatic' & strpos(`"`rgpu_clusters'"', ","))) {
@@ -258,8 +274,7 @@ program define _xhdfe_rgpu_fit, eclass
     if ("`nosample'" == "") local posting_sample "esample(`sample')"
     ereturn post `b' `V', `posting_sample' obs(`rgpu_N') dof(`rgpu_df_r') depname(`depvar') buildfvinfo
     ereturn local cmd xhdfe
-    if (`automatic') ereturn local cmdline `"`rgpu_cmdline'"'
-    else ereturn local cmdline `"xhdfe `rgpu_cmdline'"'
+    ereturn local cmdline `"xhdfe `rgpu_cmdline'"'
     ereturn local title "HDFE Linear regression"
     ereturn local depvar `depvar'
     ereturn local indepvars `indepvars'
@@ -347,6 +362,7 @@ program define _xhdfe_rgpu_fit, eclass
         }
     }
     local display , level(`level') `noheader' `notable' `nofootnote' `noci' `nopvalues'
+    local display `"`display' `abbrev' `noabbrev' `cnsreport' `nocnsreport' `fullcnsreport' `noallbaselevels' `nobaselevels' `coding' `versus' `compare' `markdown' `citype'"'
     local display `"`display' `noomitted' `noempty' `baselevels' `allbaselevels' `vsquish' `nolstretch' `nofvlabel'"'
     foreach fmt in cformat pformat sformat {
         if (`"``fmt''"' != "") local display `"`display' `fmt'(``fmt'')"'
@@ -407,8 +423,145 @@ program define _xhdfe_rgpu_backend
     c_local rgpu_backend_setting "`setting'"
 end
 
+// Subprograms of xhdfe.ado are private to that file.
+program define _xhdfe_rgpu_tolerance
+    version 16.0
+    gettoken initial 0 : 0
+    // passthru loses the empty argument of tol(). Keep the original error.
+    if ("`initial'" == "omitted") {
+        syntax [, *]
+        while (`"`options'"' != "") {
+            gettoken token options : options, bind quotes
+            if (regexm(`"`token'"', "^tol(erance|eranc|eran|era|er|e)?[(][)]$")) {
+                di as err "option tolerance() incorrectly specified"
+                exit 198
+            }
+        }
+        local 0
+    }
+    if (strtrim(`"`0'"') == "") {
+        // Preserve the text of the default in the first-stage options.
+        syntax [, TOLerance(real 1e-8)]
+        c_local tolerance `tolerance'
+        exit
+    }
+    // Screen the text before any numeric conversion. In particular, Stata
+    // can join digits across spaces and can evaluate names in an expression.
+    local 0 `", `0'"'
+    syntax [, TOLerance(string asis)]
+    mata: _xhdfe_rgpu_unquote("", "tolerance")
+    mata: st_local("argument", strtrim(st_local("tolerance")))
+    if (!regexm(`"`argument'"', "^[0-9eEdD.*/^()+ -]+$") | regexm(`"`argument'"', "(^|[^0-9.])[eEdD]") | ///
+        regexm(`"`argument'"', "[0-9.] +[0-9.eEdD]|[eEdD][+-]? +[0-9.+-]")) {
+        di as err "tolerance() requires a number or a numerical expression"
+        exit 198
+    }
+
+    // Keep this conversion in step with _xhdfe_tolerance in xhdfe.ado.
+    local 0 ", tolerance(`argument')"
+    capture syntax [, TOLerance(real 1e-8)]
+    if (!_rc) {
+        c_local tolerance `tolerance'
+        exit
+    }
+    capture local value : display %24.16e (`argument')
+    if (_rc) {
+        di as err "tolerance() requires a number or a numerical expression"
+        exit 198
+    }
+    local tolerance = strtrim("`value'")
+    if (missing(real("`tolerance'")) | real("`tolerance'") <= 0) {
+        di as err "tolerance() must evaluate to a positive number"
+        exit 198
+    }
+    c_local tolerance `tolerance'
+end
+
 program define _xhdfe_rgpu_mark
     gettoken target 0 : 0
     capture noisily mark `target' `0'
     c_local rgpu_mark_rc `=_rc'
+end
+
+capture mata drop _xhdfe_rgpu_flags()
+mata:
+// As in _xhdfe_aliases(), only names outside quoted text and arguments count.
+void _xhdfe_rgpu_flags(string scalar text)
+{
+    string scalar ch, name, separators
+    real scalar pos, start, depth, simple, compound, size, nowarn, nocnsreport
+
+    if (!strpos(strlower(text), "no")) return
+    size = strlen(text)
+    separators = " ,()" + char(9) + char(34) + char(96)
+    depth = simple = compound = 0
+    nowarn = nocnsreport = 0
+    for (pos = 1; pos <= size; pos++) {
+        ch = substr(text, pos, 1)
+        if (simple) {
+            if (ch == char(34)) simple = 0
+            continue
+        }
+        if (ch == char(96) & substr(text, pos + 1, 1) == char(34)) {
+            compound++
+            pos++
+            continue
+        }
+        if (compound) {
+            if (ch == char(34) & substr(text, pos + 1, 1) == char(39)) {
+                compound--
+                pos++
+            }
+            continue
+        }
+        if (ch == char(34)) simple = 1
+        else if (ch == "(") depth++
+        else if (ch == ")" & depth) depth--
+        else if (!depth & !strpos(separators, ch)) {
+            start = pos
+            while (pos <= size & !strpos(separators, substr(text, pos, 1))) pos++
+            name = substr(text, start, pos - start)
+            // Stata syntax can consume a second no form as the negation
+            // of the first one. Only inspect complete, top-level names.
+            name = strlower(name)
+            if (name == "nowarn") nowarn++
+            if (substr(name, 1, 6) == "nocnsr") nocnsreport++
+            if (regexm(name, "^nono(reg|partial|warn|cnsr)") | nowarn > 1 | nocnsreport > 1) {
+                errprintf("option %s not allowed\n", substr(text, start, pos - start))
+                exit(198)
+            }
+            pos--
+        }
+    }
+}
+end
+
+capture mata drop _xhdfe_rgpu_unquote()
+mata:
+// As _xhdfe_unquote() in xhdfe.ado, which says why; the functions of an ado-file are its own.
+void _xhdfe_rgpu_unquote(string scalar words, string scalar whole)
+{
+    string rowvector names, parts
+    string scalar text
+    real scalar i, n
+
+    n = cols(tokens(words))
+    names = tokens(words), tokens(whole)
+    for (i = 1; i <= cols(names); i++) {
+        text = st_local(names[i])
+        if (!strpos(text, char(34))) continue
+        parts = tokens(text)
+        if (i > n) {
+            if (cols(parts) == 1) st_local(names[i], parts)
+            continue
+        }
+        // Again for a second layer, a quoted text that holds quotes.
+        text = invtokens(tokens(invtokens(parts)))
+        if (strpos(text, char(34))) {
+            errprintf("%s() has a quotation mark inside a word\n", names[i])
+            exit(198)
+        }
+        st_local(names[i], text)
+    }
+}
 end

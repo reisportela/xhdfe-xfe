@@ -29,6 +29,9 @@ xhdfe_fit <- function(y, X, fes = NULL,
   backend <- match.arg(backend)
   weights_type <- match.arg(weights_type)
 
+  require_numeric(y, "y")
+  require_numeric(X, "X")
+  if (!is.null(instruments)) require_numeric(instruments, "instruments")
   y <- as.numeric(y)
   n <- length(y)
   if (is.data.frame(X)) X <- as.matrix(X)
@@ -78,7 +81,7 @@ xhdfe_fit <- function(y, X, fes = NULL,
   }
 
   if (!is.null(weights)) {
-    weights <- as.numeric(weights)
+    weights <- numeric_weights(weights)
     if (length(weights) != n) stop("weights length must match nobs", call. = FALSE)
     if (anyNA(weights)) {
       stop("weights contain missing values; the matrix interface does not ",
@@ -100,12 +103,19 @@ xhdfe_fit <- function(y, X, fes = NULL,
            "`instruments`", call. = FALSE)
     }
     if (is.character(endogenous)) {
+      if (!length(endogenous) || anyNA(endogenous) || !is.null(dim(endogenous)) ||
+          any(endogenous %in% coef_names[duplicated(coef_names)])) {
+        stop("endogenous names must identify single columns of X", call. = FALSE)
+      }
       endogenous_idx <- match(endogenous, coef_names)
       if (anyNA(endogenous_idx)) {
         stop("endogenous names not found among the columns of X", call. = FALSE)
       }
     } else {
-      endogenous_idx <- as.integer(endogenous)
+      endogenous_idx <- integer_arg(endogenous, "endogenous", maximum = ncol(X), vector = TRUE)
+    }
+    if (anyDuplicated(endogenous_idx)) {
+      stop("endogenous columns must be distinct", call. = FALSE)
     }
   } else if (!is.null(endogenous)) {
     stop("`endogenous` supplied without `instruments`", call. = FALSE)
@@ -114,25 +124,40 @@ xhdfe_fit <- function(y, X, fes = NULL,
   slopes_use <- list()
   if (!is.null(slopes)) {
     if (!is.list(slopes)) stop("`slopes` must be a list", call. = FALSE)
-    if (!is.null(slopes$fe) || !is.null(slopes$fe_index)) slopes <- list(slopes)
+    if (any(c("fe", "fe_index") %in% names(slopes))) slopes <- list(slopes)
+    allowed <- c("fe", "fe_index", "values", "x", "include_intercept",
+                 "intercept", "shares_intercept")
     slopes_use <- lapply(slopes, function(s) {
-      fe_index <- if (!is.null(s$fe)) s$fe else s$fe_index
+      if (!is.list(s) || length(names(s)) != length(s) ||
+          anyDuplicated(names(s)) || any(!names(s) %in% allowed)) {
+        stop("slope entries must have known, unique names", call. = FALSE)
+      }
+      if (all(c("fe", "fe_index") %in% names(s)) ||
+          all(c("values", "x") %in% names(s)) ||
+          all(c("include_intercept", "intercept") %in% names(s))) {
+        stop("use one name for each slope entry", call. = FALSE)
+      }
+      fe_index <- if (!is.null(s[["fe"]])) s[["fe"]] else s[["fe_index"]]
       if (is.null(fe_index)) {
         stop("each slope entry needs `fe` (1-based index into fes)", call. = FALSE)
       }
-      values <- if (!is.null(s$values)) s$values else s$x
+      values <- if (!is.null(s[["values"]])) s[["values"]] else s[["x"]]
       if (is.null(values)) {
         stop("each slope entry needs `values` (the continuous slope variable)",
              call. = FALSE)
       }
-      list(fe_index = as.integer(fe_index) - 1L,
+      check_flags(s[intersect(names(s), c("intercept", "include_intercept", "shares_intercept"))])
+      if (!is.numeric(values) || length(values) != n) {
+        stop("slope values must be numeric and have length n", call. = FALSE)
+      }
+      list(fe_index = integer_arg(fe_index, "slope fe", maximum = length(fes_use)) - 1L,
            values = as.numeric(values),
-           include_intercept = isTRUE(s$include_intercept) || isTRUE(s$intercept))
+           include_intercept = isTRUE(s[["include_intercept"]]) || isTRUE(s[["intercept"]]),
+           shares_intercept = isTRUE(s[["shares_intercept"]]))
     })
     slope_seen <- rep(FALSE, length(fes_use))
     for (s in slopes_use) {
       d <- s$fe_index + 1L
-      if (d < 1L || d > length(fes_use)) next
       if (!slope_seen[d]) fe_has_intercept[d] <- FALSE
       fe_has_intercept[d] <- fe_has_intercept[d] || isTRUE(s$include_intercept)
       slope_seen[d] <- TRUE

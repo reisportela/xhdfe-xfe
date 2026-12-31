@@ -71,6 +71,14 @@ struct ClusterPasses {
 
 bool cluster_shared_passes_enabled();
 
+// The passes over the absorbed columns after an absorption (24dec2026): whether the certificate reads each block of
+// the original columns, and of the level sums, once for all its sums; whether a column far from the omission threshold
+// is kept without reading it whole; whether the first stage of an IV fit is read by columns; and, on Apple arm64,
+// whether the kernels of moment_kernels.hpp form the normal equations and the clustered scores. A fit without weights
+// and without instruments keeps its bits; the others agree to rounding. XHDFE_FUSED_PASSES=0, read once per process,
+// keeps the separate passes.
+bool fused_passes_enabled();
+
 // CPU overheads C1 (perf/cpu-overheads-20261130): while an OlsComparableScope opened with `on` lives on this
 // thread, the contiguous cluster path of compute_covariance (non-decreasing identifiers, at most 8 columns) forms
 // the meat in one pass over request-independent blocks of rows, combined in block order: each cluster's score is
@@ -89,6 +97,20 @@ private:
 };
 
 bool ols_fused_cluster_active() noexcept;
+
+// While one opened with `on` lives on this thread, the projection of the fit came from the CUDA device: its one-way
+// clustered covariance may take the fixed final sum that a fit on the CPU takes (29dec2026). The configured device does
+// not say so: a build whose default is CUDA repeats on the CPU without one.
+class OlsDeviceFitScope {
+public:
+    explicit OlsDeviceFitScope(bool on) noexcept;
+    ~OlsDeviceFitScope();
+    OlsDeviceFitScope(const OlsDeviceFitScope&) = delete;
+    OlsDeviceFitScope& operator=(const OlsDeviceFitScope&) = delete;
+
+private:
+    bool previous_;
+};
 
 // True while an OlsComparableScope opened with `on` lives on this thread (a reghdfe-comparable fit): the gate of
 // the CPU-overheads changes that move last bits (F1, the chunked fit statistics), each with its own switch.

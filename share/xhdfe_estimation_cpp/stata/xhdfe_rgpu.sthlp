@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 2.43.0 17dec2026}{...}
+{* *! version 2.47.0 31dec2026}{...}
 {vieweralsosee "xhdfeupload" "help xhdfeupload"}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {title:xhdfe, rgpu}
@@ -30,6 +30,9 @@ Weights, factor and time-series syntax, weighted or slope fixed effects,
 multiway clustering, saved effects and residuals are unavailable on this route.{p_end}
 
 {pstd}{opt tolerance(#)} defaults to 1e-8 and {opt maxiter(#)} to 100000.
+A numerical expression, including one in quotes such as {cmd:tolerance("1/100")},
+is accepted. Spaces between digits of a number, variable names and function calls
+give {cmd:r(198)}.
 Both require positive values. See {help xhdfeupload} for the Stata 16 or later,
 Linux x86-64, Python and CUDA requirements.{p_end}
 
@@ -52,6 +55,10 @@ request. After upload, automatic selection honours the resolved backend,
 including the session list and the legacy Stata global
 {cmd:XHDFE_GPU_BACKEND}. It uses the conventional estimator when the
 resolved backend is CPU or Metal.{p_end}
+
+{pstd}Automatic selection accepts the usual {cmd:xhdfe} display option
+{opt fvwrap(#)} with a nonnegative integer. Explicit {cmd:rgpu} does not
+accept this option.{p_end}
 
 {pstd}{cmd:if} evaluates numeric expressions on the snapshot. Use exact
 column names, numeric literals, {cmd:_n}, {cmd:_N}, parentheses, arithmetic,

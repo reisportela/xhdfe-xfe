@@ -104,14 +104,16 @@ int forced_decline_stage() {
 // The adapter's last exit, reached when the setup or the reporting of a
 // decline throws: the attempt is declined and the outcome says so without
 // allocating (a decline already recorded keeps its reason and iterations);
-// the final trace line is written only if that still works.
+// the final trace line is written only if that still works, and where it is
+// this attempt's to write (final_line).
 std::optional<AbsorptionResult> decline_last_resort(ReducedPcgOutcome* outcome, const char* reason,
-                                                    int iterations) noexcept {
+                                                    int iterations, bool final_line = true) noexcept {
     if (outcome != nullptr && outcome->status != 2) {
         outcome->status = 2;
         outcome->reason = reason;
         outcome->iterations = iterations;
     }
+    if (!final_line) return std::nullopt;
     try {
         const char* recorded = outcome != nullptr ? outcome->reason : reason;
         const int spent = outcome != nullptr ? outcome->iterations : iterations;
@@ -381,6 +383,12 @@ int replacement_compare_requested() {
 bool injected_replacement_failure() {
     const char* e = std::getenv("XHDFE_TEST_REDUCED_PCG_CUDA_FAIL");
     return e != nullptr && std::string(e) == "replacement";
+}
+// XHDFE_TEST_REDUCED_PCG_CUDA_JOINT (tests only, read at every attempt). certificate: the certificate refuses an
+// attempt whose joint factor was applied, and no other. memory: the attempt that follows a stall has no memory to start.
+bool injected_joint_refusal(const char* how) {
+    const char* e = std::getenv("XHDFE_TEST_REDUCED_PCG_CUDA_JOINT");
+    return e != nullptr && std::strcmp(e, how) == 0;
 }
 bool replacement_fault_now() {
     static std::atomic<bool> fired{false};
@@ -919,32 +927,39 @@ void ReplacementCompare::compare(const rp::internal::Geometry& g, const rp::inte
 
 #if defined(XHDFE_READY_RESIDENT_TEST_API)
 enum class ResidentMode { Off, Lockstep, Device };
-struct ResidentRetry { const char* reason; };
+// automatic: no setting decided it. The fit then takes the device controller where its scope holds (resident_scope, in
+// the attempt), and the host controller, without a word, everywhere else.
+struct ResidentChoice { ResidentMode mode; bool automatic; };
+// admission: refused before any work of the controller, for its operator or its memory.
+struct ResidentRetry { const char* reason; bool admission = true; };
 
 bool resident_test_flag(const char* name) noexcept {
     const char* value = std::getenv(name);
     return value && std::strcmp(value, "1") == 0;
 }
 
-ResidentMode resident_mode(const HdfeOptions& options) noexcept {
+ResidentChoice resident_choice(const HdfeOptions& options) noexcept {
     // 2.37.1: the fit's request (reducedpcgdevice(), reduced_pcg_device) decides; Default leaves the environment
-    // variable, whose "lockstep" value stays a diagnostic of the study.
-    if (options.reduced_pcg_device == ReducedPcgRequest::On) return ResidentMode::Device;
-    if (options.reduced_pcg_device == ReducedPcgRequest::Off) return ResidentMode::Off;
+    // variable, whose "lockstep" value stays a diagnostic of the study. Without either, the built-in value (on).
+    if (options.reduced_pcg_device == ReducedPcgRequest::On) return {ResidentMode::Device, false};
+    if (options.reduced_pcg_device == ReducedPcgRequest::Off) return {ResidentMode::Off, false};
     const char* value = runtime_value("XHDFE_READY_RESIDENT_TEST");
     using namespace optimisation;
     const auto source = setting_source("XHDFE_READY_RESIDENT_TEST", Environment);
     if (value && std::strcmp(value, "lockstep") == 0) {
         configure(Feature::Device, 2, source);
-        return ResidentMode::Lockstep;
+        return {ResidentMode::Lockstep, false};
     }
     if (value && std::strcmp(value, "device") == 0) {
         configure(Feature::Device, 1, source);
-        return ResidentMode::Device;
+        return {ResidentMode::Device, false};
     }
-    configure(Feature::Device, 0,
-              value && std::strcmp(value, "off") == 0 ? source : Builtin);
-    return ResidentMode::Off;
+    if (value && *value != '\0') {  // "off", and "0" as before: any other value set there
+        configure(Feature::Device, 0, source);
+        return {ResidentMode::Off, false};
+    }
+    // The shape of the problem decides it, in the attempt, which records the choice (Automatic).
+    return {kReducedPcgDeviceBuiltIn ? ResidentMode::Device : ResidentMode::Off, kReducedPcgDeviceBuiltIn};
 }
 
 #endif
@@ -967,11 +982,12 @@ struct GpuIterativeOperator {
     bool replaced_on_device = false;
 #if defined(XHDFE_READY_RESIDENT_TEST_API)
     ResidentMode resident_mode = ResidentMode::Off;
+    bool resident_automatic = false;
     resident_test::Residence resident_trace{};
     resident_test::Residence& residence() noexcept { return resident_trace; }
     void test_late_refusal(int iteration) const {
         if (iteration == 0 && resident_test_flag("XHDFE_TEST_READY_RESIDENT_LATE"))
-            throw ResidentRetry{"late"};
+            throw ResidentRetry{"late", false};
     }
     reduced_cuda::Operator& op_for_shadow() const {
         if (!op) throw reduced_cuda::Error(reduced_cuda::ErrorKind::Unavailable, "CUDA resident test: empty operator");
@@ -984,11 +1000,12 @@ struct GpuIterativeOperator {
         if (resident_mode == ResidentMode::Off) return;
         const auto& s = resident_trace;
         std::fprintf(stderr,
-                     "xhdfe resident_test event=accepted mode=%s device_resident=1 search=%d replacement=%d "
+                     "xhdfe resident_test event=accepted mode=%s selection=%s device_resident=1 search=%d replacement=%d "
                      "partial_transfers=%d formed_passes=%d compared_stages=%zu compared_partials=%zu audit_d2h=%zu "
                      "seed_h2d=%zu partial_d2h=%zu formed_d2h=%zu final_d2h=%zu extra_device_bytes=%zu "
                      "upload_ms=%.6f wait_partials_ms=%.6f cpu_fold_ms=%.6f formed_ms=%.6f final_ms=%.6f\n",
-                     resident_mode == ResidentMode::Lockstep ? "lockstep" : "device", s.search_calls, s.replacement_calls,
+                     resident_mode == ResidentMode::Lockstep ? "lockstep" : "device",
+                     resident_automatic ? "automatic" : "request", s.search_calls, s.replacement_calls,
                      s.partial_downloads, s.formed_downloads, s.compared_stages, s.compared_partials, s.audit_bytes,
                      s.seed_bytes, s.partial_bytes, s.formed_bytes, s.final_bytes, s.extra_device_bytes,
                      s.setup_ms, s.wait_partials_ms, s.fold_ms, s.formed_ms, s.final_ms);
@@ -1199,7 +1216,9 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
     gpu_operator.compare = compare;
     gpu_operator.fail_at_replacement = injected_replacement_failure();
 #if defined(XHDFE_READY_RESIDENT_TEST_API)
-    gpu_operator.resident_mode = resident_mode(options);
+    const ResidentChoice resident = resident_choice(options);
+    gpu_operator.resident_mode = resident.mode;
+    gpu_operator.resident_automatic = resident.automatic;
     gpu_operator.residence().timing = trace > 0;
     gpu_operator.residence().lockstep = gpu_operator.resident_mode == ResidentMode::Lockstep;
 #else
@@ -1253,7 +1272,8 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
             lines << '\n';
         }
     };
-    auto finish = [&](const std::string& fields) {
+    // kept: where a line that is not the tier's last is put, beside the trace.
+    auto finish = [&](const std::string& fields, bool final_line = true, std::string* kept = nullptr) {
         if (trace > 0) {
             std::cerr << lines.str();
             lines.str("");
@@ -1419,37 +1439,57 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
                << " shadow_seconds=" << q.shadow_seconds << '\n';
             std::cerr << ql.str();
         }
-        reduced_pcg_final_line(fields + " backend=cuda seconds=" + std::to_string(since(start)));
+        std::string last = fields + " backend=cuda seconds=" + std::to_string(since(start));
+        if (final_line) {
+            reduced_pcg_final_line(last);
+        } else if (trace > 0) {
+            std::cerr << "xhdfe reduced_cuda event=joint_discarded " << last << '\n';
+            if (kept != nullptr) *kept = std::move(last);
+        }
     };
+    const bool joint_automatic = outcome != nullptr && outcome->joint_cuda_requested && outcome->joint_cuda_automatic;
     const auto joint_trace = [&](const char* decision, const char* reason) {
         if (trace <= 0 || !joint) return;
         const auto& er = report.escalation;
         std::fprintf(stderr,
-            "xhdfe reduced_cuda event=cpu_joint decision=%s reason=%s probe=%s probe_k=%d "
+            "xhdfe reduced_cuda event=cpu_joint decision=%s reason=%s selection=%s probe=%s probe_k=%d "
             "factor=%s factor_step=%s factor_reason=%s builds=%d reuses=%d applications=%d "
-            "restart_steps=%d begun_steps=%d build_seconds=%.9f precondition_seconds=%.9f seconds=%.9f\n",
-            decision, reason, er.probe_decision, er.probe_iteration,
+            "restart_steps=%d begun_steps=%d reopened=%d failure=%s operator_passes=%d verdict_passes=%d null_columns=%d null_directions=%d "
+            "null_build_seconds=%.9f build_seconds=%.9f precondition_seconds=%.9f seconds=%.9f\n",
+            decision, reason, joint_automatic ? "automatic" : "request", er.probe_decision, er.probe_iteration,
             rp::escalation::status_name(joint->status()), rp::escalation_step_name(joint->step()),
             joint->reason(), joint->builds(), joint->reuses(), er.applications,
-            er.steps, joint_steps, er.build_seconds, er.precondition_seconds, since(start));
+            er.steps, joint_steps, er.reopened, er.failure, er.operator_passes, er.verdict_passes, er.null_lanes, er.null_classes, er.null_seconds,
+            er.build_seconds, er.precondition_seconds, since(start));
+        std::ostringstream records;
+        records.precision(10);
+        for (int i = 0; i < er.record_count; ++i) {
+            const rp::VerdictRecord& v = er.records[i];
+            records << "xhdfe reduced_cuda event=joint_verdict col=" << v.column << " k=" << v.iteration
+                    << " restart=" << (v.restart ? 1 : 0) << " new_start=" << (v.new_start ? 1 : 0)
+                    << " replaced=" << (v.replaced ? 1 : 0)
+                    << " candidate=" << (v.candidate ? 1 : 0) << " operator_pass=" << (v.operator_pass ? 1 : 0)
+                    << " passed=" << (v.passed ? 1 : 0) << " chat=" << v.chat << " s=" << v.s << " rz=" << v.rz
+                    << " energy=" << v.energy << " t=" << v.t << " l=" << v.l << '\n';
+        }
+        std::cerr << records.str();
     };
-    const auto record_joint = [&](bool accepted, const char* failure) {
+    const auto record_joint = [&](bool accepted, const char* failure, optimisation::Alternative next) {
         if (!joint || !joint_probed) return;
         using namespace optimisation;
         const auto& er = report.escalation;
         // Package G (G3): the teams that built the factor, before the return below; a fit that restarts after
         // this tier withdraws them with the tier's phase (cuda_tier_phase, in the regressor).
-        fold_joint_teams(*joint, accepted, er.applications > 0, er.built, failure, accepted ? FullOperator : Baseline);
+        fold_joint_teams(*joint, accepted, er.applications > 0, er.built, failure, next);
         optimisation::start(Feature::JointCuda);
         if (accepted && er.applications > 0) return;  // accepted only at final fit publication
         if (!accepted && joint->status() == rp::escalation::Status::Built) {
-            reject(Feature::JointCuda, failure, Baseline);
+            reject(Feature::JointCuda, failure, next);
         } else if (joint->status() != rp::escalation::Status::None &&
                    joint->status() != rp::escalation::Status::Built) {
-            reject(Feature::JointCuda, joint->reason(), accepted ? FullOperator : Baseline);
+            reject(Feature::JointCuda, joint->reason(), next);
         } else {
-            state(Feature::JointCuda, NotTriggered, er.probes ? er.probe_decision : failure,
-                  accepted ? FullOperator : Baseline);
+            state(Feature::JointCuda, NotTriggered, er.probes ? er.probe_decision : failure, next);
         }
     };
     // The outcome is recorded first, without allocating; the trace after it.
@@ -1460,7 +1500,11 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
             optimisation::start(Feature::Companion);
             reject(Feature::Companion, reason);
         }
-        if (gpu_operator.replaced_on_device) {
+        bool replaced_on_device = gpu_operator.replaced_on_device;
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+        replaced_on_device |= gpu_operator.residence().replacement_calls > 0;
+#endif
+        if (replaced_on_device) {
             optimisation::start(Feature::CudaReplace);
             reject(Feature::CudaReplace, reason);
         }
@@ -1469,13 +1513,14 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
             reject(Feature::Device, reason);
         }
 #endif
-        record_joint(false, reason);
+        record_joint(false, reason, Baseline);
         declined_iterations = std::max(report.iterations, joint_steps);
         if (outcome != nullptr) {
             outcome->status = 2;
             outcome->reason = reason;
+            outcome->declined_column = report.decline_column;
             outcome->iterations = declined_iterations;
-            outcome->joint_cuda_discarded = joint_steps;
+            outcome->joint_cuda_discarded = joint_automatic ? 0 : joint_steps;
         }
         joint_trace("discarded", reason);
         plan();
@@ -1485,7 +1530,10 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
         fields.precision(10);
         fields << "status=declined reason=" << reason << " column=" << report.decline_column
                << " iterations=" << report.iterations << " rel=" << rel;
-        finish(fields.str());
+        // Not the last word where a second attempt follows a stall, nor in that one: absorb_reduced_pcg_cuda has it.
+        const bool second = outcome != nullptr && outcome->joint_cuda_stalled >= 0;
+        const bool stalled = outcome != nullptr && outcome->joint_cuda_on_stall && std::strcmp(reason, "stall") == 0;
+        finish(fields.str(), !second && !stalled, stalled ? &outcome->stalled_line : nullptr);
         return std::nullopt;
     };
 
@@ -1554,6 +1602,20 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
         problem.cols = cols;
         problem.columns = columns.data();
         problem.residuals = residuals.data();
+        rp::Effects effects;
+        if (outcome != nullptr && outcome->keep_effects) {
+            result.fe_alpha_y.resize(static_cast<std::size_t>(k));
+            result.fe_alpha_X.resize(static_cast<std::size_t>(k));
+            for (int b = 0; b < k; ++b) {
+                Eigen::VectorXd& of_y = result.fe_alpha_y[static_cast<std::size_t>(b)];
+                Eigen::MatrixXd& of_X = result.fe_alpha_X[static_cast<std::size_t>(b)];
+                of_y.resize(levels[static_cast<std::size_t>(b)]);
+                of_X.resize(levels[static_cast<std::size_t>(b)], p);
+                effects.of.push_back(of_y.data());
+                for (int j = 0; j < p; ++j) effects.of.push_back(of_X.col(j).data());
+            }
+            problem.effects = &effects;
+        }
 
         HdfeOptions mlsmr_view = options;
         mlsmr_view.absorption_method = AbsorptionMethod::Mlsmr;
@@ -1574,12 +1636,26 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
         config.force_decline_geometry = stage == 1;
         config.force_decline_iterate = stage == 2;
         recurrence_chat_hook(config);
+#ifdef XHDFE_TEST_ZERO_CURVATURE_AT
+        config.test_zero_curvature_at = XHDFE_TEST_ZERO_CURVATURE_AT;  // builds for tests only
+#endif
         if (qualification) {
             // The qualification mode reads the controller's tau and chat at every iteration.
             qualification->problem = &problem;
             config.iteration_context = qualification.get();
             config.on_iteration = &ReplacementCompare::hook_entry;
         }
+#if RPCG_RHS_GROUPS
+        // The right-hand sides in groups of columns, in the scope of the CPU tier (29dec2026): the same means,
+        // corrections, partial sums and statistics, bit for bit. The lockstep controller keeps the original pass.
+        bool rhs_requested = false;
+        if (k <= 4 && !config.companion && !qualification && !stage && problem.effects == nullptr &&
+            options.auto_intent && options.comparable_intent && !options.retain_fixed_effects &&
+            options.tolerance_mode == ToleranceMode::ReghdfeComparable) {
+            config.rhs_groups = reduced_pcg_rhs_groups_enabled(rhs_requested);
+            config.rhs_groups_trace = trace > 0 || sparse_rank::profile_enabled();
+        }
+#endif
 
         stamp(tier_clocks.solve_from);
         controller_started = true;
@@ -1593,13 +1669,18 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
         const auto published = [&] {
             if (outcome != nullptr && outcome->joint_cuda_requested) {
                 using namespace optimisation;
-                const bool scope = k == 3 && cols > 8 && !compare && !stage && !lockstep_requested &&
+                const bool scope = (outcome->joint_cuda_stalled >= 0 ||
+                                    reduced_pcg_joint_cuda_on_request(static_cast<std::size_t>(k), cols)) &&
+                    !compare && !stage && !lockstep_requested &&
                     gpu_operator.test_failure == reduced_cuda::TestFailure::None && !gpu_operator.fail_at_replacement;
                 const bool applies = scope && reduced_pcg_joint_applies(options, accept_trigger);
+                if (joint_automatic) configure(Feature::JointCuda, applies, Automatic);
                 gate(Feature::JointCuda, applies, scope ? "stop_rule_or_joint_off" : "controller_scope");
                 if (applies) {
                     try {
-                        joint = std::make_unique<rp::escalation::FactorEscalation>(rp::escalation::product_constants());
+                        rp::escalation::Constants constants = rp::escalation::product_constants();
+                        constants.dense_border = constants.short_columns = false;
+                        joint = std::make_unique<rp::escalation::FactorEscalation>(constants);
                         joint->set_team(threads, hooks);
                     } catch (const std::bad_alloc&) {
                         joint.reset();
@@ -1610,10 +1691,18 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
             if (joint) {
                 config.escalation = joint.get();
                 config.escalation_tol = effective_tolerance(options);
+                config.joint_null = reduced_pcg_joint_null_enabled();
+                config.joint_stalled_column = outcome->joint_cuda_stalled;
+                const std::uint64_t hooks_word = reduced_pcg_joint_hook_word();  // tests only: 0 without the hooks
+                config.test_joint_force = (hooks_word & 0x100U) != 0U;
+                config.test_joint_count_fail = (hooks_word & 0x400U) != 0U;
+                config.test_joint_fail = static_cast<int>(hooks_word & 0xffU);
                 const auto joint_bytes = reduced_cuda::host_sum({gpu_operator.adapter_bytes, sizeof(gpu_operator),
                     reduced_cuda::Operator::host_state_bytes(), sizeof(*joint)});
                 report = hdfe::reduced_cuda_controller::solve<true>(problem, config, gpu_operator,
                     solve_trace, joint_bytes, &joint_steps, &joint_probed);
+            } else if (outcome != nullptr && outcome->joint_cuda_stalled >= 0) {
+                report.decline = rp::Decline::Stall;  // no factor for it here: it would stall as the first attempt did
             } else {
                 report = hdfe::reduced_cuda_controller::solve(problem, config, gpu_operator, solve_trace);
             }
@@ -1621,8 +1710,9 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
 #if defined(XHDFE_READY_RESIDENT_TEST_API)
         int resident_team = 1, resident_workers = 1;
         const auto restore = [&](const char* why) {
-            std::fprintf(stderr, "xhdfe resident_dispatch event=published reason=%s discarded_search=%d\n",
-                         why, gpu_operator.residence().search_calls);
+            if (!resident.automatic || trace > 0)
+                std::fprintf(stderr, "xhdfe resident_dispatch event=published reason=%s discarded_search=%d\n",
+                             why, gpu_operator.residence().search_calls);
             gpu_operator.release();
             gpu_operator.saved = {};
             gpu_operator.admission = {};
@@ -1632,16 +1722,35 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
             tier_clocks.products = {};
             published();
         };
-        if (gpu_operator.resident_mode == ResidentMode::Off) {
+        const bool resident_scope = gpu_operator.resident_mode != ResidentMode::Off &&  // off: nothing below is consulted
+            k == 3 && cols >= 5 && cols <= 7 && eliminated == 0 && config.chat_stop > 0.0 && replacement_switch() && !compare &&
+            gpu_operator.test_failure == reduced_cuda::TestFailure::None && !gpu_operator.fail_at_replacement && !stage &&
+            problem.effects == nullptr;  // the device controller does not hand them over
+        // After a stall the host's controller takes the factor; the device's row keeps what the first attempt wrote.
+        const bool stalled = outcome != nullptr && outcome->joint_cuda_stalled >= 0;
+        if (resident.automatic && !stalled)
+            optimisation::configure(optimisation::Feature::Device, resident_scope, optimisation::Automatic);
+        if (stalled) {
+            gpu_operator.resident_mode = ResidentMode::Off;
+            published();
+        } else if (gpu_operator.resident_mode == ResidentMode::Off) {
             optimisation::off(optimisation::Feature::Device);
             published();
-        } else if (k != 3 || cols != 5 || eliminated != 0 || !(config.chat_stop > 0.0) || !replacement_switch() || compare ||
-                   gpu_operator.test_failure != reduced_cuda::TestFailure::None || gpu_operator.fail_at_replacement || stage) {
-            optimisation::gate(optimisation::Feature::Device, false, "scope");
-            restore("scope");
+        } else if (!resident_scope) {
+            optimisation::gate(optimisation::Feature::Device, false, "scope",
+                               resident.automatic ? optimisation::HostController : optimisation::NoAlternative);
+            if (resident.automatic) {
+                gpu_operator.resident_mode = ResidentMode::Off;
+                published();
+            } else {
+                restore("scope");
+            }
         } else {
+            optimisation::Row before;
+            if (optimisation::current) before = (*optimisation::current)[optimisation::Feature::Device];
             optimisation::start(optimisation::Feature::Device);
             const char* retry = nullptr;
+            bool admission = false;
             try {
                 ParallelWorkObserver experiment;
                 rp::Config alternate = config;
@@ -1652,7 +1761,11 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
                     report = hdfe::ready_resident_shadow::solve(problem, alternate, gpu_operator, solve_trace);
                 const auto count = gpu_operator.residence().search_calls + gpu_operator.residence().replacement_calls;
                 const bool lockstep = gpu_operator.resident_mode == ResidentMode::Lockstep;
-                if (!report.solved) retry = rp::decline_name(report.decline);
+                // The two controllers take the same steps bit for bit, so the host's would decline at the same one: the
+                // automatic choice does not repeat them (memory apart). A request still does, as before.
+                if (!report.solved)
+                    retry = resident.automatic && report.decline != rp::Decline::Memory
+                                ? nullptr : rp::decline_name(report.decline);
                 else if (!gpu_operator.used_residence()) retry = "no_gpu_work";
                 else if (gpu_operator.statistics().calls != (lockstep ? count : 0)) retry = "unexpected_host_calls";
                 else {
@@ -1661,10 +1774,12 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
                 }
             } catch (const ResidentRetry& signal) {
                 retry = signal.reason;
+                admission = signal.admission;
             } catch (const std::bad_alloc&) {
                 retry = "memory";
             } catch (const std::length_error&) {
                 retry = "resident_budget";
+                admission = true;
             } catch (const resident_test::Mismatch&) {
                 retry = "resident_mismatch";
             } catch (const reduced_cuda::Error& error) {
@@ -1672,7 +1787,14 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
                 retry = decline_reason(error.kind());
             }
             if (retry) {
-                optimisation::reject(optimisation::Feature::Device, retry);
+                if (admission && resident.automatic) {
+                    // Its admission is part of the choice: refused there, it was not eligible and nothing was attempted.
+                    if (optimisation::current) (*optimisation::current)[optimisation::Feature::Device] = before;
+                    optimisation::configure(optimisation::Feature::Device, 0, optimisation::Automatic);
+                    optimisation::gate(optimisation::Feature::Device, false, retry, optimisation::HostController);
+                } else {
+                    optimisation::reject(optimisation::Feature::Device, retry);
+                }
                 restore(retry);
             }
         }
@@ -1700,6 +1822,19 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
         if (qualification && qualification->divergent) return decline("replacement_divergence", -1.0);
         if (stage == 3) return decline("forced", -1.0);
 
+        if (problem.effects != nullptr) {
+            result.fe_group_ids.resize(static_cast<std::size_t>(k));  // the certificate may take the codes over
+            std::vector<char> failed(static_cast<std::size_t>(k), 0);
+            team.run(k, [&](int b) {
+                try {
+                    result.fe_group_ids[static_cast<std::size_t>(b)] = compact[static_cast<std::size_t>(b)].codes;
+                } catch (...) {
+                    failed[static_cast<std::size_t>(b)] = 1;
+                }
+            });
+            if (std::find(failed.begin(), failed.end(), 1) != failed.end()) throw std::bad_alloc();
+        }
+
         result.iterations = report.iterations;
         result.converged = true;
         result.fe_levels = levels;  // distinct ids per effect, in the input order (feeds the DoF)
@@ -1725,7 +1860,8 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
         const double rel = result.abs_residual_rel;
         if (stage == 4) return decline("forced", rel);
         const bool certified = result.converged && result.precision_certified &&
-                               hdfe::detail::ieee_finite(rel);
+                               hdfe::detail::ieee_finite(rel) &&
+                               !(report.escalation.applications > 0 && injected_joint_refusal("certificate"));
         if (!certified) return decline("certificate", rel);
         if (!(rel <= accept_trigger)) return decline("trigger", rel);
 
@@ -1763,7 +1899,7 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
         joint_trace(report.escalation.applications > 0 ? "accepted" : "not_used", "none");
         finish(fields.str());
 #if defined(XHDFE_READY_RESIDENT_TEST_API)
-        gpu_operator.resident_receipt();
+        if (!resident.automatic || trace > 0) gpu_operator.resident_receipt();
 #endif
         // Nothing below can throw: the publication and the accepted outcome
         // come last, so that a failure above is a decline with nothing published.
@@ -1780,8 +1916,11 @@ std::optional<AbsorptionResult> attempt_reduced_pcg_cuda(
             outcome->joint_cuda_applications = report.escalation.applications;
         }
         using namespace optimisation;
-        record_joint(true, "none");
+        record_joint(true, "none", FullOperator);
         if (chat_stop > 0.0) accept(Feature::ChatStop, chat_stop);
+#if RPCG_RHS_GROUPS
+        if (rhs_requested && report.rhs_groups_used) setting_used("XHDFE_REDUCED_PCG_RHS_GROUPS");
+#endif
         if (current && (*current)[Feature::Companion].request == 1.0 && report.iterations > 0) {
             optimisation::start(Feature::Companion);
             accept(Feature::Companion, accept_trigger);
@@ -1835,13 +1974,55 @@ bool reduced_pcg_cuda_enabled() noexcept {
 std::optional<AbsorptionResult> absorb_reduced_pcg_cuda(
     const Eigen::Ref<const Eigen::VectorXd>& y,const Eigen::Ref<const Eigen::MatrixXd>& X,
     const std::vector<Eigen::VectorXi>& fes,const HdfeOptions& options,double trigger,ReducedPcgOutcome* outcome) {
-    int declined=0;
-    try{return attempt_reduced_pcg_cuda(y,X,fes,options,trigger,outcome,declined);}
-    catch(const reduced_cuda::Error& error){
-        if(error.kind()==reduced_cuda::ErrorKind::Fatal)throw;
-        return decline_last_resort(outcome,decline_reason(error.kind()),declined);
-    }catch(const std::bad_alloc&){return decline_last_resort(outcome,"memory",declined);}
-    catch(const std::exception&){return decline_last_resort(outcome,"exception",declined);}
+    const auto attempt=[&]()->std::optional<AbsorptionResult>{
+        int declined=0;
+        // As in the attempt's own decline: the final line is not that of a second attempt, nor of a stall that has one after it.
+        const auto refused=[&](const char* reason){
+            const bool waits=outcome!=nullptr&&(outcome->joint_cuda_stalled>=0||
+                (outcome->joint_cuda_on_stall&&outcome->status==2&&std::strcmp(outcome->reason,"stall")==0));
+            return decline_last_resort(outcome,reason,declined,!waits);
+        };
+        try{
+            if(outcome!=nullptr&&outcome->joint_cuda_stalled>=0&&injected_joint_refusal("memory"))throw std::bad_alloc();
+            return attempt_reduced_pcg_cuda(y,X,fes,options,trigger,outcome,declined);
+        }catch(const reduced_cuda::Error& error){
+            if(error.kind()==reduced_cuda::ErrorKind::Fatal)throw;
+            return refused(decline_reason(error.kind()));
+        }catch(const std::bad_alloc&){return refused("memory");}
+        catch(const std::exception&){return refused("exception");}
+    };
+    if(outcome==nullptr||!outcome->joint_cuda_on_stall)return attempt();
+    // The joint factor with no setting: after a stall, and no other decline, the tier runs once more from the original
+    // data, with the factor or not at all. If that attempt does not end accepted either, the fit goes on as after the
+    // stall, whose final line it writes, and what the second attempt spent does not count.
+    bool again=reduced_pcg_joint_applies(options,trigger)&&replacement_compare_requested()==0;
+#if defined(XHDFE_READY_RESIDENT_TEST_API)
+    again=again&&resident_choice(options).mode!=ResidentMode::Lockstep;
+#endif
+    outcome->joint_cuda_on_stall=again;
+    const auto since_start=[start=std::chrono::steady_clock::now()]{
+        return std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    };
+    const bool traced=reduced_pcg_trace_level()>0;
+    optimisation::gate(optimisation::Feature::JointCuda,outcome->joint_cuda_on_stall,"stop_rule_or_joint_off");
+    optimisation::ReplaceableAttempt without_factor;
+    auto result=attempt();
+    if(result||!outcome->joint_cuda_on_stall||std::strcmp(outcome->reason,"stall")!=0)return result;
+    without_factor.settle();
+    ReducedPcgOutcome stalled=std::move(*outcome);  // no allocation: nothing here may throw
+    const double first_seconds=since_start();
+    if(traced)std::fprintf(stderr,"xhdfe reduced_cuda event=stall_retry iterations=%d seconds=%g\n",stalled.iterations,first_seconds);
+    *outcome=ReducedPcgOutcome{};
+    outcome->joint_cuda_requested=outcome->joint_cuda_automatic=true;
+    outcome->joint_cuda_stalled=std::max(0,stalled.declined_column);
+    result=attempt();
+    if(result){without_factor.replace("stall",optimisation::FullOperator);return result;}
+    if(traced)std::fprintf(stderr,"xhdfe reduced_cuda event=stall_retry_declined reason=%s iterations=%d seconds=%g\n",
+        outcome->reason,outcome->iterations,since_start()-first_seconds);
+    *outcome=std::move(stalled);
+    if(outcome->stalled_line.empty())return decline_last_resort(outcome,outcome->reason,outcome->iterations);
+    try{reduced_pcg_final_line(outcome->stalled_line);}catch(...){}
+    return std::nullopt;
 }
 } // namespace detail
 } // namespace hdfe

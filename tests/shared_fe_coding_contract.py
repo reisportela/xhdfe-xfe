@@ -60,6 +60,9 @@ import tempfile
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
+
 REQUIRED = (
     "absorption_method_used", "abs_residual_", "abs_residual_rel_", "any_omitted_",
     "auto_routing_retry_abs_residual_rel_", "auto_routing_retry_eligible_",
@@ -289,6 +292,9 @@ def child(args) -> int:
 
 def launch(script, module, out, label, scenario, extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("XHDFE_")}
+    # The absorption scope of the base module, which the weighted fits left on 23dec2026
+    # (tests/comparable_full_scope_contract.py).
+    env.update(LATER, XHDFE_COMPARABLE_FULL_SCOPE="0")
     env.update({"XHDFE_GPU_BACKEND": "cpu", "XHDFE_ABSORPTION_CACHE_MODE": "off",
                 "XHDFE_FE_STRUCTURE_MODE": "off", "XHDFE_MOBILITY_MODE": "off",
                 "XHDFE_PROFILE_CPU": "1", "XHDFE_REDUCED_PCG_TRACE": "1",

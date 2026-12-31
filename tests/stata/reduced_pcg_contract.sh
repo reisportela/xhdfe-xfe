@@ -19,7 +19,7 @@ CUDA=${3:-}
 STATA=${STATA:-stata-mp}
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
-case "$(sed -n 's/^constexpr bool kReducedPcgCudaBuiltIn = \(true\|false\);.*$/\1/p' "$HERE/../../src/reduced_schur_pcg_entry.hpp")" in
+case "$(sed -nE 's/^constexpr bool kReducedPcgCudaBuiltIn = (true|false);.*$/\1/p' "$HERE/../../src/reduced_schur_pcg_entry.hpp")" in
   true) B=1 ;;
   false) B=0 ;;
   *) echo "cannot read kReducedPcgCudaBuiltIn in $HERE/../../src/reduced_schur_pcg_entry.hpp" >&2; exit 2 ;;
@@ -38,7 +38,7 @@ leg() {
   local vars=()
   while [ "$1" != "--" ]; do vars+=("$1"); shift; done
   shift
-  "${clean[@]}" "${vars[@]}" "$STATA" -q -b do reduced_pcg_contract.do "$@" 2> "trace_${name}.txt"
+  "${clean[@]}" ${vars[@]+"${vars[@]}"} "$STATA" -q -b do reduced_pcg_contract.do "$@" 2> "trace_${name}.txt"
   mv reduced_pcg_contract.log "log_${name}.log"
   if grep -q "^RPCG_PASS" "log_${name}.log"; then
     echo "PASS $name"
@@ -47,9 +47,9 @@ leg() {
   fi
 }
 TRACE='reduced_pcg_trace(1)'
-leg battery_on "RPCG_SETTINGS=$TRACE" "${gpu[@]}" -- battery on
-leg battery_off "RPCG_SETTINGS=reduced_pcg(off)" "${gpu[@]}" -- battery off
-leg battery_declined "RPCG_SETTINGS=$TRACE" XHDFE_TEST_REDUCED_PCG_DECLINE=iterate "${gpu[@]}" -- battery declined
+leg battery_on "RPCG_SETTINGS=$TRACE" ${gpu[@]+"${gpu[@]}"} -- battery on
+leg battery_off "RPCG_SETTINGS=reduced_pcg(off)" ${gpu[@]+"${gpu[@]}"} -- battery off
+leg battery_declined "RPCG_SETTINGS=$TRACE" XHDFE_TEST_REDUCED_PCG_DECLINE=iterate ${gpu[@]+"${gpu[@]}"} -- battery declined
 leg compare -- compare
 leg firststage_on "RPCG_SETTINGS=$TRACE" -- firststage on
 leg firststage_off "RPCG_SETTINGS=reduced_pcg(off)" -- firststage off

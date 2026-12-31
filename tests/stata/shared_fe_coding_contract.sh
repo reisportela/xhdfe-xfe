@@ -41,8 +41,9 @@ NEW=${2:?new package stata directory}
 OUT=${3:?new scratch directory}
 STATA=${STATA:-stata-mp}
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/later_switches.sh"
 if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
-mkdir -p "$OUT" && cp "$HERE/shared_fe_coding_contract.do" "$OUT/" && cd "$OUT" || exit 2
+mkdir -p "$OUT" && cp "$HERE/shared_fe_coding_contract.do" "$HERE/later_additions.do" "$OUT/" && cd "$OUT" || exit 2
 # The old package predates D10, so every leg runs with D10 off
 # (reduced_pcg_chat_stop(off)); D10 has its own contracts.
 clean=(env -u XHDFE_SPARSE_RANK -u XHDFE_SPARSE_RANK_VERIFY -u XHDFE_PROFILE_CPU
@@ -60,6 +61,7 @@ leg() {
   shift
   mkdir -p "$dir"
   ( cd "$dir" && "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "SF_SETTINGS=$every" \
+      "XH_LATER_SETTINGS=$(later_off "$pkg")" \
       "${vars[@]}" "$STATA" -q -b do ../shared_fe_coding_contract.do "$@" 2> stderr.txt )
   if grep -q "^SF_PASS" "$dir/shared_fe_coding_contract.log"; then
     echo "PASS $dir"

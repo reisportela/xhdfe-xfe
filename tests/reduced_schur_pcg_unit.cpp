@@ -1684,6 +1684,20 @@ int main(int argc, char** argv) {
         }
         CHECK(rp::admission_budget(1000, 1, 2) == (std::size_t{1} << 30), "admission floor");
         CHECK(rp::admission_budget(100000000, 3, 2) == std::size_t{16} * 100000000U * 5U, "admission formula");
+        // The CPU tier (24dec2026): a full group of eight columns at least, the pairs of effects where they are more
+        // than the effects, and with weights one more column and every entry twice. Never less than the rule above.
+        const std::size_t row = std::size_t{16} * 100000000U;
+        CHECK(rp::cpu_admission_budget(100000000, 2, 3, false) == row * 11U, "CPU admission: few columns");
+        CHECK(rp::cpu_admission_budget(100000000, 11, 3, false) == row * 14U, "CPU admission: as before");
+        CHECK(rp::cpu_admission_budget(100000000, 2, 5, false) == row * 18U, "CPU admission: pairs of effects");
+        CHECK(rp::cpu_admission_budget(100000000, 11, 4, true) == row * 24U, "CPU admission: weights");
+        CHECK(rp::cpu_admission_budget(100000000, 2, 15, true) == row * 32U, "CPU admission: the pairs count up to 24");
+        CHECK(rp::cpu_admission_budget(100000000, 2, 30, false) == row * 38U, "CPU admission: more than 24 effects");
+        for (int cols = 1; cols <= 20; ++cols)
+            for (int k = 1; k <= 12; ++k)
+                for (const bool weighted : {false, true})
+                    CHECK(rp::cpu_admission_budget(100000000, cols, k, weighted) >= rp::admission_budget(100000000, cols, k),
+                          "CPU admission below the rule by columns: %d columns, %d effects", cols, k);
 
         // Declined: 600 000 rows, two effects of 300 000 levels, 1024 blocks.
         // The transposed effect's private partial sums (4 B m_j bytes) put the

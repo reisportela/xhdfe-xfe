@@ -53,8 +53,9 @@ echo "reference: phase-4 marker=$REF_MARKER, outputs on a name collision $REF_CO
   "optsettings()=$REF_SETTINGS, empty-sample message of package H=$REF_EMPTY"
 STATA=${STATA:-stata-mp}
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/later_switches.sh"
 if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
-mkdir -p "$OUT" && cp "$HERE/esample_marker_contract.do" "$OUT/" && cd "$OUT" || exit 2
+mkdir -p "$OUT" && cp "$HERE/esample_marker_contract.do" "$HERE/later_additions.do" "$OUT/" && cd "$OUT" || exit 2
 clean=(env -u XHDFE_SPARSE_RANK -u XHDFE_SPARSE_RANK_VERIFY -u XHDFE_PROFILE_CPU
        -u XHDFE_REDUCED_PCG -u XHDFE_REDUCED_PCG_TRACE -u XHDFE_TEST_REDUCED_PCG_DECLINE
        -u XHDFE_ABSORPTION_CACHE -u XHDFE_ABSORPTION_CACHE_MODE -u XHDFE_GPU_BACKEND
@@ -68,7 +69,8 @@ leg() {
   while [ "$1" != "--" ]; do vars+=("$1"); shift; done
   shift
   mkdir -p "$dir"
-  ( cd "$dir" && "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "${vars[@]}" "$STATA" -q -b do \
+  ( cd "$dir" && "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "XH_LATER_SETTINGS=$(later_off "$pkg")" "${vars[@]}" \
+      "$STATA" -q -b do \
       ../esample_marker_contract.do "$@" 2> stderr.txt )
   if grep -q "^EM_PASS" "$dir/esample_marker_contract.log"; then
     echo "PASS $dir"
@@ -98,12 +100,28 @@ else leg cmp_d12 "$NEW" -- d12compare d12_new d12_old none "$REF_COL"; fi
 
 # What each fit case displays, line by line (the program's own commands are not
 # echoed inside a program, so a segment holds the case's output only).
-segments() { awk '/^EM_CASE_BEGIN /{on=1} on{print} /^EM_CASE_END /{on=0}' "$1"; }
+segments() { awk '/^EM_CASE_BEGIN /{on=1} on{print} /^EM_CASE_END /{on=0}' "$1" | later_messages; }
+# The same of the reference, whose header may be that of a package before 27dec2026 (later_header).
+reference_segments() { segments "$1" | later_header; }
+# Only the old display of the vanished level can differ. Keep the blank
+# line after the note and every other line, including the other cases.
+singletons_reference() {
+  reference_segments "$1" | awk '
+    /^EM_CASE_BEGIN / { active = ($2 == "fv_gone_singletons") }
+    active && $0 == "note: 8o.cat3 is probably collinear with the fixed effects (all partialled-out values are close to zero; tol = 1.0e-09)" {
+      notes++; next
+    }
+    active && $0 == "          8  |          0  (empty)" { rows++; next }
+    { print }
+    /^EM_CASE_END / { active = 0 }
+    END { if (notes != rows || notes > 1) print "EM_INVALID_SINGLETON_REFERENCE" }'
+}
 # Package T: package H's message in the case err_single, when the reference predates it (see above).
 EMPTY_MSG="xhdfe: no observations left for estimation (all observations may have been dropped as singletons)"
 case_lines() { awk -v c="$2" '$0 == "EM_CASE_BEGIN " c {on=1} on{print} index($0, "EM_CASE_END " c " ") == 1 {on=0}' "$1"; }
 without_empty() {
-  awk -v m="$EMPTY_MSG" '/^EM_CASE_BEGIN /{on=1; c=$2} on && !(c == "err_single" && $0 == m) {print} /^EM_CASE_END /{on=0}' "$1"
+  awk -v m="$EMPTY_MSG" '/^EM_CASE_BEGIN /{on=1; c=$2} on && !(c == "err_single" && $0 == m) {print} /^EM_CASE_END /{on=0}' "$1" |
+    later_messages
 }
 new_segments=segments
 note=""
@@ -116,11 +134,14 @@ if [ "$REF_EMPTY" -eq 0 ]; then
   new_segments=without_empty
   note="; err_single without package H's empty-sample message, which the reference predates"
 fi
+if case_lines fit_new/esample_marker_contract.log fv_gone_singletons | grep -Eq '8o\.cat3|^ +8 +\|'; then
+  fail "fv_gone_singletons: the new package displayed the vanished level"
+fi
 for pair in "fit_new fit_old" "fit_old2 fit_old"; do
   set -- $pair
-  show=segments; extra=""
-  [ "$1" = fit_new ] && { show=$new_segments; extra=$note; }
-  if diff <("$show" "$1/esample_marker_contract.log") <(segments "$2/esample_marker_contract.log") \
+  show=reference_segments; reference=reference_segments; extra=""
+  [ "$1" = fit_new ] && { show=$new_segments; reference=singletons_reference; extra=$note; }
+  if diff <("$show" "$1/esample_marker_contract.log") <("$reference" "$2/esample_marker_contract.log") \
        > "output_$1_vs_$2.diff"; then
     echo "PASS output $1 = $2 ($(segments "$1/esample_marker_contract.log" | grep -c '^EM_CASE_END') cases$extra)"
   else

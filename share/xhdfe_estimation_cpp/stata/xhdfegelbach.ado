@@ -1,9 +1,26 @@
-*! version 1.7.0  17dec2026
+*! version 1.7.3  31dec2026
 *! Gelbach (2016) conditional decomposition, HDFE-aware (xhdfe backend).
 *! Same compiled implementation as Python xhdfe.gelbach and R xhdfe_gelbach;
 *! inference matches Gelbach's b1x2 (unadjusted/robust/cluster, gamma0/cov0).
 
-program define xhdfegelbach, rclass sortpreserve
+program define xhdfegelbach, rclass
+    version 14.0
+    // Test the final name after sortpreserve and the inner program's
+    // temporaries have been released, including previously freed names.
+    _xhdfegelbach_run `0'
+    local output "`r(sample_variable)'"
+    if (substr("`output'", 1, 2) == "__") {
+        capture confirm variable `output', exact
+        if (_rc) {
+            return clear
+            di as err "generate() output `output' conflicts with a temporary name"
+            exit 198
+        }
+    }
+    return add
+end
+
+program define _xhdfegelbach_run, rclass sortpreserve
     version 14.0
     syntax varname(numeric) [if] [in] [aweight fweight /], x1(varlist numeric) ///
         [ x2groups(string) fes(varlist numeric) COMMONFES(varlist numeric) ///
@@ -127,6 +144,10 @@ program define xhdfegelbach, rclass sortpreserve
     local x2vars
     local gsizes
     if ("`x2groups'" != "") {
+        if (ustrregexm("`x2groups'", "^\s*:|:\s*$|:\s*:")) {
+            di as err "x2groups() cannot contain empty blocks"
+            exit 198
+        }
         tokenize "`x2groups'", parse(":")
         while ("`1'" != "") {
             if ("`1'" != ":") {
@@ -144,6 +165,13 @@ program define xhdfegelbach, rclass sortpreserve
                     exit 198
                 }
                 unab gvars : `gvars'
+                // sortpreserve adds a private order column visible to wildcards.
+                local gvars : list gvars - _sortindex
+                if ("`gvars'" == "") {
+                    di as err "x2groups() block `gname' contains no input variables"
+                    exit 198
+                }
+                confirm numeric variable `gvars'
                 local gnames "`gnames' `gname'"
                 local x2vars "`x2vars' `gvars'"
                 local gsizes "`gsizes' `: word count `gvars''"
@@ -193,15 +221,19 @@ program define xhdfegelbach, rclass sortpreserve
     local gsizes_csv = trim("`gsizes_csv'")
     local gsizes_csv : subinstr local gsizes_csv " " "", all
 
-    marksample touse
-    markout `touse' `x1' `x2vars' `commonfes' `fes' `cluster'
-    local has_weight 0
-    tempvar wvar
-    if ("`weight'" != "") {
-        local has_weight 1
-        quietly gen double `wvar' = `exp' if `touse'
-        markout `touse' `wvar'
+    // Evaluate the condition and weight once, while caller results are available.
+    // Let mark validate the stored weights and exclude zeros and missings.
+    local has_weight = ("`weight'" != "")
+    if (`has_weight') {
+        tempvar selected wvar touse
+        mark `selected' `if' `in'
+        quietly gen double `wvar' = `exp' if `selected'
+        mark `touse' if `selected' [`weight'=`wvar']
+        markout `touse' `varlist'
+        drop `selected'
     }
+    else marksample touse
+    markout `touse' `x1' `x2vars' `commonfes' `fes' `cluster'
     quietly count if `touse'
     if (r(N) == 0) error 2000
     local samplepass
@@ -212,15 +244,14 @@ program define xhdfegelbach, rclass sortpreserve
         local samplepass "`sample_kept'"
     }
 
-    // FE and cluster ids enter the shared plugin as int32. Compact raw codes
-    // outside that range (for example NIF/NISS) or non-integer categorical
+    // Only nonnegative int32 codes pass through. Compact all other categorical
     // codes to 1..N labels. Gelbach's decomposition depends only on category
     // membership, so this is an exact relabelling with unchanged estimates.
     local id_recoded 0
     local commonfes_use
     foreach src of local commonfes {
         quietly summarize `src' if `touse', meanonly
-        local need = (r(N) > 0 & (r(min) < -2147483648 | r(max) > 2147483647))
+        local need = (r(N) > 0 & (r(min) < 0 | r(max) > 2147483647))
         if (!`need') {
             quietly count if `touse' & `src' != floor(`src')
             local need = (r(N) > 0)
@@ -237,7 +268,7 @@ program define xhdfegelbach, rclass sortpreserve
     local cluster_use "`cluster'"
     foreach src of local fes {
         quietly summarize `src' if `touse', meanonly
-        local need = (r(N) > 0 & (r(min) < -2147483648 | r(max) > 2147483647))
+        local need = (r(N) > 0 & (r(min) < 0 | r(max) > 2147483647))
         if (!`need') {
             quietly count if `touse' & `src' != floor(`src')
             local need = (r(N) > 0)
@@ -252,7 +283,7 @@ program define xhdfegelbach, rclass sortpreserve
     }
     if ("`cluster'" != "") {
         quietly summarize `cluster' if `touse', meanonly
-        local need = (r(N) > 0 & (r(min) < -2147483648 | r(max) > 2147483647))
+        local need = (r(N) > 0 & (r(min) < 0 | r(max) > 2147483647))
         if (!`need') {
             quietly count if `touse' & `cluster' != floor(`cluster')
             local need = (r(N) > 0)
@@ -265,7 +296,7 @@ program define xhdfegelbach, rclass sortpreserve
         }
     }
     if (`id_recoded') {
-        di as txt "note: FE/cluster ids outside int32 range or non-integer recoded to compact integers (groups and results unchanged)"
+        di as txt "note: FE/cluster ids outside nonnegative int32 range or non-integer recoded to compact integers (groups and results unchanged)"
     }
 
     local p : word count `x1'
@@ -368,7 +399,7 @@ program define xhdfegelbach, rclass sortpreserve
 
     quietly findfile xhdfe.ado
     local plugin_path "`r(fn)'"
-    local plugin_path : subinstr local plugin_path "xhdfe.ado" "xhdfe.plugin", all
+    local plugin_path = substr("`plugin_path'", 1, length("`plugin_path'") - length("xhdfe.ado")) + "xhdfe.plugin"
     // `program ... , plugin using()' does not expand a leading ~ the way
     // `confirm file' does, so a tilde'd PLUS dir (the Unix default ~/ado/plus)
     // makes the load fail with r(601). Expand it here so the confirm, the
@@ -409,16 +440,47 @@ program define xhdfegelbach, rclass sortpreserve
         }
         global XHDFE_AUX_COMPAT_PLUGIN_INTERNAL `"`plugin_path'"'
     }
+    // The ado and its plugin go together: a plugin of an earlier revision can return numbers that this ado would report as
+    // its own. A session keeps the plugin it loaded first, even after the file is replaced and discard.
+    if (!`plugin_bind_rc' | `"$XHDFE_PLUGIN_REVISION_INTERNAL"' != `"20261231 `plugin_path'"') {
+        local xhdfe_buildinfo_revision
+        capture plugin call `plugin_prog', "task=buildinfo"
+        if (_rc | "`xhdfe_buildinfo_revision'" != "20261231") {
+            di as err "xhdfegelbach: xhdfe.plugin and xhdfegelbach.ado are not of the same revision"
+            di as err "xhdfegelbach: restart Stata; if this message returns, install xhdfe again or rebuild the plugin"
+            exit 498
+        }
+        global XHDFE_PLUGIN_REVISION_INTERNAL `"20261231 `plugin_path'"'
+    }
 
     local wpass ""
     if (`has_weight') local wpass "`wvar'"
-    capture noisily plugin call `plugin_prog' `y' `x1' `x2vars' ///
+    // The plugin writes fixed scalar names. Preserve existing numeric and
+    // string scalars, including those sharing a name with a variable.
+    local plugin_scalars identity_gap n_common_fes common_fes_applied ///
+        intercept_inf n_obs_input n_obs n_obs_eff n_singletons_dropped ///
+        n_mobility_components largest_mob_n largest_mob_share largest_mob_wshare ///
+        fe_split_identified connectivity_fe1 connectivity_fe2 connectivity_explicit ///
+        df_full df_base n_clusters feclass_tol near_fe_warn_upper fewG_threshold ///
+        abs_inf_valid abs_fe_index regular_all_valid regularity_alpha converged ///
+        threads_requested threads_effective recovery_thr_eff fullfit_threads_used ///
+        fullfit_workers_active recovery_threads_used recovery_workers_active ///
+        cov_threads_used cov_workers_active threads_used workers_active ///
+        thread_capacity openmp_enabled thread_limit_code gpu_requested gpu_used ///
+        gpu_status_code gpu_attempted gpu_absorption_converged ///
+        gpu_absorption_iterations cuda_tail_code
+    foreach name of local plugin_scalars {
+        capture confirm scalar __xgel_`name'
+        if (!_rc) {
+            tempname saved_`name'
+            scalar `saved_`name'' = scalar(__xgel_`name')
+        }
+    }
+    nobreak {
+    capture noisily break {
+    plugin call `plugin_prog' `y' `x1' `x2vars' ///
         `commonfes_use' `fes_use' `cluster_use' `wpass' `samplepass' ///
         if `touse', "`cfg'"
-    if (_rc) exit _rc
-    if ("`generate'" != "") {
-        rename `sample_kept' `generate'
-    }
 
     local connectivity_fe_indices
     local connectivity_fes_used
@@ -536,7 +598,8 @@ program define xhdfegelbach, rclass sortpreserve
                 }
             }
             matrix `FEAGG'[`r', 1] = scalar(`fec')
-            matrix `FEAGG'[`r', 2] = sqrt(max(0, scalar(`fev')))
+            if (!missing(scalar(`fev'))) ///
+                matrix `FEAGG'[`r', 2] = sqrt(max(0, scalar(`fev')))
         }
         matrix rownames `FEAGG' = `x1' _cons
         matrix colnames `FEAGG' = delta se
@@ -580,9 +643,10 @@ program define xhdfegelbach, rclass sortpreserve
             else if ("`shares'" == "movement") local denom = `TOT'[`r', 1]
             if (!missing(`denom') & abs(`denom') > `sharetol') {
                 local denom_se .
-                if (inlist("`shares'", "base", "base_fixed") & `r' <= `p') ///
+                if (inlist("`shares'", "base", "base_fixed") & `r' <= `p' & ///
+                    !missing(`BASECOV'[`r', `r'])) ///
                     local denom_se = sqrt(max(0, `BASECOV'[`r', `r']))
-                else if ("`shares'" == "movement") ///
+                else if ("`shares'" == "movement" & !missing(`TOTCOV'[`r', `r'])) ///
                     local denom_se = sqrt(max(0, `TOTCOV'[`r', `r']))
                 if (!missing(`denom_se')) {
                     if (`denom_se' > 0) ///
@@ -612,8 +676,8 @@ program define xhdfegelbach, rclass sortpreserve
                                 (`denom' * `denom' * `denom' * `denom') - ///
                             (2 * `D'[`r', `g'] * `COVDB'[`gr', `r']) / ///
                                 (`denom' * `denom' * `denom')
-                        matrix `SHARESE'[`r', `g'] = ///
-                            sqrt(max(0, scalar(`sharevar')))
+                        if (!missing(scalar(`sharevar'))) ///
+                            matrix `SHARESE'[`r', `g'] = sqrt(max(0, scalar(`sharevar')))
                     }
                     else if ("`shares'" == "movement") {
                         tempname sharevar
@@ -630,7 +694,8 @@ program define xhdfegelbach, rclass sortpreserve
                                     `gh' * `COV'[`hi', `li'] * `gl'
                             }
                         }
-                        matrix `SHARESE'[`r', `g'] = sqrt(max(0, scalar(`sharevar')))
+                        if (!missing(scalar(`sharevar'))) ///
+                            matrix `SHARESE'[`r', `g'] = sqrt(max(0, scalar(`sharevar')))
                     }
                     if (!missing(`SHARESE'[`r', `g'])) {
                         matrix `SHARELO'[`r', `g'] = `SHARE'[`r', `g'] - ///
@@ -1018,7 +1083,6 @@ program define xhdfegelbach, rclass sortpreserve
         gpu_status_code gpu_attempted gpu_absorption_converged ///
         gpu_absorption_iterations cuda_tail_code {
         return scalar `name' = scalar(__xgel_`name')
-        capture scalar drop __xgel_`name'
     }
     return scalar recovery_threads_effective = ///
         scalar(__xgel_recovery_thr_eff)
@@ -1030,24 +1094,8 @@ program define xhdfegelbach, rclass sortpreserve
     return scalar cov_parallel_workers_active = ///
         scalar(__xgel_cov_workers_active)
     return scalar parallel_workers_active = scalar(__xgel_workers_active)
-    capture scalar drop __xgel_recovery_thr_eff __xgel_cov_threads_used ///
-        __xgel_fullfit_workers_active __xgel_recovery_workers_active ///
-        __xgel_cov_workers_active __xgel_workers_active
     return local thread_limit_reason "`xgel_thread_limit_reason'"
     return scalar gpu_requested = scalar(__xgel_gpu_requested)
-    capture scalar drop __xgel_identity_gap __xgel_n_obs_input __xgel_n_obs ///
-        __xgel_n_common_fes __xgel_common_fes_applied __xgel_intercept_inf ///
-        __xgel_n_obs_eff ///
-        __xgel_n_singletons_dropped __xgel_n_mobility_components ///
-        __xgel_largest_mob_n __xgel_largest_mob_share ///
-        __xgel_largest_mob_wshare __xgel_fe_split_identified ///
-        __xgel_connectivity_fe1 __xgel_connectivity_fe2 ///
-        __xgel_connectivity_explicit ///
-        __xgel_df_full __xgel_df_base ///
-        __xgel_n_clusters __xgel_feclass_tol __xgel_near_fe_warn_upper ///
-        __xgel_fewG_threshold __xgel_gpu_requested ///
-        __xgel_abs_inf_valid __xgel_abs_fe_index ///
-        __xgel_regular_all_valid __xgel_regularity_alpha __xgel_converged
     return local compatibility "`compatibility'"
     return local vce "`vce'"
     return local groups "`gnames'"
@@ -1189,4 +1237,19 @@ program define xhdfegelbach, rclass sortpreserve
     if (`nfe' > 0) return matrix fe_total = `FEAGG'
     return matrix se = `SE'
     return matrix delta = `D'
+    }
+    local rc = _rc
+    foreach name of local plugin_scalars {
+        if ("`saved_`name''" != "") scalar __xgel_`name' = scalar(`saved_`name'')
+        else capture scalar drop __xgel_`name'
+    }
+    if (!`rc' & "`generate'" != "") {
+        capture rename `sample_kept' `generate'
+        local rc = _rc
+    }
+    if (`rc') {
+        return clear
+        exit `rc'
+    }
+    }
 end

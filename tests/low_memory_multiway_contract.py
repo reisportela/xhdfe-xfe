@@ -55,6 +55,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
+
 WORKERS = 5000
 
 SCENARIOS = {
@@ -87,12 +90,14 @@ SCENARIOS = {
 # mode, which changes its numbers on purpose. The arms below check the multi-way covariance against the
 # previous revision, so they keep the former publication of saved effects (the frozen module does not know
 # the switch); the correction itself is checked through this covariance by the arm "projection" in main().
-FORMER_SAVEFE = {"XHDFE_SAVEFE_ACCURATE_PROJECTION": "0"}
+# Likewise the route of the fits with instruments, which the reduced-system tier takes since 23dec2026
+# (tests/comparable_full_scope_contract.py): the arms keep the former one.
+FORMER_ROUTES = {"XHDFE_SAVEFE_ACCURATE_PROJECTION": "0", "XHDFE_COMPARABLE_FULL_SCOPE": "0"}
 ARMS = {
-    "new": dict(FORMER_SAVEFE),
-    "inputs": dict(FORMER_SAVEFE, XHDFE_MULTIWAY_INPUT_COPY="1"),
-    "scores": dict(FORMER_SAVEFE, XHDFE_MULTIWAY_SCORES_COPY="1"),
-    "both": dict(FORMER_SAVEFE, XHDFE_MULTIWAY_INPUT_COPY="1", XHDFE_MULTIWAY_SCORES_COPY="1"),
+    "new": dict(FORMER_ROUTES),
+    "inputs": dict(FORMER_ROUTES, XHDFE_MULTIWAY_INPUT_COPY="1"),
+    "scores": dict(FORMER_ROUTES, XHDFE_MULTIWAY_SCORES_COPY="1"),
+    "both": dict(FORMER_ROUTES, XHDFE_MULTIWAY_INPUT_COPY="1", XHDFE_MULTIWAY_SCORES_COPY="1"),
 }
 # The scenario with saved effects; LOW_MEMORY_CONTRACT_PLAIN_TWIN=1 makes the child fit the same data
 # without saving them (each scenario has its own seed, so the twin must be the same scenario).
@@ -263,7 +268,7 @@ def run_arm(module_path, names, switches):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("XHDFE_") and k not in ("LD_LIBRARY_PATH",)}
     env.update(XHDFE_GPU_BACKEND="cpu", XHDFE_MOBILITY_MODE="off", XHDFE_ABSORPTION_CACHE_MODE="off",
-               XHDFE_FE_STRUCTURE_MODE="off", XHDFE_AUTO_TEAM_COORDINATION="0")
+               XHDFE_FE_STRUCTURE_MODE="off", XHDFE_AUTO_TEAM_COORDINATION="0", **LATER)
     env.update(switches)
     done = subprocess.run([sys.executable, "-I", __file__, "--child", str(module_path), "--only", ",".join(names)],
                           env=env, capture_output=True, text=True)
@@ -303,9 +308,9 @@ def main():
         return
     results = {arm: run_arm(candidate, names, switches) for arm, switches in ARMS.items()}
     if a.frozen_module:
-        # The frozen module runs with the same switch: one from before correction E1 ignores it, a later one
-        # then keeps the former publication of saved effects, as the arms above do.
-        results["frozen"] = run_arm(module_path(a.frozen_module), names, dict(FORMER_SAVEFE))
+        # The frozen module runs with the same switches: one from before a correction ignores its switch, a
+        # later one then keeps the former route, as the arms above do.
+        results["frozen"] = run_arm(module_path(a.frozen_module), names, dict(FORMER_ROUTES))
     failures = 0
     for name in names:
         new = results["new"][name]

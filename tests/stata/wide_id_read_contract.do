@@ -99,6 +99,57 @@ program define wr_post_text
     }
 end
 
+* The threads of a team that got work depend on the load of the machine: 24 in one run and 23 in the next, with the same package
+* on both sides (27dec2026). In the records in memory that count, once it is a whole number from 1 to the team, gives way to one
+* mark: the third number of e(read_sample_retry_stats), planned/team/workers, and of read_anomaly() in e(performance_alerts), which
+* must be the same, and, where the test injected the anomaly, the value of the row wide_reader_workers_observed of
+* e(opt_tuning). Everything else in those records is compared as it is.
+capture program drop wr_occupancy
+program define wr_occupancy
+    local pattern "read_anomaly\(planned/team/workers=([0-9]+)/([0-9]+)/([0-9]+)\)"
+    quietly {
+        generate byte alerts = kind == "macro" & name == "performance_alerts"
+        generate byte stats = kind == "macro" & name == "read_sample_retry_stats"
+        generate str40 team = regexs(1) + "/" + regexs(2) + "/" if alerts & regexm(text, "`pattern'")
+        generate str40 counts = team + regexs(3) if alerts & regexm(text, "`pattern'")
+        generate long size = real(regexs(2)) if alerts & regexm(text, "`pattern'")
+        generate long workers = real(regexs(3)) if alerts & regexm(text, "`pattern'")
+        assert inrange(workers, 1, size) if counts != ""
+        * The two macros of a case say the same.
+        foreach variable in counts team {
+            gsort tag -`variable'
+            by tag: replace `variable' = `variable'[1]
+        }
+        by tag: egen byte both = total(stats)
+        assert both == 1 & text == counts if stats & counts != ""
+        assert both == 1 if alerts & counts != "" & regexm(text, "`pattern'")
+        generate byte marked = counts != "" & (stats | (alerts & regexm(text, "`pattern'")))
+        assert value == strlen(text) if marked
+        replace text = subinstr(text, counts, team + "*", 1) if marked
+        replace value = strlen(text) if marked
+        levelsof tag if alerts & strpos(text, "wide_id_read=test_anomaly"), local(cases) clean
+    }
+    foreach case of local cases {
+        quietly levelsof text if tag == "`case'" & kind == "rownames" & name == "opt_tuning", local(rows) clean
+        quietly levelsof text if tag == "`case'" & kind == "colnames" & name == "opt_tuning", local(columns) clean
+        local row : list posof "wide_reader_workers_observed" in rows
+        local team_row : list posof "wide_reader_team_observed" in rows
+        local column : list posof "value" in columns
+        if (!`row') continue        // a reference from before that row
+        quietly summarize value if tag == "`case'" & kind == "matrix" & name == "opt_tuning" & i == `team_row' & j == `column', meanonly
+        local team = r(max)
+        quietly generate byte cell = tag == "`case'" & kind == "matrix" & name == "opt_tuning" & i == `row' & j == `column'
+        quietly count if cell
+        assert r(N) == 1 & `team' >= 1 & !missing(`team')
+        assert inrange(value, 1, `team') & value == int(value) if cell
+        quietly replace value = . if cell
+        drop cell
+    }
+    quietly count if marked
+    display as text "thread counts that depend on the load, checked and not compared: " r(N) " texts, `: word count `cases'' cells"
+    drop alerts stats team counts size workers both marked
+end
+
 * rc, every e() scalar, macro and matrix (with names), e(sample) and the data.
 capture program drop wr_record
 program define wr_record
@@ -176,7 +227,9 @@ if ("`adopath'" != "" & "`mode'" != "compare") {
 * parallel_read(off) or parallel_read_pretouch(off) in the legs that turn one off), which reach every fit through
 * this session list. XHDFE_TEST_WIDE_ID_READ_ANOMALY, a test hook, is still read from the process (anomaly leg).
 local leg_settings : environment WR_SETTINGS
-global XHDFE_OPTSETTINGS `"`leg_settings'"'
+* The settings that turn off the changes after 2.43.0, in a package that has them (24dec2026: later_switches.sh).
+local later_settings : environment XH_LATER_SETTINGS
+global XHDFE_OPTSETTINGS `"`leg_settings' `later_settings'"'
 display as text `"wide_id_read_contract settings: $XHDFE_OPTSETTINGS"'
 
 if ("`mode'" == "fit") {
@@ -233,17 +286,20 @@ else if ("`mode'" == "compare") {
         (inlist(kind, "scalar", "macro") & (substr(name, 1, 5) == "read_" | ///
         inlist(name, "threads_used", "parallel_workers_active")))
     use "../`other'/wr.dta", clear
+    wr_occupancy
     if ("`scope'" == "results") quietly drop if `out_of_scope'
     rename (value text) (value_b text_b)
     tempfile b
     quietly save `b'
     use "../`leg'/wr.dta", clear
+    wr_occupancy
     if ("`scope'" == "results") {
         quietly count if `out_of_scope'
         display as text "read-path diagnostics and e(opt_*) left out (scope results): " r(N) " records"
         quietly drop if `out_of_scope'
     }
     merge 1:1 tag kind name i j using `b'
+    run ../later_additions.do
     list tag kind name i j if _merge != 3, noobs abbreviate(24)
     assert _merge == 3
     generate byte same = (value == value_b | (missing(value) & missing(value_b))) & text == text_b

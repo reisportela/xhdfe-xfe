@@ -15,8 +15,8 @@
 // schedule or the chunking.
 //
 // The index takes 8 + 4 bytes per 64 identifiers of the range and is used only
-// when that fits min(256 MiB, 8 n) bytes (fits()); otherwise the callers keep
-// today's serial branch. The choice is of algorithm, never of numbering.
+// when that fits min(256 MiB, 8 n) bytes (fits()). Outside this budget the
+// CPU tier can rank indices in the same allowance. Other callers stay serial.
 // XHDFE_SPARSE_RANK=0, read once per process, restores today's serial
 // branches at every call site. With XHDFE_PROFILE_CPU=1 the call sites print
 // one "cpu_profile label=sparse_rank" line each (profile_line()).
@@ -36,6 +36,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -331,6 +332,128 @@ void map_ranks(const int* raw, int n, const Index& index, int* out, const Run& r
     });
 }
 
+// Ascending ranks for the CPU tier and the private singleton counters after
+// the bitmap has declined its budget. The input never aliases either buffer.
+// The caller supplies its original executor and an output of n integers.
+struct SparseSort {
+    const char* path = nullptr;
+    int team = 1;
+    int workers = 0;
+    bool allocation_failed = false;
+};
+
+template<class Team>
+SparseSort sort_sparse_codes(const int* src, int n, int* codes, int& levels, const Team& team,
+                             std::vector<int>& low, std::vector<int>& high, bool count_workers = false) {
+    static_assert(sizeof(int) == 4 && std::numeric_limits<int>::digits == 31);
+    const int parts = static_cast<int>(low.size());
+    if (8ULL * parts > sparse_rank::kBudgetBytes) return {};
+    const auto run = [&](auto body) {
+        team.run(parts, [&](int b) {
+            const int first = static_cast<int>(deterministic_parallel_chunk_begin(n, b, parts));
+            const int last = static_cast<int>(deterministic_parallel_chunk_begin(n, b + 1, parts));
+            body(b, first, last);
+        });
+    };
+    // Count the first position of a level, including across block boundaries.
+    // The extrema are already in out. Reuse low for the ordered case.
+    int observed = 1;
+    const auto changes = [&](const int* rows, int* counts) {
+        run([&](int b, int first, int last) {
+#ifdef _OPENMP
+            if (b == 0) observed = omp_get_num_threads();
+#endif
+            int count = 0;
+            bool ordered = true;
+            for (int i = first; i < last; ++i) {
+                const int v = src[rows ? rows[i] : i];
+                const int prev = i == 0 ? v : src[rows ? rows[i - 1] : i - 1];
+                ordered &= v >= prev;
+                count += i == 0 || v != prev;
+            }
+            counts[b] = ordered ? count : -1;
+        });
+    };
+    changes(nullptr, low.data());
+    if (observed <= 1) return {};
+    std::unique_ptr<int[]> storage;
+    const int* rows = nullptr;
+    if (std::find(low.begin(), low.end(), -1) != low.end()) {
+        // Release both range vectors before the one uninitialised allocation.
+        // Passes 1 and 3 write into the required output, 2 and 4 into storage.
+        const std::uint64_t words = static_cast<std::uint64_t>(n) + 256ULL * parts;
+        if (words * sizeof(int) > std::min<std::uint64_t>(8ULL * n, sparse_rank::kBudgetBytes)) return {};
+        std::vector<int>().swap(low);
+        std::vector<int>().swap(high);
+        storage.reset(new (std::nothrow) int[static_cast<std::size_t>(words)]);
+        if (!storage) return {nullptr, 1, 0, true};
+        int* const hist = storage.get() + n;
+        for (int pass = 0; pass < 4; ++pass) {
+            const int shift = 8 * pass;
+            const auto digit = [shift](int v) {
+                return ((static_cast<std::uint32_t>(v) ^ 0x80000000U) >> shift) & 255U;
+            };
+            int* const dest = pass % 2 ? storage.get() : codes;
+            run([&](int b, int first, int last) {
+                int* const h = hist + 256U * b;
+                std::fill_n(h, 256, 0);
+                for (int i = first; i < last; ++i) ++h[digit(src[rows ? rows[i] : i])];
+            });
+            // Disjoint intervals in digit then logical block order preserve
+            // the input order within ties, whatever the schedule of either pass.
+            int start = 0;
+            for (int d = 0; d < 256; ++d) {
+                for (int b = 0; b < parts; ++b) {
+                    int& slot = hist[256U * b + d];
+                    const int count = slot;
+                    slot = start;
+                    start += count;
+                }
+            }
+            run([&](int b, int first, int last) {
+                int* const cursor = hist + 256U * b;
+                for (int i = first; i < last; ++i) {
+                    const int row = rows ? rows[i] : i;
+                    dest[cursor[digit(src[row])]++] = row;
+                }
+            });
+            rows = dest;
+        }
+        changes(rows, hist);
+    }
+    int* const counts = rows ? storage.get() + n : low.data();
+    for (int b = 0; b < parts; ++b) {
+        const int count = counts[b];
+        if (count < 0) throw std::logic_error("xhdfe: unordered tier indices after radix sort");
+        counts[b] = levels;
+        levels += count;
+    }
+    // Report the team and, in the trace, the distinct workers that actually
+    // wrote codes. Each prefix belongs to one nonempty block and is now spare.
+    run([&](int b, int first, int last) {
+        int rank = counts[b] - 1;
+        for (int i = first; i < last; ++i) {
+            const int row = rows ? rows[i] : i;
+            if (i == 0 || src[row] != src[rows ? rows[i - 1] : i - 1]) ++rank;
+            codes[row] = rank;
+        }
+#ifdef _OPENMP
+        if (b == 0) observed = omp_get_num_threads();
+#endif
+#ifdef _OPENMP
+        counts[b] = omp_get_thread_num();
+#else
+        counts[b] = 0;
+#endif
+    });
+    int workers = 0;
+    if (count_workers || sparse_rank::profile_enabled()) {
+        for (int b = 0; b < parts; ++b)
+            workers += std::find(counts, counts + b, counts[b]) == counts + b;
+    }
+    return {rows ? "radix" : "ordered", observed, workers};
+}
+
 // Ascending dense codes 0..levels-1 become codes by order of first appearance,
 // in place: the first row of every level is an exact minimum, and the code of
 // a level is the number of levels whose first row comes before its own,
@@ -544,19 +667,24 @@ bool nested_by_rank(const int* fe, const int* clusters, int n, const Index& inde
                        [](unsigned char flag) { return flag != 0U; });
 }
 
-// One line per call site under XHDFE_PROFILE_CPU: the positive control of the
-// tests (path=bitmap, or path=serial with reason=off|budget) and the
-// measurement of the sites. Each line is written at once.
+// One line per site under XHDFE_PROFILE_CPU. For ordered and radix ranks the
+// team size and active worker count refer to the final write of the codes.
 inline void profile_line(const char* site, const char* path, const char* reason, int n,
                          int min_id, int max_id, int levels, int team,
-                         const std::chrono::steady_clock::time_point& start) {
+                         const std::chrono::steady_clock::time_point& start, int workers = 0) {
     // The rank sites already call this after the choice, even with no trace.
-    if (optimisation::current && std::strcmp(path, "bitmap") == 0) {
+    if (optimisation::current && (std::strcmp(path, "bitmap") == 0 || std::strcmp(path, "ordered") == 0 ||
+                                  std::strcmp(path, "radix") == 0)) {
         optimisation::start(optimisation::Feature::SparseRank);
         optimisation::accept(optimisation::Feature::SparseRank, team);
     } else if (optimisation::current && std::strcmp(path, "serial") == 0 &&
                std::strcmp(reason, "off") != 0) {
-        optimisation::gate(optimisation::Feature::SparseRank, false, "budget");
+        if (std::strcmp(reason, "memory") == 0) {
+            optimisation::start(optimisation::Feature::SparseRank);
+            optimisation::reject(optimisation::Feature::SparseRank, "memory", optimisation::Serial);
+        } else {
+            optimisation::gate(optimisation::Feature::SparseRank, false, "budget");
+        }
     }
     if (!profile_enabled()) {
         return;
@@ -568,8 +696,9 @@ inline void profile_line(const char* site, const char* path, const char* reason,
     std::ostringstream line;
     line << "cpu_profile label=sparse_rank site=" << site << " path=" << path
          << " reason=" << reason << " n=" << n << " range=" << range << " levels=" << levels
-         << " words=" << words_for(min_id, max_id) << " team=" << team
-         << " ms=" << elapsed.count() << '\n';
+         << " words=" << words_for(min_id, max_id) << " team=" << team;
+    if (workers > 0) line << " workers=" << workers;
+    line << " ms=" << elapsed.count() << '\n';
     std::cerr << line.str();
 }
 

@@ -1,9 +1,9 @@
 #!/bin/bash
 # The Stata contract of the method xfepout declares under a mobility profile (package G, G5, 15 December 2026;
 # tests/stata/xfepout_profile_method_contract.do): a profile that suggests the Krylov-PCG route gives method code 9 and
-# the macro krylov-pcg in four iterations; without the suggestion, or with a signature that does not match, the
-# automatic choice (code 2 in one iteration); with maxiter(1) the suggested route keeps the budget and the call ends
-# with r(198), as stata/xfepout.sthlp says. One fresh stata-mp process in a new scratch directory (own HOME and
+# the macro krylov-pcg in four iterations; without the suggestion, the reduced system (code 8 in one iteration), and with
+# a signature that does not match, the automatic sweep (code 2 in one iteration); with maxiter(1) the suggested route keeps
+# the budget and the call ends with r(198), as stata/xfepout.sthlp says. One fresh stata-mp process in a new scratch directory (own HOME and
 # STATATMP), every XHDFE_* and OMP_* variable of the caller removed.
 # negative-control: the profile of the first case suggests nothing; its checks must then fail, and only them.
 # usage: xfepout_profile_method_contract.sh <package stata dir> <new scratch dir> [negative-control]

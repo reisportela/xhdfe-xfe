@@ -77,11 +77,11 @@ Checks (each failure prints one FAIL line; the last line is PASS or the count):
   9. (with --cpu-module) the CPU module in one process: default, reduced_pcg=False, and
      reduced_pcg_cuda=True, which equals the default bit for bit (the request is inert on CPU); with
      --frozen-cpu, the default and reduced_pcg=False fits equal those of the frozen CPU module bit
-     for bit.
+     for bit, both modules with the later changes off (later_switches.py).
  10. (with --frozen-cuda) the frozen CUDA module of 90f8aeda8, fresh processes: its two CPU fits
-     equal those of 2 bit for bit; its CUDA fit without XHDFE_REDUCED_PCG_CUDA does not enter the tier
-     (reason gpu, its release's behaviour) and agrees within the runtime limits with the new CUDA route
-     without the tier; its CUDA fit with
+     equal the new module's bit for bit, with the later changes off as in 9; its CUDA fit without
+     XHDFE_REDUCED_PCG_CUDA does not enter the tier (reason gpu, its release's behaviour) and agrees within the
+     runtime limits with the new CUDA route without the tier; its CUDA fit with
      XHDFE_REDUCED_PCG_CUDA=1 has the diagnostics of the new request with nothing in the environment,
      and agrees with it within the runtime limits. Since package 2 the two binaries carry different
      CUDA operators, so their traces are no longer compared line for line (that comparison is check 3,
@@ -114,6 +114,9 @@ import subprocess
 import sys
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
 
 
 def run_child(*args, **kwargs):
@@ -796,10 +799,11 @@ def parent(args) -> int:
         expect(c_request, "9 CPU module, reduced_pcg_cuda=True", tier=True, reason="none", gpu=False)
         same_bits(c_request, c_default, "9: CPU module, the request is inert")
         if args.frozen_cpu:
-            f_default, f_off = launch(args.frozen_cpu, "frozen_cpu",
-                                      "cpu/-/-/comparable,cpu/off/-/comparable")
-            same_bits(c_default, f_default, "9: CPU module default against the frozen CPU module")
-            same_bits(c_off, f_off, "9: CPU module reduced_pcg=False against the frozen CPU module")
+            (n_default, n_off), (f_default, f_off) = (
+                launch(module, label, "cpu/-/-/comparable,cpu/off/-/comparable", env_extra=LATER)
+                for module, label in ((args.cpu_module, "cpumod_former"), (args.frozen_cpu, "frozen_cpu")))
+            same_bits(n_default, f_default, "9: CPU module default against the frozen CPU module")
+            same_bits(n_off, f_off, "9: CPU module reduced_pcg=False against the frozen CPU module")
         else:
             skipped.append("9: no --frozen-cpu comparison")
     else:
@@ -807,10 +811,11 @@ def parent(args) -> int:
 
     # 10: the frozen CUDA module of 90f8aeda8.
     if args.frozen_cuda:
-        f_cpu, f_cpu_off = launch(args.frozen_cuda, "frozen_cuda_cpu",
-                                  "cpu/-/-/comparable,cpu/off/-/comparable")
-        same_bits(fresh_cpu, f_cpu, "10: CPU tier fit against the frozen CUDA module")
-        same_bits(fresh_cpu_off, f_cpu_off, "10: CPU fit with reduced_pcg=False against the frozen CUDA module")
+        (n_cpu, n_cpu_off), (f_cpu, f_cpu_off) = (
+            launch(module, label, "cpu/-/-/comparable,cpu/off/-/comparable", env_extra=LATER)
+            for module, label in ((args.module, "former_cpu"), (args.frozen_cuda, "frozen_cuda_cpu")))
+        same_bits(n_cpu, f_cpu, "10: CPU tier fit against the frozen CUDA module")
+        same_bits(n_cpu_off, f_cpu_off, "10: CPU fit with reduced_pcg=False against the frozen CUDA module")
         # With XHDFE_REDUCED_PCG_CUDA=0 (1dec2026, Astra round 03): the CUDA route without the tier of
         # 90f8aeda8 (off by default) and of a frozen module with the CUDA tier on by default (2.37.x).
         (f_plain,) = launch(args.frozen_cuda, "frozen_cuda_plain", "cuda/-/-/comparable",

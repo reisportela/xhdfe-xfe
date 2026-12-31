@@ -8,12 +8,17 @@ set(sources
     src/hdfe_regressor_v11.cpp
     src/reduced_schur_pcg.cpp
     src/reduced_schur_pcg.hpp
+    src/reduced_schur_ssor.hpp
     src/reduced_schur_escalation.cpp
     src/reduced_schur_escalation.hpp
     src/reduced_schur_joint.cpp
     src/reduced_schur_joint.hpp
     src/reduced_schur_runs.cpp
     src/reduced_schur_runs.hpp
+    src/moment_kernels.hpp
+    src/reduced_schur_border.hpp
+    src/reduced_schur_short.hpp
+    src/reduced_schur_weighted.hpp
     src/slope_auto.hpp
     src/sparse_rank.hpp)
 set(pattern

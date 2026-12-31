@@ -114,6 +114,7 @@ pairs=(
   "stata/include/hdfe/parallel_work_observer.hpp:share/xhdfe_estimation_cpp/stata/include/hdfe/parallel_work_observer.hpp"
   "stata/include/ols.hpp:share/xhdfe_estimation_cpp/stata/include/ols.hpp"
   "stata/include/iv.hpp:share/xhdfe_estimation_cpp/stata/include/iv.hpp"
+  "stata/include/xhdfe_stata_buildinfo.hpp:share/xhdfe_estimation_cpp/stata/include/xhdfe_stata_buildinfo.hpp"
   "src/auto_team_registry.cpp:stata/src/auto_team_registry.cpp"
   "src/auto_team_registry.cpp:r/xhdfe/src/auto_team_registry.cpp"
   "src/auto_team_registry.cpp:share/xhdfe_estimation_cpp/src/auto_team_registry.cpp"
@@ -193,6 +194,7 @@ pairs=(
   "stata/src/akm_kss_cuda.cu:share/xhdfe_estimation_cpp/stata/src/akm_kss_cuda.cu"
   "stata/include/hdfe/akm_kss_cuda.hpp:share/xhdfe_estimation_cpp/stata/include/hdfe/akm_kss_cuda.hpp"
   "stata/src/xhdfe_plugin.cpp:share/xhdfe_estimation_cpp/stata/src/xhdfe_plugin.cpp"
+  "stata/src/xhdfe_akm_id.hpp:share/xhdfe_estimation_cpp/stata/src/xhdfe_akm_id.hpp"
   "stata/src/xhdfe_wide_id_rank.hpp:share/xhdfe_estimation_cpp/stata/src/xhdfe_wide_id_rank.hpp"
   "stata/src/xfe_plugin.cpp:share/xhdfe_estimation_cpp/stata/src/xfe_plugin.cpp"
   "include/hdfe/akm_kss_am_tabulation.hpp:stata/include/hdfe/akm_kss_am_tabulation.hpp"
@@ -232,6 +234,9 @@ pairs=(
   # driven a current plugin with a two-release-old ado (04aug2026 audit F-2).
   "stata/xhdfe.ado:share/xhdfe_estimation_cpp/stata/xhdfe.ado"
   "stata/xhdfe.sthlp:share/xhdfe_estimation_cpp/stata/xhdfe.sthlp"
+  "stata/xhdfe.pkg:share/xhdfe_estimation_cpp/stata/xhdfe.pkg"
+  "stata/xfepout.pkg:share/xhdfe_estimation_cpp/stata/xfepout.pkg"
+  "stata/stata.toc:share/xhdfe_estimation_cpp/stata/stata.toc"
 )
 
 # Every Stata frontend and its runtime sources accompany the mirrored command.
@@ -261,6 +266,26 @@ for source in reduced_schur_pcg_cuda.cu \
               reduced_schur_pcg_cuda_memory.hpp \
               mixed_network.hpp mixed_network_impl.hpp network_device.hpp network_cuda.cu \
               slope_auto.hpp; do
+  for mirror in stata/src r/xhdfe/src share/xhdfe_estimation_cpp/src \
+                share/xhdfe_estimation_cpp/stata/src; do
+    pairs+=("src/${source}:${mirror}/${source}")
+  done
+done
+# The Windows CPU consolidation adds a guarded reduced-tier dependency
+# closure. Every core source has the same bytes in all four mirrors, even
+# when the corresponding build does not enable the Windows specialization.
+for source in moment_kernels.hpp reduced_schur_border.hpp reduced_schur_short.hpp band_geometry.hpp bounded_amd.hpp certificate_pair.hpp certificate_triple.hpp \
+              cluster_scores.hpp direct_joint.hpp fe_absorption.cpp fe_read_facts.hpp grounded_values.hpp \
+              hdfe_regressor_v11.cpp kernel_projection.hpp ols.cpp paired_tiles.hpp \
+              paired_tiles_state.hpp periodic_avx2.hpp periodic_band.hpp periodic_counts.hpp \
+              periodic_five.hpp periodic_operator.hpp periodic_prep.hpp periodic_residual.hpp \
+              post_absorb.hpp post_absorb_tiles.hpp raw_mean.hpp raw_producer.hpp raw_scan.hpp \
+              raw_scan_kernel.hpp reduced_schur_escalation.cpp reduced_schur_escalation.hpp \
+              reduced_schur_joint.hpp reduced_schur_origin.hpp reduced_schur_pcg.cpp reduced_schur_pcg.hpp \
+              reduced_schur_weighted.hpp reduced_schur_wide_order.hpp reduced_schur_window_ldlt.hpp \
+              reduced_schur_pcg_entry.hpp reduced_schur_runs.hpp reduced_schur_ssor.hpp \
+              retained_fe_codes.hpp rhs_avx2.hpp small_cluster_ols.hpp ssor_auto_scope.hpp tier_buffers.hpp \
+              tier_gram.hpp tier_precode.hpp tier_raw_stats.hpp verification_products.hpp; do
   for mirror in stata/src r/xhdfe/src share/xhdfe_estimation_cpp/src \
                 share/xhdfe_estimation_cpp/stata/src; do
     pairs+=("src/${source}:${mirror}/${source}")

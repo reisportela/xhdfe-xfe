@@ -14,11 +14,22 @@
 //   5. Two groups (11 columns): one build, one reuse, every column accepted.
 //   6. The same bits at 1, 2, 8, 16, 24 and 48 threads, forced; and the probe's natural decision at every team size.
 //   7. joint_counts: the exact sums against a brute force, and the early stop's decision at every team size.
+//   11. Config::joint_null: columns whose effects dwarf what is left of them. The rounding of the replaced residual
+//       along the exact null directions of the reduced system, amplified by 1 / delta, refuses the verdict of a
+//       column already solved (off: Decline::Joint); on, the same limits are read without those directions and every
+//       column is accepted, within the bound of its exit, with the same bits at every team size. NullDirections
+//       itself: one class per connected set of levels of each remaining effect, r0 without a component along any.
+
+//   12. The recurrence of the CUDA tier with the factor (reduced_schur_pcg_cuda_controller.hpp), its products made by
+//       the host, on the same systems of two, three and four effects and from two to ten columns: the probe decides
+//       as in the CPU's, and the forced factor ends within the bounds of 2, at every width.
+//   13. The attempt that follows a stall, with two groups of columns: where it ends, and where it must not.
 
 #include "reduced_pcg_escalation_designs.hpp"
 #include "reduced_schur_escalation.hpp"
 #include "reduced_schur_joint.hpp"
 #include "reduced_schur_pcg.hpp"
+#include "reduced_schur_pcg_cuda_controller.hpp"
 
 #include <Eigen/Dense>
 
@@ -114,6 +125,22 @@ Design panel_with_tail(unsigned seed, int workers, int firms, double mobility, i
     return finish(d);
 }
 
+// A fast panel and, beside it, a chain of `tail` + 1 more firms, each linked to the next by one worker with two rows, in two
+// years of its own. Nothing connects the two: a column that is zero on the chain never meets its slow modes.
+Design panel_beside_chain(unsigned seed, int workers, int firms, double mobility, int tail) {
+    Design d = panel(seed, workers, firms, mobility, 0);
+    d.name = "panel_beside_chain";
+    int w = d.levels[0];
+    for (int i = 0; i < tail; ++i, ++w)
+        for (int r = 0; r < 2; ++r) {
+            d.codes[0].push_back(w);
+            d.codes[1].push_back(firms + i + r);
+            d.codes[2].push_back(14 + r);
+        }
+    d.levels = {w, firms + tail + 1, 16};
+    return finish(d);
+}
+
 struct Run {
     rp::Report rep;
     std::vector<std::vector<double>> res;
@@ -122,6 +149,23 @@ struct Run {
     rp::EscalationStep step = rp::EscalationStep::None;
     std::string reason;
 };
+
+// The group of a column in the controller of the CUDA tier (at most eight each): whether it went on with the factor, and
+// the iterations of its slowest column.
+struct GroupEnd {
+    bool factor = false;
+    int iterations = 0;
+};
+GroupEnd group_end(const rp::Report& rep, int column) {
+    const int cols = static_cast<int>(rep.columns.size()), groups = (cols + 7) / 8, per = (cols + groups - 1) / groups;
+    GroupEnd out;
+    for (int c = column / per * per; c < std::min(cols, (column / per + 1) * per); ++c) {
+        const std::size_t at = static_cast<std::size_t>(c);
+        out.factor = out.factor || (rep.escalation.columns.size() > at && rep.escalation.columns[at].escalated);
+        out.iterations = std::max(out.iterations, rep.columns[at].iterations);
+    }
+    return out;
+}
 
 rp::Config config(int threads = 1) {
     rp::Config c;
@@ -135,9 +179,29 @@ rp::Config config(int threads = 1) {
     return c;
 }
 
-// rp::solve on the design; `joint` sets a fresh engine (as the adapter does at tol 1e-8: theta from 1e-9).
+// What the CUDA tier's controller asks of the device, made by the host.
+struct HostProducts {
+    void prepare(const rp::internal::Geometry&, const rp::Config&, int, std::size_t) {}
+    bool replacement_on_device() const noexcept { return false; }
+    void begin_group(int) {}
+    void pin_host(double*, std::size_t) {}
+    void unpin_host() noexcept {}
+    template <int W>
+    void apply(const rp::internal::Geometry& g, const rp::internal::Team& team, const double* in, double* out, double* T,
+               rp::internal::Work& work) {
+        rp::internal::apply_operator<W>(g, team, in, out, T, work);
+    }
+    template <int W>
+    void apply_replacement(const rp::internal::Geometry& g, const rp::internal::Team& team, const double* x, double* q,
+                           double* T, rp::internal::Work& work) {
+        rp::internal::apply_operator<W>(g, team, x, q, T, work);
+    }
+};
+
+// rp::solve on the design; `joint` sets a fresh engine (as the adapter does at tol 1e-8: theta from 1e-9). `cuda`: the
+// controller of the CUDA tier instead, with HostProducts. `as_card`: the constants and the null directions of that tier.
 Run solve(const Design& d, const std::vector<std::vector<double>>& cols, rp::Config cfg, bool joint, bool force = false,
-          int fail_at = 0) {
+          int fail_at = 0, bool cuda = false, bool as_card = false) {
     Run run;
     const int k = static_cast<int>(d.codes.size());
     std::vector<const int*> codes(static_cast<std::size_t>(k));
@@ -159,14 +223,27 @@ Run solve(const Design& d, const std::vector<std::vector<double>>& cols, rp::Con
     p.columns = in.data();
     p.residuals = out.data();
     cfg.force_merge = d.force_merge;
-    re::FactorEscalation engine;
+    re::Constants constants;
+    if (as_card) {
+        constants = re::product_constants();
+        constants.dense_border = constants.short_columns = false;
+        cfg.joint_null = true;
+    }
+    re::FactorEscalation engine(constants);
     if (joint) {
         cfg.escalation = &engine;
         cfg.escalation_tol = 1.0e-9;
         cfg.test_joint_force = force;
         cfg.test_joint_fail = fail_at;
     }
-    run.rep = rp::solve(p, cfg);
+    if (cuda) {
+        HostProducts products;
+        int steps = 0;
+        bool probed = false;
+        run.rep = hdfe::reduced_cuda_controller::solve<true>(p, cfg, products, nullptr, 0, &steps, &probed);
+    } else {
+        run.rep = rp::solve(p, cfg);
+    }
     run.builds = engine.builds();
     run.reuses = engine.reuses();
     run.status = engine.status();
@@ -346,6 +423,100 @@ int main() {
         const Run fr = solve(d, cols, config(), true, true, static_cast<int>(rp::EscalationStep::Restart));
         CHECK(!fr.rep.solved && fr.rep.decline == rp::Decline::Joint && fr.rep.escalation.failed,
               "%s: a failure at the restart must decline with Decline::Joint", d.name.c_str());
+    }
+    // 12. The controller of the CUDA tier.
+    {
+        int accepted = 0, entered = 0, ended = 0;
+        for (const Design& d : designs) {
+            const auto all = columns_of(d, 61U, 9, false);
+            std::vector<std::vector<long double>> u;
+            std::vector<double> un, vn, wn;
+            oracle(d, all, u, un, vn, wn);
+            for (int regressors : {1, 2, 3, 4, 6, 7, 9}) {
+                const std::vector<std::vector<double>> cols(all.begin(), all.begin() + regressors + 1);
+                const Run cpu = solve(d, cols, config(8), true, false, 0, false, true);
+                const Run card = solve(d, cols, config(8), true, false, 0, true, true);
+                CHECK(std::strcmp(cpu.rep.escalation.probe_decision, card.rep.escalation.probe_decision) == 0 &&
+                          cpu.rep.escalation.groups == card.rep.escalation.groups && cpu.rep.solved == card.rep.solved,
+                      "%s, %d regressors: the CUDA controller's probe decides %s, the CPU's %s", d.name.c_str(), regressors,
+                      card.rep.escalation.probe_decision, cpu.rep.escalation.probe_decision);
+                // The attempt that follows a stall, here of the last column (Config::joint_stalled_column): the same bits,
+                // or a stall once the factor can no longer enter.
+                rp::Config second = config(8);
+                second.joint_stalled_column = regressors;
+                const Run after = solve(d, cols, second, true, false, 0, true, true);
+                const GroupEnd last = group_end(card.rep, regressors);  // the last group
+                if (last.factor || (!card.rep.escalation.closed && last.iterations < rp::internal::kJointProbeLate)) {
+                    CHECK(after.rep.solved == card.rep.solved && same_bits(after.res, card.res),
+                          "%s, %d regressors: the second attempt differs", d.name.c_str(), regressors);
+                    entered += last.factor;
+                } else {
+                    CHECK(after.rep.decline == rp::Decline::Stall &&
+                              group_end(after.rep, regressors).iterations <= rp::internal::kJointProbeLate,
+                          "%s, %d regressors: the second attempt went on without the factor (%s at %d)", d.name.c_str(),
+                          regressors, rp::decline_name(after.rep.decline), group_end(after.rep, regressors).iterations);
+                    ++ended;
+                }
+                const Run forced = solve(d, cols, config(8), true, true, 0, true, true);
+                if (forced.rep.escalation.groups == 0) {
+                    CHECK(forced.rep.solved, "%s, %d regressors: no hand-off and not solved", d.name.c_str(), regressors);
+                    continue;
+                }
+                CHECK(forced.rep.solved && every_column_exits(forced.rep), "%s, %d regressors: the CUDA controller declined (%s, %s)",
+                      d.name.c_str(), regressors, rp::decline_name(forced.rep.decline), forced.rep.escalation.failure);
+                if (!forced.rep.solved) continue;
+                ++accepted;
+                const double ratio = worst_ratio(errors(forced.res, u), un, vn, wn, forced.rep, 0);
+                CHECK(ratio <= 1.0, "%s, %d regressors: beyond the bounds of the exits (ratio %.3e)", d.name.c_str(), regressors, ratio);
+            }
+        }
+        std::printf("CUDA controller: %d forced attempts accepted; after a stall %d with the factor, %d ended without it\n",
+                    accepted, entered, ended);
+        CHECK(accepted >= 40 && entered >= 5 && ended >= 5, "the CUDA controller's attempts: %d, %d and %d", accepted, entered, ended);
+    }
+    // 13. The attempt that follows a stall, with two groups of five columns, on a fast panel with a slow chain beside it. The
+    //     probe of the first group builds the factor. The columns of the second are ordinary on the panel and `share` times
+    //     that on the chain: its modes show late, or hardly, and the group is refused the factor at both probes, or takes it
+    //     at the second. The attempt ends at the twelfth iteration only where the group that had stalled goes on without it.
+    //     Where the factor is in use there it is never cut, however many iterations it takes, nor is a later group.
+    {
+        int refused = 0, late = 0, later = 0;
+        for (const int tail : {12, 40, 120}) {
+            const Design d = panel_beside_chain(19U, 900, 45, 0.4, tail);
+            const std::size_t body = static_cast<std::size_t>(d.n - 2 * tail);
+            for (const double share : {0.0, 1e-9, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2}) {
+                auto cols = columns_of(d, 67U, 9, false);
+                for (std::size_t c = 5; c < cols.size(); ++c)
+                    for (std::size_t i = body; i < static_cast<std::size_t>(d.n); ++i) cols[c][i] *= share;
+                const Run card = solve(d, cols, config(8), true, false, 0, true, true);
+                const GroupEnd first = group_end(card.rep, 0), second = group_end(card.rep, 9);
+                std::printf("two groups, tail %d, share %.0e: %s, first group %s at %d, second %s at %d, probe %s\n", tail, share,
+                            card.rep.solved ? "solved" : rp::decline_name(card.rep.decline), first.factor ? "factor" : "none",
+                            first.iterations, second.factor ? "factor" : "none", second.iterations, card.rep.escalation.probe_decision);
+                if (!card.rep.solved || !first.factor) continue;
+                for (const int column : {0, 9}) {
+                    rp::Config cfg = config(8);
+                    cfg.joint_stalled_column = column;
+                    const Run after = solve(d, cols, cfg, true, false, 0, true, true);
+                    if (column == 9 && !second.factor && second.iterations >= rp::internal::kJointProbeLate) {
+                        CHECK(after.rep.decline == rp::Decline::Stall &&
+                                  group_end(after.rep, 9).iterations == rp::internal::kJointProbeLate,
+                              "tail %d, share %.0e: the group without the factor went on after the last probe (%s at %d)", tail,
+                              share, rp::decline_name(after.rep.decline), group_end(after.rep, 9).iterations);
+                        ++refused;
+                    } else {
+                        CHECK(after.rep.solved && same_bits(after.res, card.res),
+                              "tail %d, share %.0e: the attempt after a stall at column %d differs (%s)", tail, share, column,
+                              rp::decline_name(after.rep.decline));
+                        late += column == 9 && second.factor && second.iterations > rp::internal::kJointProbeLate;
+                        later += column == 0 && !second.factor && second.iterations >= rp::internal::kJointProbeLate;
+                    }
+                }
+            }
+        }
+        std::printf("two groups after a stall: %d cut without the factor, %d past the last probe with it, %d later groups left alone\n",
+                    refused, late, later);
+        CHECK(refused > 0 && late > 0 && later > 0, "two groups after a stall: a case was not found (%d, %d, %d)", refused, late, later);
     }
     // 3. Reopening: at least one design's early column stopped before 6 and reopened.
     CHECK(reopened > 0, "no column reopened at the hand-off in any design");
@@ -539,6 +710,187 @@ int main() {
         CHECK(ratio <= 1.0, "natural-12: residuals beyond the bound of their exit (ratio %.3e)", ratio);
         const Run r8 = solve(d, cols, config(8), true);
         CHECK(r8.rep.solved == r.rep.solved && same_bits(r8.res, r.res), "natural-12: bits differ at 8 threads");
+    }
+
+    // 11. The verdict without the exact null directions.
+    {
+        int refused = 0, repaired = 0;
+        for (const Design& d : {chain(200), panel(3U, 600, 40, 0.3, 0), panel(9U, 800, 50, 0.25, 0), disconnected()}) {
+            for (const double scale : {1.0, 1.0e3, 1.0e5}) {
+                auto cols = columns_of(d, 61U, 3, false);
+                std::mt19937_64 rng(67U);
+                std::normal_distribution<double> nd(0.0, 1.0);
+                for (int b = 0; b < static_cast<int>(d.codes.size()); ++b) {
+                    std::vector<double> level(static_cast<std::size_t>(d.levels[static_cast<std::size_t>(b)]));
+                    for (std::vector<double>& col : cols) {
+                        for (double& v : level) v = scale * nd(rng);
+                        for (int i = 0; i < d.n; ++i)
+                            col[static_cast<std::size_t>(i)] +=
+                                level[static_cast<std::size_t>(d.codes[static_cast<std::size_t>(b)][static_cast<std::size_t>(i)])];
+                    }
+                }
+                rp::Config on = config(1);
+                on.joint_null = true;
+                const Run before = solve(d, cols, config(1), true, true);
+                const Run after = solve(d, cols, on, true, true);
+                const rp::EscalationReport& er = after.rep.escalation;
+                std::printf("null %-12s scale %.0e: off %s (%s) | on %s (%s) lanes %d directions %d passes %d\n", d.name.c_str(),
+                            scale, before.rep.solved ? "solved" : rp::decline_name(before.rep.decline),
+                            before.rep.escalation.failure, after.rep.solved ? "solved" : rp::decline_name(after.rep.decline),
+                            er.failure, er.null_lanes, er.null_classes, er.verdict_passes);
+                if (er.null_lanes == 0) {
+                    // Nothing was read without the directions: the bits of the verdict as it was.
+                    CHECK(after.rep.solved == before.rep.solved && after.rep.decline == before.rep.decline &&
+                              same_bits(after.res, before.res),
+                          "null %s %.0e: the bits changed although no column needed it", d.name.c_str(), scale);
+                }
+                CHECK(after.rep.solved || !before.rep.solved, "null %s %.0e: a solved attempt was lost", d.name.c_str(), scale);
+                // At 1e5 the rounding of the column alone exceeds the target of the verdict: a refusal is right there.
+                if (scale < 1.0e5 && !before.rep.solved) ++refused;
+                if (scale < 1.0e5 && !before.rep.solved && after.rep.solved) ++repaired;
+                if (after.rep.solved) {
+                    CHECK(every_column_exits(after.rep), "null %s %.0e: a column without an exit", d.name.c_str(), scale);
+                    std::vector<std::vector<long double>> u;
+                    std::vector<double> un, vn, wn;
+                    oracle(d, cols, u, un, vn, wn);
+                    const double ratio = worst_ratio(errors(after.res, u), un, vn, wn, after.rep, 0);
+                    CHECK(ratio <= 1.0, "null %s %.0e: residuals beyond the bound of their exits (ratio %.3e)",
+                          d.name.c_str(), scale, ratio);
+                }
+                for (int threads : {2, 8, 16, 48}) {
+                    rp::Config many = on;
+                    many.threads = threads;
+                    const Run r = solve(d, cols, many, true, true);
+                    CHECK(r.rep.solved == after.rep.solved && r.rep.iterations == after.rep.iterations &&
+                              r.rep.escalation.null_lanes == er.null_lanes && same_bits(r.res, after.res),
+                          "null %s %.0e: bits differ at %d threads", d.name.c_str(), scale, threads);
+                }
+            }
+        }
+        std::printf("null: refused %d, repaired %d\n", refused, repaired);
+        CHECK(refused > 0 && repaired == refused, "null: refused %d, repaired %d", refused, repaired);
+
+        // The directions themselves: `disconnected` against a brute-force count of the components of each remaining
+        // effect with the eliminated one, and the two projections.
+        for (const Design& d : {disconnected(), panel(3U, 600, 40, 0.3, 0), null_levels(5U)}) {
+            const int k = static_cast<int>(d.codes.size());
+            std::vector<const int*> codes(static_cast<std::size_t>(k));
+            for (int b = 0; b < k; ++b) codes[static_cast<std::size_t>(b)] = d.codes[static_cast<std::size_t>(b)].data();
+            std::vector<double> one(static_cast<std::size_t>(d.n), 1.0), out(static_cast<std::size_t>(d.n));
+            const double* in = one.data();
+            double* res = out.data();
+            rp::Problem p;
+            p.n = d.n;
+            p.k = k;
+            p.codes = codes.data();
+            p.levels = d.levels.data();
+            p.eliminated = d.eliminated;
+            p.cols = 1;
+            p.columns = &in;
+            p.residuals = &res;
+            rp::Config gcfg = config(1);
+            gcfg.force_merge = d.force_merge;
+            const rp::internal::Team team(1, gcfg.hooks, 8 * 48);
+            rp::internal::Geometry g;
+            std::size_t bytes = 0;
+            CHECK(rp::internal::build_geometry(p, gcfg, team, 2, g, &bytes) == rp::Decline::None, "null: geometry");
+            rp::internal::NullDirections nulls;
+            CHECK(!rp::internal::NullDirections().build(g, team, 2, 0), "null: no room must refuse");
+            CHECK(nulls.build(g, team, 2, ~std::size_t{0}) && nulls.build(g, team, 2, 0), "null: built once and kept");
+            for (const int threads : {2, 3, 8}) {
+                const rp::internal::Team other(threads, gcfg.hooks, 8 * 48);
+                rp::internal::NullDirections again;
+                CHECK(again.build(g, other, 2, ~std::size_t{0}) && again.classes == nulls.classes && again.of == nulls.of &&
+                          again.inv_d == nulls.inv_d,
+                      "null %s: a team of %d gives other classes", d.name.c_str(), threads);
+            }
+            // Components by repeated relabelling, over the live levels of each effect.
+            int expected = 0;
+            std::vector<int> label(static_cast<std::size_t>(g.m));
+            for (int i = 0; i < g.m; ++i) label[static_cast<std::size_t>(i)] = i;
+            for (bool moved = true; moved;) {
+                moved = false;
+                for (int s = 0; s < g.L_op; ++s) {
+                    const int l = g.op_seg[static_cast<std::size_t>(s)];
+                    for (int j = 0; j < g.nb; ++j) {
+                        int low = g.m;
+                        for (int c = g.cell_ptr[l]; c < g.cell_ptr[l + 1]; ++c)
+                            low = std::min(low, label[static_cast<std::size_t>(g.offset[static_cast<std::size_t>(j)] +
+                                                                               g.cc[static_cast<std::size_t>(j)][c])]);
+                        for (int c = g.cell_ptr[l]; c < g.cell_ptr[l + 1]; ++c) {
+                            int& at = label[static_cast<std::size_t>(g.offset[static_cast<std::size_t>(j)] +
+                                                                     g.cc[static_cast<std::size_t>(j)][c])];
+                            moved = moved || at != low;
+                            at = low;
+                        }
+                    }
+                }
+            }
+            std::set<int> live;
+            for (int i = 0; i < g.m; ++i)
+                if (g.minv[static_cast<std::size_t>(i)] != 0.0) live.insert(label[static_cast<std::size_t>(i)]);
+            expected = static_cast<int>(live.size());
+            CHECK(nulls.classes == expected, "null %s: %d classes, expected %d", d.name.c_str(), nulls.classes, expected);
+            for (int i = 0; i < g.m; ++i)
+                for (int j = i + 1; j < g.m; ++j) {
+                    const bool a = g.minv[static_cast<std::size_t>(i)] != 0.0, b = g.minv[static_cast<std::size_t>(j)] != 0.0;
+                    if (!a || !b) continue;
+                    const bool same = nulls.of[static_cast<std::size_t>(i)] == nulls.of[static_cast<std::size_t>(j)];
+                    if (same != (label[static_cast<std::size_t>(i)] == label[static_cast<std::size_t>(j)])) {
+                        CHECK(false, "null %s: levels %d and %d in the wrong classes", d.name.c_str(), i, j);
+                        i = j = g.m;
+                    }
+                }
+            // A level moved out of the class it shares inside a segment is seen (build() then refuses the directions).
+            CHECK(nulls.holds(g, team), "null %s: classes that change inside a segment", d.name.c_str());
+            for (int s = 0, tried = 0; s < g.L_op && tried < 40; ++s) {
+                const int l = g.op_seg[static_cast<std::size_t>(s)];
+                const int* seg = g.cc[0] + g.cell_ptr[l];
+                if (seg[0] == seg[g.cell_ptr[l + 1] - g.cell_ptr[l] - 1]) continue;
+                int& at = nulls.of[static_cast<std::size_t>(g.offset[0] + seg[0])];
+                const int was = at;
+                at = nulls.classes;
+                CHECK(!nulls.holds(g, team), "null %s: a level in the wrong class goes unseen", d.name.c_str());
+                at = was;
+                ++tried;
+            }
+            std::mt19937_64 rng(71U);
+            std::normal_distribution<double> nd(0.0, 1.0);
+            std::vector<double> r(static_cast<std::size_t>(g.m) * 2U), z(r.size());
+            for (int i = 0; i < g.m; ++i)
+                for (int w = 0; w < 2; ++w) {
+                    const bool on = g.minv[static_cast<std::size_t>(i)] != 0.0;
+                    r[static_cast<std::size_t>(i) * 2U + static_cast<std::size_t>(w)] = on ? nd(rng) : 0.0;
+                    z[static_cast<std::size_t>(i) * 2U + static_cast<std::size_t>(w)] = on ? nd(rng) : 0.0;
+                }
+            const bool marked[2] = {true, false};
+            const double delta = 1.0e-10;
+            double energy[2];
+            std::vector<double> kept = z;
+            nulls.split<2>(g, r.data(), marked, delta, energy);
+            nulls.clean<2>(g, z.data(), marked);
+            std::vector<long double> nr(static_cast<std::size_t>(expected), 0.0L), nz(nr), dn(nr), n0(nr);
+            bool untouched = true;
+            for (int i = 0; i < g.m; ++i) {
+                const std::size_t a = static_cast<std::size_t>(i) * 2U;
+                untouched = untouched && nulls.r0[a + 1U] == r[a + 1U] && z[a + 1U] == kept[a + 1U];
+                const int c = nulls.of[static_cast<std::size_t>(i)];
+                if (c < 0) continue;
+                n0[static_cast<std::size_t>(c)] += r[a];
+                nr[static_cast<std::size_t>(c)] += nulls.r0[a];
+                nz[static_cast<std::size_t>(c)] += static_cast<long double>(g.diag[static_cast<std::size_t>(i)]) * z[a];
+                dn[static_cast<std::size_t>(c)] += g.diag[static_cast<std::size_t>(i)];
+            }
+            long double e = 0.0L;
+            for (std::size_t c = 0; c < nr.size(); ++c) {
+                e += n0[c] * n0[c] / dn[c] / delta;
+                CHECK(std::abs(static_cast<double>(nr[c])) <= 1.0e-10 && std::abs(static_cast<double>(nz[c])) <= 1.0e-9,
+                      "null %s: a component is left (%.3e, %.3e)", d.name.c_str(), static_cast<double>(nr[c]),
+                      static_cast<double>(nz[c]));
+            }
+            CHECK(untouched, "null %s: an unmarked lane changed", d.name.c_str());
+            CHECK(std::abs(energy[0] / static_cast<double>(e) - 1.0) <= 1.0e-12, "null %s: the null energy", d.name.c_str());
+        }
     }
 
     // 7. joint_counts against a brute force, and the early stop.

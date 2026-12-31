@@ -79,6 +79,10 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
     const std::size_t mw = static_cast<std::size_t>(m) * W;
     double* stats = work.stats.data();
     const AheadHints hints = position_hints(g, work.prefetch_cells, static_cast<std::size_t>(W));
+#if RPCG_RHS_GROUPS
+    if (!rhs_groups::run(p, cfg, g, team, work, rep, col0, width, W, rhs_bounds, col, origin, hints,
+                         "cuda")) {
+#endif
     team.run(rparts, [&](int b) {
         double* acc = x + static_cast<std::size_t>(b) * mw;
         std::fill(acc, acc + mw, 0.0);
@@ -103,6 +107,9 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
             }
         });
     }
+#if RPCG_RHS_GROUPS
+    }
+#endif
     Lane lane[W];
     int k = 0;
     bool iterating = false;
@@ -466,6 +473,13 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
                     t_iterate, false, &k, &t_iterate, product);
                 if (outcome == JointOutcome::Failed) return finish(Decline::Joint);
                 if (outcome == JointOutcome::Done) break;
+                // The attempt that follows a stall ends as soon as the factor can no longer enter the group that had stalled:
+                // at a build refused there or before it, or past the last probe there. A group that takes the factor has left
+                // above, so this one goes on without it, whatever the groups before it did. Those after it are not cut: the
+                // first attempt never reached them.
+                if (cfg.joint_stalled_column >= col0 &&
+                    (rep.escalation.closed || (k >= kJointProbeLate && cfg.joint_stalled_column < col0 + width)))
+                    return finish(Decline::Stall);
             }
         }
         bool still[W];
@@ -513,6 +527,7 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
         residual_rows<W>(p, g, i0, i1, x, vbar, corr, col, res, width, nullptr, nullptr, &rows_ahead);
     });
     rep.residual_seconds += seconds_since(t0);
+    store_effects<W>(p, g, team, x, vbar, corr, col0, width);
 
     report_lanes();
     return Decline::None;
@@ -592,6 +607,7 @@ inline Report solve(const Problem& p, const Config& cfg, IterativeOperator& iter
         const std::size_t pin_from = iterative_operator.replacement_on_device() ? 0U : 2U * m * W;
         const HostPin<IterativeOperator> pinned(iterative_operator, work.arena.data() + pin_from, 4U * m * W - pin_from);
         const WorkStamps work_stamps(stamps);
+        if (p.effects != nullptr) p.effects->columns = 0;
         for (int group = 0; group < groups; ++group) {
             const int col0 = group * per_group;
             const int width = std::min(per_group, p.cols - col0);

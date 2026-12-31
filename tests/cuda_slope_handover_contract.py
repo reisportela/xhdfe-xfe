@@ -9,7 +9,7 @@ accepted when the certificate and the slope-block target pass; any other breakdo
 and fits with retained effects keep the restarts of 2.38.0. Evidence: Verifications/gpu_slope_seed_20261201/.
 
     python3 -I -B tests/cuda_slope_handover_contract.py --module <CUDA .so> --cpu-module <CPU .so> \
-        [--base-module <2.38.0 CUDA .so>]
+        [--base-module <CUDA .so of the published release>]
 
 Every fit runs in a fresh child process (switches and test hooks are read once per process). Synthetic data only.
 Two designs: the large one (600,000 rows, 60,000 workers, 20,000 firms, two slopes on the firm; its first solve stops
@@ -31,9 +31,11 @@ as the slow-mode stall rule, "k:all" every CG stage. Checks, graded on the trace
   7. small design, the explicit criterion convergence="reghdfe" with max_iter 36 (Astra's debate case, no hook): on
      gives off's outcome (a refusal in 2.38.0);
   8. small design, retained effects (retain_fes, max_iter 46, plain breakdown at 1): on and off give the same
-     iterations and coefficients;
+     iterations and coefficients, and these are the coefficients, constant included, of the fit without them (1e-12);
   9. small design, unforced: the CUDA coefficients against explicit dense OLS on the same estimation sample (1e-9);
- 10. with --base-module (2.38.0): checks 6, 7 and 8 give the base module's outcome.
+ 10. with --base-module: checks 6, 7 and 8 give the base module's outcome; with retained effects its path and its
+     slopes, and the three coefficients of its fit without them, because 2.43.0 publishes another constant with them
+     (-0.0094, against -0.0191 without; 24dec2026).
  11. Fable's low-mobility design (4,096 rows, 1,000 workers, 40 firms, 2 % movers, tol 1e-6, cap 100, clustered by
      worker), a stall at CG iteration 62 of refinement stage 2, mid-way through it: the iterate is accepted, and graded
      against dense OLS on the estimation sample (b to 1e-9, RSS to 1e-9) and against the restart path of off (clustered
@@ -286,7 +288,7 @@ def consults_in(st):
 
 
 def close(a, b, tol):
-    return all(abs(x - y) <= tol * max(1.0, abs(y)) for x, y in zip(a, b))
+    return len(a) == len(b) and all(abs(x - y) <= tol * max(1.0, abs(y)) for x, y in zip(a, b))
 
 
 def same_path(a, b):
@@ -385,6 +387,11 @@ def main():
     r_off = fit(args.module, dict(retained, accept=False), dict(hard, XHDFE_TEST_CUDA_CG_BREAKDOWN="1"))
     check(same_path(r_on, r_off) and r_on["cg_iterate"] == [],
           f"8 retained effects: on gives off's outcome (iterations {r_on.get('iterations')}/{r_off.get('iterations')})")
+    r_plain = fit(args.module, dict(small, budget=46, accept=True), dict(hard, XHDFE_TEST_CUDA_CG_BREAKDOWN="1"))
+    check(not r_on["refused"] and not r_plain["refused"] and len(r_on["coef"]) == 3
+          and close(r_on["coef"], r_plain["coef"], 1e-12),
+          f"8 retained effects: the coefficients of the fit without them, constant included ({r_on.get('coef')} against "
+          f"{r_plain.get('coef')})")
 
     oracle = fit(args.module, dict(small, accept=True, oracle=True), {"XHDFE_GPU_BACKEND": "cuda"})
     check(not oracle["refused"] and close(oracle["coef"][:2], oracle["ols"], 1e-9),
@@ -395,8 +402,12 @@ def main():
         b_cascade = fit(args.base_module, dict(weak), cascade)
         b_explicit = fit(args.base_module, dict(explicit), hard)
         b_retained = fit(args.base_module, dict(retained), dict(hard, XHDFE_TEST_CUDA_CG_BREAKDOWN="1"))
-        check(same_path(c_on, b_cascade) and same_path(e_on, b_explicit) and same_path(r_on, b_retained),
-              f"10 against 2.38.0: cascade, explicit criterion and retained effects take the base module's path "
+        b_plain = fit(args.base_module, dict(small, budget=46), dict(hard, XHDFE_TEST_CUDA_CG_BREAKDOWN="1"))
+        slopes = [r if r["refused"] else dict(r, coef=r["coef"][:2]) for r in (r_on, b_retained)]
+        check(same_path(c_on, b_cascade) and same_path(e_on, b_explicit) and same_path(*slopes)
+              and not b_plain["refused"] and close(r_on["coef"], b_plain["coef"], 1e-12),
+              f"10 against the base module: cascade, explicit criterion and retained effects take its path, and these the "
+              f"coefficients of its fit without them ({r_on.get('coef')} against {b_plain.get('coef')}) "
               f"(cascade iterations {c_on.get('iterations')}/{b_cascade.get('iterations')}, explicit refused "
               f"{e_on['refused']}/{b_explicit['refused']}, retained iterations {r_on.get('iterations')}/"
               f"{b_retained.get('iterations')})")

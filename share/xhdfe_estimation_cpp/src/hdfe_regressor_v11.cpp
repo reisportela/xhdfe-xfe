@@ -3,11 +3,13 @@
 #include "fit_optimisation_log.hpp"
 #include "slope_auto.hpp"
 #include "audit/ordinary_certification.hpp"
+#include "moment_kernels.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -51,8 +53,19 @@ extern char** environ;
 #endif
 
 #include "fe_absorption.hpp"
+#ifdef XHDFE_STATA_BUILD_CPU
+#include "rcpu.hpp"
+#endif /* XHDFE_STATA_BUILD_CPU */
 #include "fe_absorption_cuda.hpp"
+#include "fe_read_facts.hpp"
+#include "retained_fe_codes.hpp"
 #include "reduced_schur_pcg_entry.hpp"
+#ifdef XHDFE_TIER_PRECODE
+#include "tier_precode.hpp"
+#endif
+#if defined(XHDFE_TIER_BUFFERS) || defined(XHDFE_STATA_BUILD_CPU)
+#include "tier_buffers.hpp"
+#endif
 #ifdef HDFE_USE_CUDA
 #include "reduced_schur_pcg_cuda.hpp"  // the CUDA tier's error type: its fatal kind propagates
 #endif
@@ -71,6 +84,9 @@ extern char** environ;
 #include "hdfe/parallel_work_observer.hpp"
 #include "hdfe/student_t_detail.hpp"
 #include "hdfe/x87_precision.hpp"
+#ifdef XHDFE_TIER_RAW_STATS
+#include "raw_scan_kernel.hpp"
+#endif
 #include "sparse_rank.hpp"
 #include "iv.hpp"
 #include "iv_input.hpp"
@@ -85,24 +101,54 @@ extern char** environ;
 #include <omp.h>
 #endif
 
+#if defined(XHDFE_LOCAL_CLUSTER_SCORES) && defined(XHDFE_TIER_FUSED_GRAM) && defined(XHDFE_TIER_BUFFERS) &&     defined(HDFE_USE_OPENMP) && defined(_WIN64) && defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) &&     __GNUC__ == 13 && __GNUC_MINOR__ == 2
+#define HDFE_LOCAL_CLUSTER_SCORES_ENABLED 1
+#include "small_cluster_ols.hpp"
+#else
+#define HDFE_LOCAL_CLUSTER_SCORES_ENABLED 0
+#endif
+
 namespace hdfe {
 namespace detail {
+// One fit attempt. Zero threads means no team has confirmed these products.
+struct ExtendedGramTeam {
+    int threads = 0, chunks = 0;
+    unsigned short x87 = 0;
+    unsigned mxcsr = 0;
+};
+
 // Defined in ols.cpp (see there): the OLS with the normal equations this unit's collinearity pass formed. Declared
-// here only, so that no header changes.
+// here only, so that no public header changes.
+bool ols_parallel_moments_enabled(int n, bool num_threads_explicit, const Eigen::VectorXd* weights) noexcept;
 OlsResult run_ols_with_moments(const Eigen::VectorXd& y, const Eigen::Ref<const Eigen::MatrixXd>& X,
     const Eigen::VectorXd* weights, const Eigen::VectorXi* clusters, StandardErrorType se_type,
     double total_sum_squares, double within_sum_squares, double n_effective, bool weights_are_frequencies,
     bool num_threads_explicit, ParallelWorkObserver* parallel_observer, const Eigen::MatrixXd& xtx,
-    const Eigen::VectorXd& xty);
+    const Eigen::VectorXd& xty, const ExtendedGramTeam* extended_gram_reuse
+#if HDFE_LOCAL_CLUSTER_SCORES_ENABLED
+    , bool cluster_scores_authorized, const SmallClusterPlan* small_cluster
+#endif
+    );
 OlsResult run_ols_fast_from_xtx_moments(const Eigen::VectorXd& y, const Eigen::Ref<const Eigen::MatrixXd>& X,
     const Eigen::VectorXd* weights, StandardErrorType se_type, double total_sum_squares,
     double within_sum_squares, const Eigen::MatrixXd& xtx, const Eigen::VectorXd& xty, double n_effective,
     bool weights_are_frequencies, bool num_threads_explicit, ParallelWorkObserver* parallel_observer,
-    bool centre_response);
+    bool centre_response, const ExtendedGramTeam* extended_gram_reuse);
 }  // namespace detail
 
 namespace v11 {
 namespace {
+
+#ifdef HDFE_FIT_CLUSTER_VIEW
+using FitClusters = hdfe::detail::FitClusterView;
+const std::vector<Eigen::VectorXi>* legacy_clusters(const FitClusters* c) { return c ? c->materialize("legacy_consumer") : nullptr; }
+const std::vector<Eigen::VectorXi>* owned_clusters(const FitClusters* c) noexcept { return c ? c->owned() : nullptr; }
+#else
+using FitClusters = std::vector<Eigen::VectorXi>;
+const std::vector<Eigen::VectorXi>* legacy_clusters(const FitClusters* c) noexcept { return c; }
+const std::vector<Eigen::VectorXi>* owned_clusters(const FitClusters* c) noexcept { return c; }
+#endif
+
 
 class ScopedBoolOverride final {
 public:
@@ -354,10 +400,11 @@ bool fe_cache_filter_team_enabled() {
 
 // P8 (CPU-W; design note section 3): the bounded MLSMR retry after a certified
 // sweep primary is open to weighted fits (a weights vector, the vector of ones
-// included) with the public Comparable intent, the Auto method and criterion
-// and at most three FEs; every other retry condition is unchanged (tol 1e-8,
-// trigger 1e-11, CPU). Early routing stays unweighted (its D1 calibration is).
-// XHDFE_P8_CPU_WEIGHTED_RETRY=0 restores the unweighted-only retry.
+// included) with the public Comparable intent and the Auto method and criterion,
+// at first with at most three FEs and without early routing (both limits left
+// with comparable_full_scope_enabled(), below); every other retry condition is
+// the unweighted one. XHDFE_P8_CPU_WEIGHTED_RETRY=0 restores the unweighted-only
+// retry.
 bool cpu_weighted_retry_enabled() {
     namespace opt = detail::optimisation;
     const auto request = detail::runtime_cached([] { return opt::leading_zero_switch("XHDFE_P8_CPU_WEIGHTED_RETRY"); });
@@ -374,6 +421,208 @@ bool cpu_retry_accounting_enabled() {
     namespace opt = detail::optimisation;
     const auto request = detail::runtime_cached([] { return opt::leading_zero_switch("XHDFE_P8_CPU_RETRY_ACCOUNTING"); });
     return opt::env_tuning("XHDFE_P8_CPU_RETRY_ACCOUNTING", request.value, request.source);
+}
+
+// 23dec2026 (docs/LICOES_CORRECOES_244_20261223.md): a certified sweep may stop
+// at a relative residual of 8e-9. On weakly connected graphs that is not enough:
+// against the same model at tolerance(1e-12), fits with instruments, groupvar(),
+// weights and four or more effects, or six or more effects published coefficients
+// up to 2e-6 and standard errors up to 1e-6 away (limits 1e-8 and 1e-7). The
+// retry above 1e-11, which already protects the plain fits, had left them out.
+// On the CPU, in public reghdfe-comparable with the Auto method:
+// - the retry serves instruments, groupvar(), any number of effects and of rows,
+//   weighted or not, and every tolerance up to 1e-8 (not 1e-8 alone);
+// - early routing serves the same fits, the weighted ones included;
+// - groupvar() no longer keeps a fit from the automatic choice of MLSMR;
+// - with saved effects, E1's projection serves the fits with instruments, and
+//   MLSMR takes over a recovery of the effects that sweeps cannot finish soon;
+// - the reduced tier takes the unweighted fits with instruments, groupvar() or
+//   more than five effects, which it solves in less time than sweeps and retry.
+// No tolerance, trigger or certificate changes. A fit that requests a GPU keeps
+// the previous scope. XHDFE_COMPARABLE_FULL_SCOPE=0 restores it for every fit.
+bool comparable_full_scope_enabled() {
+    namespace opt = detail::optimisation;
+    const auto request = detail::runtime_cached([] { return opt::leading_zero_switch("XHDFE_COMPARABLE_FULL_SCOPE"); });
+    if (request.source == opt::Builtin) return request.value;
+    return opt::env_tuning("XHDFE_COMPARABLE_FULL_SCOPE", request.value, request.source);
+}
+
+// The end of the sweep of a weighted fit that the retry serves (23dec2026;
+// EarlyRouting in fe_absorption.cpp has the rule). Such a fit was solved twice,
+// by all of the sweeps and then by MLSMR, and one with saved effects three times.
+// The sweeps now go on to the retry's trigger when that is cheaper than MLSMR,
+// and give way to it at once when it is not; that MLSMR may keep the large stars
+// of the graph whole in its preconditioner (mlsmr_star_nodes). Either solver may
+// give the answer, held to the trigger; no tolerance, trigger or certificate
+// changes. XHDFE_WEIGHTED_SWEEP_FINISH=0 restores the whole primary followed by
+// the retry.
+bool weighted_sweep_finish_enabled() {
+    namespace opt = detail::optimisation;
+    const auto request = detail::runtime_cached([] { return opt::leading_zero_switch("XHDFE_WEIGHTED_SWEEP_FINISH"); });
+    if (request.source == opt::Builtin) return request.value;
+    return opt::env_tuning("XHDFE_WEIGHTED_SWEEP_FINISH", request.value, request.source);
+}
+
+// Weights far apart (24dec2026). Where weights of several scales meet in the same
+// levels, the light rows alone determine some directions of the solution, and the
+// stops of the solvers, relative to a weighted norm that the heavy rows dominate, come
+// before those directions are solved. The largest over the smallest weight of the final
+// sample (HdfeOptions::weight_spread) decides what a reghdfe-comparable fit does about it:
+// - above detail::kAlikeWeightSpread: a sweep is certified only with its light rows solved,
+//   and one that no retry follows goes on until they are (HdfeOptions::weighted_rows);
+// - above detail::kPlainWeightSpread, LSMR and MLSMR stop at 1e-14 instead of 1e-11
+//   (krylov_parity_tolerance), and the automatic method makes no sweep. A sweep can end with
+//   every reading of its residual at 1e-12 and a coefficient four times too large (half the
+//   units weighing 2^30), since what is left lies where no level sum shows it.
+// With 0 every solve is that of version 2.43.0: a fit that requests a GPU, one with
+// heterogeneous slopes, and XHDFE_WEIGHTED_SWEEP_FINISH=0.
+
+// `served`: neither a GPU request nor slopes, and more than one effect.
+double weight_spread(const Eigen::VectorXd* weights, const HdfeOptions& options, bool served) {
+    if (weights == nullptr || weights->size() == 0 || !served ||
+        options.tolerance_mode != ToleranceMode::ReghdfeComparable || !weighted_sweep_finish_enabled()) return 0.0;
+    const double least = weights->minCoeff(), most = weights->maxCoeff();
+    return least > 0.0 && hdfe::detail::ieee_finite(most / least) ? most / least : 0.0;
+}
+
+// A slow sweep below the retry's trigger (23dec2026). The certificate bounds the
+// error of a sweep only up to the inverse of one minus its decay, and a sweep that
+// stops after hundreds of iterations decays slowly: in 2200 random fits every
+// published sweep outside the contract's limits (up to 3e-8 in a coefficient and
+// 9e-6 in a standard error, certificates from 1e-13 to 1e-11) had gone past 200
+// iterations. In a comparable fit such a sweep is therefore replaced as if it had
+// ended above the trigger: by the retry, or by E1's projection when it captured
+// the saved effects. No tolerance, trigger or certificate changes, and a
+// replacement that fails leaves the sweep. XHDFE_SLOW_SWEEP_RETRY=0 restores the
+// trigger alone.
+bool slow_sweep_retry_enabled() {
+    namespace opt = detail::optimisation;
+    const auto request = detail::runtime_cached([] { return opt::leading_zero_switch("XHDFE_SLOW_SWEEP_RETRY"); });
+    if (request.source == opt::Builtin) return request.value;
+    return opt::env_tuning("XHDFE_SLOW_SWEEP_RETRY", request.value, request.source);
+}
+
+// The sweeps of a CUDA device end as those of the CPU (25dec2026). The automatic comparable
+// fits on the card published every certified sweep, up to 8e-9 in the relative residual, and
+// with five or more effects, weights, saved effects or instruments some were up to 7e-7 away
+// in a coefficient and 8.5e-6 in a standard error. The rule is the retry's: a sweep that ends
+// above its trigger (a weighted one also with its levels counted by rows), that takes more
+// than kSlowSweepIterations, or whose weights are more than detail::kPlainWeightSpread apart,
+// is solved again by LSMR on the device, from the original data and within what is left of
+// max_iter (finish_cuda_sweep). No tolerance, trigger or certificate changes, and the sweep
+// stands when that solve fails. XHDFE_CUDA_FINISH=0 leaves every sweep as it ends.
+bool cuda_finish_enabled() {
+    namespace opt = detail::optimisation;
+    const auto request = detail::runtime_cached([] { return opt::leading_zero_switch("XHDFE_CUDA_FINISH"); });
+    if (request.source == opt::Builtin) return request.value;
+    return opt::env_tuning("XHDFE_CUDA_FINISH", request.value, request.source);
+}
+
+// partial_out() on the route of the automatic fit (25dec2026). It published every certified sweep, as fit() did before
+// the retry, and on slow designs some were up to 4e-7 away in a coefficient and 5e-7 in a standard error; others were
+// refused although fit() solves them. A comparable call that leaves the method to the estimator (Auto, or xfepout
+// without absorptionmethod()), without slopes or saved effects, now goes to the reduced system first, on the CPU or on a
+// CUDA device, under the conditions of fit(). What that system does not take, or declines, keeps its sweeps, and they end
+// by the rule of the retry (finish_cpu_sweep, finish_cuda_sweep). No tolerance, trigger or certificate changes.
+// XHDFE_PARTIAL_OUT_FINISH=0 restores the sweeps alone.
+bool partial_out_finish_enabled() {
+    namespace opt = detail::optimisation;
+    const auto request = detail::runtime_cached([] { return opt::leading_zero_switch("XHDFE_PARTIAL_OUT_FINISH"); });
+    if (request.source == opt::Builtin) return request.value;
+    return opt::env_tuning("XHDFE_PARTIAL_OUT_FINISH", request.value, request.source);
+}
+
+// Saved effects on the route of the same fit without them (23dec2026). E1 publishes
+// the projection of that fit wherever the capturing sweep stops above the floor,
+// and on a large panel the sweep costs many times that projection (115 s against
+// 3.5 s in one of 46 million rows). Where the reduced tier serves the fit it
+// therefore goes first and no sweep runs: it hands over the effects that formed its
+// residuals (or, on a path that keeps none, MLSMR recovers them from y - Xb). A
+// tier that declines leaves the fit to the sweep, which gives way to the projection
+// as soon as it is predicted to stop above the floor.
+// XHDFE_SAVEFE_PROJECTION_FIRST=0 restores the whole capturing sweep before it.
+bool savefe_projection_first_enabled() {
+    namespace opt = detail::optimisation;
+    const auto request = detail::runtime_cached([] { return opt::leading_zero_switch("XHDFE_SAVEFE_PROJECTION_FIRST"); });
+    if (request.source == opt::Builtin) return request.value;
+    return opt::env_tuning("XHDFE_SAVEFE_PROJECTION_FIRST", request.value, request.source);
+}
+
+// The fits whose route comparable_full_scope_enabled() can change: the others
+// keep the key of their cache entries, and have no previous scope to return to.
+bool comparable_full_scope_reaches(const HdfeOptions& options, const Eigen::VectorXd* weights,
+                                   std::size_t effects, Eigen::Index rows, bool instrumented) {
+    return options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+           options.absorption_method == AbsorptionMethod::Auto &&
+           (weights != nullptr || instrumented || options.save_groupvar || options.tol < 1.0e-8 ||
+            effects > 4 || (effects == 4 && rows > 2000000));
+}
+
+// The effects of `partial` by MLSMR, for the fits of that scope. The
+// accurate within residual is known: what it leaves of `partial` is a sum of
+// effects, small when `partial` starts from the captured ones. As in the check
+// of the captured effects, one more sweep over what is still left moves no
+// effect by more than the tolerance; sweeps finish it when it does.
+detail::FeRecoveryResult recover_fixed_effects_mlsmr(
+    const Eigen::VectorXd& partial, const Eigen::VectorXd& within_residual,
+    const std::vector<Eigen::VectorXi>& fes, const Eigen::VectorXd* weights,
+    const HdfeOptions& sweep_options, double fe_tolerance, int scale_exponent, int passes) {
+    HdfeOptions options = sweep_options;
+    options.absorption_method = AbsorptionMethod::Mlsmr;
+    options.retain_fixed_effects = true;  // returns the effects of its solution
+    options.from_auto = false;
+    detail::FeRecoveryResult out;
+    out.converged = false;
+    try {
+        Eigen::VectorXd left = partial - within_residual;
+        detail::AbsorptionResult solved;
+        // The error of a solve is relative and the tolerance absolute: with a large outcome
+        // the first one can leave more than the tolerance, and another starts from there.
+        for (int pass = 0; pass < passes && !out.converged; ++pass) {
+            detail::AbsorptionResult next = detail::absorb_fixed_effects_mlsmr(
+                left, Eigen::MatrixXd(partial.size(), 0), fes, weights, options);
+            out.iterations += next.iterations;
+            if (!next.converged || next.fe_means.size() != fes.size()) {
+                if (pass == 0) return out;
+                break;
+            }
+            solved = std::move(next);
+            for (std::size_t d = 0; d < fes.size(); ++d) {
+                Eigen::VectorXd effect = solved.fe_means[d](solved.fe_group_ids[d]);
+                left -= effect;
+                if (pass == 0) out.contributions.push_back(std::move(effect));
+                else out.contributions[d] += effect;
+            }
+            Eigen::VectorXd checked = left;
+            const double before = out.max_delta;
+            out.max_delta = detail::fe_recovery_max_delta(
+                checked, solved.fe_group_ids, solved.fe_levels, weights, sweep_options, &solved.fe_weight_sums);
+            out.converged = out.max_delta <= std::ldexp(fe_tolerance, scale_exponent);
+            if (pass > 0 && !(out.max_delta < 0.1 * before)) break;
+        }
+        if (!out.converged) {
+            const detail::FeRecoveryResult rest = detail::recover_fixed_effects_group_ids(
+                left, solved.fe_group_ids, solved.fe_levels, weights, sweep_options,
+                &solved.fe_weight_sums, fe_tolerance, scale_exponent);
+            for (std::size_t d = 0; d < fes.size(); ++d) out.contributions[d] += rest.contributions[d];
+            out.iterations += rest.iterations;
+            out.max_delta = rest.max_delta;
+            out.converged = rest.converged;
+        }
+    } catch (const std::bad_alloc&) {  // the fit runs again in its previous scope (FullScopeRetreat)
+        out = detail::FeRecoveryResult{};
+        out.converged = false;
+    }
+    return out;
+}
+
+// XHDFE_TEST_FULL_SCOPE_RECOVERY_FAIL=1 (tests only): the recovery of the saved
+// effects counts as not converged after a projection of comparable_full_scope.
+bool full_scope_recovery_fail_test() {
+    return detail::runtime_cached([] {
+        const char* e = detail::runtime_value("XHDFE_TEST_FULL_SCOPE_RECOVERY_FAIL");
+        return e != nullptr && *e != '\0' && *e != '0';
+    });
 }
 
 // E1 (16nov2026; Verifications/low_memory_20261116/briefs/
@@ -553,6 +802,10 @@ struct FpControls {
     bool traps_masked() const noexcept {
         return (x87 & 0x3fu) == 0x3fu && (mxcsr & 0x1f80u) == 0x1f80u;
     }
+
+    bool matches_masked(const FpControls& caller) const noexcept {
+        return traps_masked() && x87 == caller.x87 && !((mxcsr ^ caller.mxcsr) & ~0x3fu);
+    }
 };
 
 FpControls current_fp_controls() noexcept {
@@ -597,13 +850,15 @@ private:
 // the lowest task's first, as the serial order would have met it.
 template <class Task>
 void run_serial_tasks_on_team(std::size_t count, const Task& task, int threads,
-                              detail::ParallelWorkObserver& observer) {
+                              detail::ParallelWorkObserver& observer, std::size_t deferred = 0) {
 #if defined(HDFE_USE_OPENMP) && defined(__x86_64__) && defined(XHDFE_X87_PRECISION_CONTROL)
     if (threads > 1 && count > 1 && !omp_in_parallel()) {
         const FpControls controls = current_fp_controls();
         // Keep a caller with unmasked FP traps on its original thread.
         if (controls.traps_masked()) {
-            const int team = static_cast<int>(std::min(count, static_cast<std::size_t>(threads)));
+            // Moving leading tasks must not shrink and then regrow the old team:
+            // a replacement worker could have different FP controls.
+            const int team = static_cast<int>(std::min(count + deferred, static_cast<std::size_t>(threads)));
             detail::InlineOrDynamicBuffer<std::exception_ptr> failed(count);
             observer.begin_region(team);
 #pragma omp parallel for schedule(dynamic, 1) num_threads(team)
@@ -628,6 +883,7 @@ void run_serial_tasks_on_team(std::size_t count, const Task& task, int threads,
 #else
     (void)threads;
     (void)observer;
+    (void)deferred;
 #endif
     for (std::size_t t = 0; t < count; ++t) {
         task(t);
@@ -674,7 +930,70 @@ void assign_by_blocks(Vector& dst, const Vector& src, int threads,
     observer.end_region();
 }
 
+// The same for `count` values that stand together, such as the columns of a matrix.
+void copy_values_by_blocks(const double* from, double* to, Eigen::Index count, int threads,
+                           detail::ParallelWorkObserver* observer) {
+    const Eigen::Index blocks = count / kAssignByBlocksBlock + (count % kAssignByBlocksBlock != 0);
+    int team = 1;
+#ifdef HDFE_USE_OPENMP
+    if (!omp_in_parallel() && count >= kAssignByBlocksMinElements) {
+        team = static_cast<int>(std::min<Eigen::Index>(std::max(1, threads), blocks));
+    }
+#else
+    (void)threads;
+#endif
+    if (observer && team > 1) observer->begin_region(team);
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel for schedule(static) num_threads(team) if(team > 1)
+#endif
+    for (Eigen::Index b = 0; b < blocks; ++b) {
+        const Eigen::Index lo = b * kAssignByBlocksBlock;
+        if (observer && team > 1) observer->observe_work();
+        std::memcpy(to + lo, from + lo, static_cast<std::size_t>(std::min(count - lo, kAssignByBlocksBlock)) * sizeof(double));
+    }
+    if (observer && team > 1) observer->end_region();
+}
 
+#ifdef XHDFE_STATA_BUILD_CPU
+// Gather only the requested columns, splitting each into contiguous blocks.
+// The first position is the new outcome, whatever its role in the source.
+void gather_resident_projection(const rcpu::Fit& fit, detail::AbsorptionResult& result,
+                                const HdfeOptions& options) {
+    const auto& source = fit.projection->value;
+    const Eigen::Index rows = source.y_tilde.size();
+    const Eigen::Index cols = static_cast<Eigen::Index>(fit.positions.size());
+    result.y_tilde.resize(rows);
+    result.X_tilde.resize(rows, cols-1);
+    result.fe_levels = source.fe_levels;
+    result.sweep_order_used = source.sweep_order_used;
+    result.strict_cpu_projection_method = source.strict_cpu_projection_method;
+    // Let the certificate form fresh norms against this fit's original y/X.
+    // In particular, no pointer or column-indexed work buffer is inherited.
+    int team = 1;
+#ifdef HDFE_USE_OPENMP
+    if (!omp_in_parallel() && (options.num_threads_explicit || rows*cols >= kAssignByBlocksMinElements))
+        team = options.num_threads;
+#endif
+    const Eigen::Index block = std::min(kAssignByBlocksBlock, (rows-1)/team+1);
+    const Eigen::Index blocks = (rows-1)/block+1;
+    auto* observer = options.parallel_observer;
+    if (observer && team > 1) observer->begin_region(team);
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel for schedule(static) num_threads(team) if(team > 1)
+#endif
+    for (Eigen::Index task = 0; task < cols*blocks; ++task) {
+        const Eigen::Index j = task/blocks;
+        const int from = fit.positions[j];
+        const Eigen::Index lo = (task%blocks)*block;
+        const double* src = from == 0 ? source.y_tilde.data() : source.X_tilde.col(from-1).data();
+        double* dst = j == 0 ? result.y_tilde.data() : result.X_tilde.col(j-1).data();
+        if (observer && team > 1) observer->observe_work();
+        std::memcpy(dst+lo, src+lo, static_cast<std::size_t>(std::min(block,rows-lo))*sizeof(double));
+    }
+    if (observer && team > 1) observer->end_region();
+}
+
+#endif /* XHDFE_STATA_BUILD_CPU */
 double weighted_sum_of_squares(const Eigen::Ref<const Eigen::VectorXd>& values,
                                const Eigen::VectorXd* weights) {
     const int n = static_cast<int>(values.size());
@@ -855,6 +1174,11 @@ double fixed_chunk_weighted_mean(
     return static_cast<double>(num_total.sum / den_total.sum);
 }
 
+#ifdef XHDFE_TIER_RAW_STATS
+#include "raw_mean.hpp"
+#include "raw_producer.hpp"
+#endif
+
 enum class FeNormalizeStyle { Reghdfe, Component };
 
 FeNormalizeStyle resolve_fe_normalize_style(StatsStyle stats_style, bool observe = false) {
@@ -1025,7 +1349,11 @@ void maybe_write_fe_diagnostics(const Eigen::Ref<const Eigen::VectorXd>& y,
 
 double compute_total_sum_of_squares(const Eigen::Ref<const Eigen::VectorXd>& y,
                                     const Eigen::VectorXd* weights,
-                                    double* sum_weights_out = nullptr) {
+                                    double* sum_weights_out = nullptr
+#ifdef XHDFE_TIER_RAW_STATS
+                                    , const double* supplied_mean = nullptr
+#endif
+                                    ) {
     const int n = static_cast<int>(y.size());
     if (n == 0) {
         if (sum_weights_out) {
@@ -1033,7 +1361,15 @@ double compute_total_sum_of_squares(const Eigen::Ref<const Eigen::VectorXd>& y,
         }
         return 0.0;
     }
+#ifdef XHDFE_TIER_RAW_STATS
+    double mean = 0.0;
+    if (supplied_mean && !weights) {
+        mean = *supplied_mean;
+        if (sum_weights_out) *sum_weights_out = static_cast<double>(n);
+    } else mean = weighted_mean(y, weights, sum_weights_out);
+#else
     const double mean = weighted_mean(y, weights, sum_weights_out);
+#endif
     const double* y_ptr = y.data();
     KahanSum sum;
     if (!weights) {
@@ -1081,6 +1417,352 @@ bool collinearity_fixed_enabled() {
 // unweighted unclustered fits accumulate in local tables on each worker's stack (64 columns: 2080 + 3 * 64 doubles,
 // ~18 KB). Wider designs keep the dynamic matrices.
 constexpr int kLocalGramMax = 64;
+
+// The extended reuse has a word-for-word proof for the GCC Linux x86-64
+// OpenMP loops. Keep other builds on their original Gram paths.
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) && \
+    !defined(__INTEL_COMPILER) && !defined(__INTEL_LLVM_COMPILER) && !defined(__NVCOMPILER) && \
+    !defined(__PGI) && !defined(__CUDACC__) && defined(HDFE_USE_OPENMP) && defined(_OPENMP) && \
+    !HDFE_MOMENT_KERNELS && !HDFE_LOCAL_CLUSTER_SCORES_ENABLED && defined(XHDFE_X87_PRECISION_CONTROL) && \
+    !defined(XHDFE_TIER_RAW_STATS) && !defined(XHDFE_TIER_FUSED_GRAM)
+constexpr bool kExtendedGramReuseSupported = true;
+#define HDFE_FIT_STATS_BESIDE 1
+#else
+constexpr bool kExtendedGramReuseSupported = false;
+#endif
+
+// F5: the GCC 11.5 Linux x87 OpenMP profile tested with -ffast-math
+// -fno-finite-math-only. Keep the original Kahan expressions even when GCC
+// eliminates their compensation. Other builds use the single-column passes.
+#if defined(HDFE_FIT_STATS_BESIDE) && __GNUC__ == 11 && __GNUC_MINOR__ == 5 && __GNUC_PATCHLEVEL__ == 0 && \
+    defined(__OPTIMIZE__) && defined(__NO_MATH_ERRNO__) && defined(__SSE2_MATH__) && \
+    defined(__GCC_IEC_559) && __GCC_IEC_559 == 0 && defined(__GCC_IEC_559_COMPLEX) && __GCC_IEC_559_COMPLEX == 0 && \
+    defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ == 0 && __FLT_EVAL_METHOD__ == 0 && \
+    __LDBL_MANT_DIG__ == 64 && __SIZEOF_LONG_DOUBLE__ == 16 && !defined(XHDFE_TIER_BUFFERS)
+#define HDFE_F5_INTERCEPT_MEANS 1
+namespace intercept_means {
+using Eigen::Index;
+using Eigen::VectorXd;
+using Observer = detail::ParallelWorkObserver;
+
+// One independent x87 chain per column. Each instantiation fixes the number
+// of pointers and accumulators. Only the leading weighted group sums weights.
+template<bool Weighted, bool First, std::size_t... K>
+[[gnu::noinline]] void sum_group(const double* const* columns, const double* weights,
+                                 Index begin, Index end, long double* partial,
+                                 long double& denominator, std::index_sequence<K...>) noexcept {
+    const double* const values[] = {columns[K]...};
+    KahanSum sums[sizeof...(K)]{};
+    KahanSum den;
+    for (Index i = begin; i < end; ++i) {
+        if constexpr (Weighted) {
+            const long double w = static_cast<long double>(weights[i]);
+            if constexpr (First) den.add(w);
+            (sums[K].add(static_cast<long double>(values[K][i]) * w), ...);
+        } else {
+            (sums[K].add(static_cast<long double>(values[K][i])), ...);
+        }
+    }
+    ((partial[K] = sums[K].sum), ...);
+    if constexpr (First) denominator = Weighted ? den.sum : static_cast<long double>(end - begin);
+}
+
+template<bool Weighted, bool First>
+void dispatch_group(int width, const double* const* columns, const double* weights,
+                    Index begin, Index end, long double* partial, long double& den) noexcept {
+    const auto run = [&](auto indices) {
+        sum_group<Weighted, First>(columns, weights, begin, end, partial, den, indices);
+    };
+    switch (width) {
+        case 1: return run(std::make_index_sequence<1>{});
+        case 2: return run(std::make_index_sequence<2>{});
+        case 3: return run(std::make_index_sequence<3>{});
+        case 4: return run(std::make_index_sequence<4>{});
+        case 5: return run(std::make_index_sequence<5>{});
+        case 6: return run(std::make_index_sequence<6>{});
+    }
+}
+
+// One independent division per call. GCC must not hoist a shared reciprocal
+// under -ffast-math. Use the same caller-side fold as fixed_chunk_weighted_mean.
+[[gnu::noipa]] double finish_column(const long double* partial, int chunks, Index stride,
+                                   long double denominator, long double& total) {
+    KahanSum sum;
+    for (int block = 0; block < chunks; ++block)
+        sum.add(partial[block * stride]);
+    total = sum.sum;
+    return static_cast<double>(sum.sum / denominator);
+}
+
+struct Means {
+    VectorXd values;
+    double sum_w = 0.0;
+};
+
+using Columns = std::vector<const double*>;
+
+Means fixed_chunk_weighted_means(Index n, const Columns& columns, const VectorXd* weights,
+                                 int requested_threads, Observer& observer) {
+    const Index count = static_cast<Index>(columns.size());
+    Means result{VectorXd::Zero(count)};
+    if (!n) return result;
+    const int chunks = deterministic_moment_chunk_count(n);
+    const int threads = requested_threads > 0 ? requested_threads : omp_get_max_threads();
+    // The first weighted group uses one chain for its denominator.
+    const Index chains = count + (weights != nullptr);
+    const Index groups = 1 + (chains - 1) / 6;
+    const Index base = chains / groups;
+    const Index extra = chains % groups;
+    const double* weight_ptr = weights ? weights->data() : nullptr;
+    detail::InlineOrDynamicBuffer<long double> partial(static_cast<std::size_t>(chunks) * count);
+    detail::InlineOrDynamicBuffer<long double> den(chunks);
+    observer.begin_region(threads);
+#pragma omp parallel for schedule(static, 1) num_threads(threads)
+    for (int block = 0; block < chunks; ++block) {
+        observer.observe_work();
+        const Index begin = deterministic_moment_chunk_begin(n, block, chunks);
+        const Index end = deterministic_moment_chunk_end(n, block, chunks);
+        Index first = 0;
+        for (Index group = 0; group < groups; ++group) {
+            const int width = static_cast<int>(base + (group < extra) - (weight_ptr && group == 0));
+            const auto* data = columns.data() + first;
+            auto* out = &partial[block * count + first];
+            if (!weight_ptr && group == 0)
+                dispatch_group<false, true>(width, data, nullptr, begin, end, out, den[block]);
+            else if (!weight_ptr)
+                dispatch_group<false, false>(width, data, nullptr, begin, end, out, den[block]);
+            else if (group == 0)
+                dispatch_group<true, true>(width, data, weight_ptr, begin, end, out, den[block]);
+            else
+                dispatch_group<true, false>(width, data, weight_ptr, begin, end, out, den[block]);
+            first += width;
+        }
+    }
+    observer.end_region();
+    KahanSum total_den;
+    for (int block = 0; block < chunks; ++block) total_den.add(den[block]);
+    if (!(total_den.sum > 0.0L))
+        throw std::runtime_error("Weights must sum to a positive value");
+    result.sum_w = static_cast<double>(total_den.sum);
+    for (Index j = 0; j < count; ++j) {
+        long double total;
+        result.values[j] = finish_column(&partial[j], chunks, count, total_den.sum, total);
+    }
+    if (cpu_profile_enabled())
+        std::fprintf(stderr, "cpu_profile label=intercept_means columns=%lld groups=%lld chunks=%d weighted=%d\n",
+                     static_cast<long long>(count), static_cast<long long>(groups), chunks, weights ? 1 : 0);
+    return result;
+}
+
+std::optional<Means> try_batch(const Eigen::Ref<const VectorXd>& y,
+                               const Eigen::Ref<const Eigen::MatrixXd>& X,
+                               const VectorXd* weights, int slopes,
+                               const HdfeOptions& tuned, const detail::AbsorptionResult& absorption,
+                               bool cuda_requested, bool on_device = false) {
+    // on_device: a fit on CUDA that takes the host passes of the CPU (29dec2026); the means do not depend on it.
+    if (!detail::ols_comparable_scope_active() ||
+        (!on_device && (cuda_requested || absorption.gpu_attempted || absorption.gpu_used ||
+                        detail::effective_gpu_backend() != detail::GpuBackend::Cpu)) ||
+        !tuned.parallel_observer || y.size() == 0 || slopes <= 0 ||
+        X.rows() != y.size() || X.cols() != slopes || (weights && weights->size() != y.size()))
+        return std::nullopt;
+    Columns columns(static_cast<std::size_t>(slopes) + 1);
+    columns[0] = y.data();
+    for (Index j = 0; j < slopes; ++j) columns[j + 1] = X.col(j).data();
+    return fixed_chunk_weighted_means(y.size(), columns, weights, tuned.num_threads, *tuned.parallel_observer);
+}
+}  // namespace intercept_means
+#endif
+
+bool gram_reuse_narrow_enabled(const detail::RuntimeControls* controls) {
+    namespace opt = detail::optimisation;
+    static constexpr char key[] = "XHDFE_GRAM_REUSE_NARROW";
+    if (controls) {
+        // Never consult the process environment for a Stata request.
+        const auto* setting = controls->find(key);
+        if (!setting || setting->origin == detail::RuntimeOrigin::Environment) return true;
+        opt::observe_setting(setting);
+        return setting->value == "1";
+    }
+#if defined(XHDFE_STATA_BUILD_CPU)
+    return true;
+#else
+    // The standalone Python contract runs the two arms in separate processes.
+    return detail::runtime_cached([] { return opt::exact_switch(key, true); });
+#endif
+}
+
+#if defined(__linux__) && !defined(XHDFE_TIER_BUFFERS)
+constexpr char kResidualsMove[] = "XHDFE_RESIDUALS_MOVE";
+
+bool residuals_move_enabled(const detail::RuntimeControls* controls, bool& requested) {
+    namespace opt = detail::optimisation;
+    if (controls) {
+        const auto* setting = controls->find(kResidualsMove);
+        if (!setting || setting->origin == detail::RuntimeOrigin::Environment) return true;
+        requested = true;
+        opt::observe_setting(setting);
+        return setting->value == "1";
+    }
+#if defined(XHDFE_STATA_BUILD_CPU)
+    return true;
+#else
+    return detail::runtime_cached([] { return opt::exact_switch(kResidualsMove, true); });
+#endif
+}
+
+// Match the team of assign_by_blocks, including its serial cases. Skipping
+// the copy must never lower either of the observed maxima.
+bool residual_copy_covered(Eigen::Index n, const detail::ParallelWorkObserver& observer) {
+#ifdef HDFE_USE_OPENMP
+    if (!omp_in_parallel() && n >= kAssignByBlocksMinElements) {
+        const Eigen::Index blocks = n / kAssignByBlocksBlock + (n % kAssignByBlocksBlock != 0);
+        const int threads = omp_get_max_threads();
+        const auto team = std::min<Eigen::Index>(std::max(1, threads), blocks);
+        // Shrinking the team can change worker identities and their FP controls.
+        if (team > 1 && team < threads) return false;
+        return observer.max_team_size() >= team && observer.active_workers() >= team;
+    }
+#else
+    (void)n;
+    (void)observer;
+#endif
+    return true;
+}
+#endif
+
+struct BesideStats;
+#ifdef HDFE_FIT_STATS_BESIDE
+constexpr char kFitStatsBeside[] = "XHDFE_FIT_STATS_BESIDE";
+
+bool fit_stats_beside_enabled(const detail::RuntimeControls* controls, bool& requested) {
+    namespace opt = detail::optimisation;
+    if (controls) {
+        const auto* setting = controls->find(kFitStatsBeside);
+        if (!setting || setting->origin == detail::RuntimeOrigin::Environment) return true;
+        requested = true;
+        opt::observe_setting(setting);
+        return setting->value == "1";
+    }
+#if defined(XHDFE_STATA_BUILD_CPU)
+    return true;
+#else
+    return detail::runtime_cached([] { return opt::exact_switch(kFitStatsBeside, true); });
+#endif
+}
+
+// Borrow this attempt's task without copying its captures or allocating a
+// closure. Only the two leading, whole reductions may enter the Gram region.
+struct BesideStats {
+    template<class Task>
+    BesideStats(const Task& task, std::size_t tasks, FpControls caller, bool requested)
+        : context(&task), invoke([](const void* ptr, std::size_t t) {
+              (*static_cast<const Task*>(ptr))(t);
+          }), count(tasks), fp(caller), explicit_setting(requested) {}
+    const void* context;
+    void (*invoke)(const void*, std::size_t);
+    std::size_t count;
+    FpControls fp;
+    bool explicit_setting;
+    bool pending = true;
+};
+
+template<class Block>
+void run_moment_blocks(int chunks, int threads, detail::ParallelWorkObserver* observer,
+                       BesideStats* stats, detail::ExtendedGramTeam* reuse, bool* rank_xty,
+                       const char* region, const Block& block) {
+    if (!stats && !reuse) {
+        if (observer) observer->begin_region(threads);
+#pragma omp parallel for schedule(static, 1) num_threads(threads)
+        for (int b = 0; b < chunks; ++b) block(b);
+        if (observer) observer->end_region();
+        return;
+    }
+    if (reuse) *reuse = {};
+    std::array<std::exception_ptr, 2> sums{};
+    detail::InlineOrDynamicBuffer<std::exception_ptr> failed(chunks);
+    const auto caller = stats ? stats->fp : current_fp_controls();
+    std::atomic<bool> homogeneous{!omp_in_parallel()}, overlapped{false};
+    int actual = 1;
+    const bool trace = stats && cpu_profile_enabled();
+    const bool observe_overlap = trace || (stats && stats->explicit_setting);
+    const auto sum = [&](std::size_t t) {
+        if (observer) observer->observe_work();
+        const ScopedFpControls scope(stats->fp);
+        try { stats->invoke(stats->context, t); }
+        catch (...) { sums[t] = std::current_exception(); }
+    };
+    const auto product = [&](int b) {
+        try { block(b); }
+        catch (...) { failed[b] = std::current_exception(); }
+    };
+    // When reporting use, distinguish a shared schedule from actual overlap
+    // on very short fits. The high word counts sums, the low word blocks.
+    constexpr std::uint64_t one_sum = UINT64_C(1) << 32;
+    std::atomic<std::uint64_t> active{0};
+    if (observer) observer->begin_region(threads);
+#pragma omp parallel num_threads(threads)
+    {
+        const auto fp = current_fp_controls();
+        // Ignore status flags only. The block expressions inherit the worker's
+        // control word, rounding mode, exception masks, FTZ and DAZ.
+        if (!fp.matches_masked(caller))
+            homogeneous.store(false, std::memory_order_relaxed);
+        if (omp_get_thread_num() == 0) actual = omp_get_num_threads();
+#pragma omp barrier
+        const bool compatible = actual == threads && homogeneous.load(std::memory_order_relaxed);
+        if (stats && compatible) {
+#pragma omp for schedule(dynamic, 1)
+            for (std::size_t u = 0; u < stats->count + static_cast<std::size_t>(chunks); ++u) {
+                const bool is_sum = u < stats->count;
+                const std::uint64_t unit = is_sum ? one_sum : 1;
+                if (observe_overlap) {
+                    const auto previous = active.fetch_add(unit, std::memory_order_relaxed);
+                    if (is_sum ? (previous & (one_sum - 1)) : (previous >> 32))
+                        overlapped.store(true, std::memory_order_relaxed);
+                }
+                if (is_sum) sum(u);
+                else product(static_cast<int>(u - stats->count));
+                if (observe_overlap) active.fetch_sub(unit, std::memory_order_relaxed);
+            }
+        } else {
+            if (!compatible) {
+                // Never restore unmasked x87 traps on a worker after a sum.
+                // Only rank's extra X'y is optional. Keep the original Gram
+                // and selected products on their original static,1 workers.
+                if (omp_get_thread_num() == 0) {
+                    if (reuse && rank_xty) *rank_xty = false;
+                    if (stats) {
+                        for (std::size_t t = 0; t < stats->count; ++t) sum(t);
+                    }
+                }
+#pragma omp barrier
+            }
+            if (!sums[0] && !sums[1]) {
+#pragma omp for schedule(static, 1)
+                for (int b = 0; b < chunks; ++b) product(b);
+            }
+        }
+    }
+    if (stats) stats->pending = false;
+    std::exception_ptr observer_error;
+    try { if (observer) observer->end_region(); }
+    catch (...) { observer_error = std::current_exception(); }
+    for (const auto& error : sums) if (error) std::rethrow_exception(error);
+    for (int b = 0; b < chunks; ++b) if (failed[b]) std::rethrow_exception(failed[b]);
+    if (observer_error) std::rethrow_exception(observer_error);
+    const bool compatible = actual == threads && homogeneous.load(std::memory_order_relaxed);
+    if (reuse && compatible && chunks > 0) *reuse = {actual, chunks, caller.x87, caller.mxcsr};
+    if (!stats) return;
+    const bool used = overlapped.load(std::memory_order_relaxed);
+    if (used && stats->explicit_setting) detail::optimisation::setting_used(kFitStatsBeside);
+    if (trace) {
+        const char* reason = compatible ? (used ? "none" : "no_overlap") : (actual != threads ? "team" : "fp");
+        std::fprintf(stderr, "cpu_profile label=fit_stats_beside used=%d region=%s schedule=%s reason=%s sums=%zu chunks=%d team=%d\n",
+                     used, region, compatible ? "dynamic" : "static", reason, stats->count, chunks, actual);
+    }
+}
+#endif
 
 template <class Term>
 long double chunked_long_double_sum(int n, int threads, const Term& term) {
@@ -1215,8 +1897,39 @@ void normalize_nonfrequency_weighted_fit_stats(HdfeResults& results,
     }
     results.rss *= scale;
     results.tss *= scale;
+    results.tss_centred *= scale;
     results.tss_within *= scale;
     results.sigma2 *= scale;
+}
+
+// Whether the plain indicators of one factor (the columns with the same nonzero number in factors) contain the
+// constant: every value is exactly 0 or 1, and every row has exactly one 1.
+bool factor_indicators_contain_constant(const Eigen::MatrixXd& X, const std::vector<int>& factors) {
+    const int cols = std::min(static_cast<int>(X.cols()), static_cast<int>(factors.size()));
+    std::vector<int> seen;
+    for (int first = 0; first < cols; ++first) {
+        const int factor = factors[static_cast<std::size_t>(first)];
+        if (factor <= 0 || std::find(seen.begin(), seen.end(), factor) != seen.end()) {
+            continue;
+        }
+        seen.push_back(factor);
+        std::vector<int> ones(static_cast<std::size_t>(X.rows()), 0);
+        bool indicators = X.rows() > 0;
+        for (int j = first; j < cols && indicators; ++j) {
+            if (factors[static_cast<std::size_t>(j)] != factor) {
+                continue;
+            }
+            for (Eigen::Index i = 0; i < X.rows() && indicators; ++i) {
+                const double value = X(i, j);
+                indicators = value == 0.0 || value == 1.0;
+                ones[static_cast<std::size_t>(i)] += value == 1.0 ? 1 : 0;
+            }
+        }
+        if (indicators && std::all_of(ones.begin(), ones.end(), [](int count) { return count == 1; })) {
+            return true;
+        }
+    }
+    return false;
 }
 
 Eigen::MatrixXd maybe_add_intercept(const Eigen::Ref<const Eigen::MatrixXd>& X, bool fit_intercept) {
@@ -1231,8 +1944,13 @@ Eigen::MatrixXd maybe_add_intercept(const Eigen::Ref<const Eigen::MatrixXd>& X, 
     return design;
 }
 
+// The instruments of a fit: a matrix of the caller, or the last columns of the filtered design.
+using InstrumentView = Eigen::Ref<const Eigen::MatrixXd>;
+
 Eigen::MatrixXd append_matrix(const Eigen::Ref<const Eigen::MatrixXd>& left,
-                              const Eigen::MatrixXd* right) {
+                              const InstrumentView* right,
+                              int threads = 1,
+                              detail::ParallelWorkObserver* observer = nullptr) {
     if (!right || right->cols() == 0) {
         return left;
     }
@@ -1240,11 +1958,20 @@ Eigen::MatrixXd append_matrix(const Eigen::Ref<const Eigen::MatrixXd>& left,
         throw std::runtime_error("Instrument matrix must have the same number of rows as X");
     }
     Eigen::MatrixXd combined(left.rows(), left.cols() + right->cols());
-    if (left.cols() > 0) {
-        combined.block(0, 0, left.rows(), left.cols()) = left;
+    for (Eigen::Index j = 0; j < left.cols(); ++j) {
+        copy_values_by_blocks(left.data() + j * left.outerStride(), combined.col(j).data(), left.rows(), threads, observer);
     }
-    combined.block(0, left.cols(), right->rows(), right->cols()) = *right;
+    for (Eigen::Index j = 0; j < right->cols(); ++j) {
+        copy_values_by_blocks(right->data() + j * right->outerStride(), combined.col(left.cols() + j).data(), left.rows(),
+                              threads, observer);
+    }
     return combined;
+}
+
+// Whether the instruments are the columns that follow the design in memory, so that both are read as one matrix.
+bool instruments_follow(const Eigen::Ref<const Eigen::MatrixXd>& X, const InstrumentView& instruments) {
+    return X.cols() > 0 && instruments.rows() == X.rows() && X.outerStride() == X.rows() &&
+           instruments.outerStride() == X.rows() && instruments.data() == X.data() + X.rows() * X.cols();
 }
 
 bool fix_psd(Eigen::MatrixXd& V) {
@@ -1297,12 +2024,27 @@ bool fix_psd(Eigen::MatrixXd& V) {
     return true;
 }
 
+// The variance of the constant at the means of the regressors, from a covariance whose last
+// column is the constant.
+template <typename CovMatrix>
+double constant_variance_at_means(const CovMatrix& covariance, const Eigen::VectorXd& means) {
+    using Scalar = typename CovMatrix::Scalar;
+    const int slopes = static_cast<int>(means.size());
+    Scalar variance = covariance(slopes, slopes);
+    for (int j = 0; j < slopes; ++j) {
+        variance += Scalar(2.0 * means[j]) * covariance(j, slopes);
+        for (int k = 0; k < slopes; ++k)
+            variance += Scalar(means[j]) * Scalar(means[k]) * covariance(j, k);
+    }
+    return std::abs(Eigen::internal::cast<Scalar, double>(variance));
+}
+
 // CovMatrix/BlockMatrix are Eigen::MatrixXd (ordinary path) or the OlsWide
 // matrix retained by the wide IV solve; Real selects the repair arithmetic.
 template <typename Real, typename CovMatrix, typename BlockMatrix>
 void repair_intercept_covariance_spectral(
     CovMatrix& covariance, const BlockMatrix& original_scaled_slopes,
-    const Eigen::VectorXd& scale) {
+    const Eigen::VectorXd& scale, double constant_at_means) {
     using Matrix = Eigen::Matrix<Real, Eigen::Dynamic, Eigen::Dynamic>;
     using Vector = Eigen::Matrix<Real, Eigen::Dynamic, 1>;
     using Scalar = typename CovMatrix::Scalar;
@@ -1321,11 +2063,20 @@ void repair_intercept_covariance_spectral(
     const Vector coordinates = solver.eigenvectors().transpose() * cross;
     Vector projected = Vector::Zero(slopes);
     Real required = Real(0.0);
+    // An eigenvalue within the rounding of the decomposition is a zero: the block is singular, or
+    // all of it is rounding next to the variance of the constant at the means of the regressors.
+    // Its coordinate is rounding too, and the square of this over that has no bound.
+    const Real largest = solver.eigenvalues().cwiseAbs().maxCoeff();
+    const Real reference = Real(constant_at_means * scale[slopes] * scale[slopes]);
+    if (!hdfe::detail::ieee_finite(Eigen::internal::cast<Real, double>(reference)))
+        throw std::runtime_error("Intercept covariance PSD reference exceeded numeric range; no estimates returned");
+    const Real rounding = Real(static_cast<double>(slopes)) * Eigen::NumTraits<Real>::epsilon() *
+                          (largest > reference ? largest : reference);
     for (int j = 0; j < slopes; ++j) {
         const Real eigenvalue = solver.eigenvalues()[j];
-        // Keep exactly the positive spectrum used by the original PSD cut.
+        // Of the rest, keep exactly the positive spectrum used by the original PSD cut.
         // Re-diagonalising its rounded reconstruction could invent tiny ranks.
-        if (eigenvalue > Real(0.0)) {
+        if (eigenvalue > rounding) {
             projected += solver.eigenvectors().col(j) * coordinates[j];
             const double coordinate_magnitude = std::abs(
                 Eigen::internal::cast<Real, double>(coordinates[j]));
@@ -1371,7 +2122,7 @@ void repair_intercept_covariance_spectral(
 void repair_intercept_covariance_wide(
     detail::OlsWideCovariance::Matrix& covariance,
     const detail::OlsWideCovariance::Matrix& original_slopes,
-    const Eigen::VectorXd& scale) {
+    const Eigen::VectorXd& scale, double constant_at_means) {
     const int slopes = static_cast<int>(original_slopes.rows());
     if (slopes == 0) return;
     detail::OlsWideCovariance::Matrix block(slopes, slopes);
@@ -1380,12 +2131,12 @@ void repair_intercept_covariance_wide(
             block(i, j) = detail::OlsWide(scale[i]) *
                 ((original_slopes(i, j) + original_slopes(j, i)) * detail::OlsWide(0.5)) *
                 detail::OlsWide(scale[j]);
-    repair_intercept_covariance_spectral<detail::OlsWide>(covariance, block, scale);
+    repair_intercept_covariance_spectral<detail::OlsWide>(covariance, block, scale, constant_at_means);
 }
 
 void repair_intercept_covariance(
     Eigen::MatrixXd& covariance, const Eigen::MatrixXd& original_slopes,
-    const Eigen::VectorXd& scale) {
+    const Eigen::VectorXd& scale, double constant_at_means) {
     const int slopes = static_cast<int>(original_slopes.rows());
     if (slopes == 0) return;
     Eigen::MatrixXd block = scale.head(slopes).asDiagonal() * original_slopes *
@@ -1403,9 +2154,9 @@ void repair_intercept_covariance(
     // Match fix_psd's arithmetic for the same original slope block.
     if (hdfe::detail::ieee_finite(largest) && smallest > 0.0 &&
         largest / smallest > 16777216.0) {
-        repair_intercept_covariance_spectral<detail::OlsWide>(covariance, block, scale);
+        repair_intercept_covariance_spectral<detail::OlsWide>(covariance, block, scale, constant_at_means);
     } else {
-        repair_intercept_covariance_spectral<double>(covariance, block, scale);
+        repair_intercept_covariance_spectral<double>(covariance, block, scale, constant_at_means);
     }
 }
 
@@ -1682,7 +2433,20 @@ bool update_intercept_covariance(
     bool weights_are_frequencies,
     bool cluster_residual_sums_zero = false,
     const detail::ClusterPasses* passes = nullptr,
-    bool* entered_multiway_intercept_fallback = nullptr) {
+    bool* entered_multiway_intercept_fallback = nullptr
+#ifdef XHDFE_TIER_RAW_STATS
+    , const detail::TierRawStats* raw = nullptr
+#endif
+#ifdef HDFE_FIT_CLUSTER_VIEW
+    , const Eigen::VectorXi* borrowed_cluster = nullptr
+#endif
+    , const Eigen::VectorXd* column_means = nullptr  // of X_used, when the caller has them (fixed_chunk_weighted_mean's)
+    ) {
+    const std::size_t cluster_dimensions =
+#ifdef HDFE_FIT_CLUSTER_VIEW
+        borrowed_cluster ? 1 :
+#endif
+        clusters ? clusters->size() : 0;
     if (entered_multiway_intercept_fallback) {
         *entered_multiway_intercept_fallback = false;
     }
@@ -1707,10 +2471,8 @@ bool update_intercept_covariance(
         return false;
     }
 
-    double sum_w = 0.0;
-    const double residual_mean =
-        fixed_chunk_weighted_mean(residuals, weights, 0, &sum_w);
-    (void)residual_mean;
+    double sum_w = static_cast<double>(n);
+    if (weights) fixed_chunk_weighted_mean(residuals, weights, 0, &sum_w);
     if (!(sum_w > 0.0)) {
         return false;
     }
@@ -1719,10 +2481,20 @@ bool update_intercept_covariance(
     if (k_active > 0) {
         for (int pos = 0; pos < k_active; ++pos) {
             const int col = kept_slope_cols[static_cast<std::size_t>(pos)];
-            xbar(pos) = fixed_chunk_weighted_mean(X_used.col(col), weights);
+            xbar(pos) =
+#ifdef XHDFE_TIER_RAW_STATS
+                raw && raw->rows == n && raw->x == X_used.data() && X_used.outerStride() == n && X_used.cols() == detail::kRawSlopes && !weights
+                    ? raw->mean[col + 1] :
+#endif
+                column_means && col < column_means->size() ? (*column_means)[col] :
+                fixed_chunk_weighted_mean(X_used.col(col), weights);
         }
     }
 
+#ifdef XHDFE_TIER_RAW_STATS
+    if (raw && raw->rows == n && raw->x == X_used.data() && X_used.outerStride() == n && X_used.cols() == detail::kRawSlopes && !weights && cpu_profile_enabled())
+        std::cerr << "cpu_profile label=tier_raw_intercept_cov means=" << k_active << '\n';
+#endif
     Eigen::VectorXd cov_beta_alpha = Eigen::VectorXd::Zero(k_active);
     Eigen::VectorXd B = Eigen::VectorXd::Zero(k_active);
     long double var_alpha = 0.0L;
@@ -1742,7 +2514,7 @@ bool update_intercept_covariance(
     } else {
         bool used_cached_cluster_intercept = false;
         if (cluster_residual_sums_zero && se_type == StandardErrorType::Cluster &&
-            clusters && clusters->size() == 1 &&
+            cluster_dimensions == 1 &&
             ols_result.covariance.rows() == k_active &&
             ols_result.covariance.cols() == k_active) {
             // Every cluster is a union of FE levels, hence its residual score
@@ -1755,7 +2527,7 @@ bool update_intercept_covariance(
                 var_alpha += static_cast<long double>(xbar[j]) * cov_xbar[j];
             used_cached_cluster_intercept = true;
         }
-        if (!used_cached_cluster_intercept && k_active > 0 && se_type == StandardErrorType::Cluster && clusters && clusters->size() == 1 &&
+        if (!used_cached_cluster_intercept && k_active > 0 && se_type == StandardErrorType::Cluster && cluster_dimensions == 1 &&
             !weights && ols_result.cluster_ux.size() == k_active &&
             hdfe::detail::ieee_finite(ols_result.cluster_u2) &&
             ols_result.cov_scale > 0.0 && hdfe::detail::ieee_finite(ols_result.cov_scale) &&
@@ -1841,10 +2613,14 @@ bool update_intercept_covariance(
             }
             cov_beta_alpha *= robust_scale;
             var_alpha *= static_cast<long double>(robust_scale);
-        } else if (se_type == StandardErrorType::Cluster && clusters && !clusters->empty()) {
-            if (clusters->size() == 1) {
+        } else if (se_type == StandardErrorType::Cluster && cluster_dimensions > 0) {
+            if (cluster_dimensions == 1) {
                 const ClusterInterceptMeat meat = compute_cluster_intercept_meat(
-                    score_X_tilde, residuals, weights, c_vec, (*clusters)[0]);
+                    score_X_tilde, residuals, weights, c_vec,
+#ifdef HDFE_FIT_CLUSTER_VIEW
+                    borrowed_cluster ? *borrowed_cluster :
+#endif
+                    (*clusters)[0]);
                 if (k_active > 0) {
                     cov_beta_alpha = ols_result.xtx_inv * meat.cross;
                 }
@@ -1886,7 +2662,7 @@ bool update_intercept_covariance(
         return covariance;
     };
     bool used_multiway_fallback = false;
-    if (se_type == StandardErrorType::Cluster && clusters && clusters->size() > 1 &&
+    if (se_type == StandardErrorType::Cluster && cluster_dimensions > 1 &&
         k_active > 0 && (!(var_alpha_d > 0.0) || !hdfe::detail::ieee_finite(var_alpha_d))) {
         if (entered_multiway_intercept_fallback) {
             *entered_multiway_intercept_fallback = true;
@@ -3068,9 +3844,11 @@ private:
 void require_accepted_absorption(const HdfeOptions& options,
                                  const detail::AbsorptionResult& result,
                                  const char* phase,
-                                 const std::string& measured_criteria = {}) {
+                                 const std::string& measured_criteria = {},
+                                 bool slopes = false) {
     if (result.converged && result.precision_certified && result.cuda_projection_moments_met &&
-        result.weighted_gs_moments_met && result.strict_cpu_max_abs_mean <= options.tol) return;
+        result.weighted_gs_moments_met && result.weighted_rows_met &&
+        result.strict_cpu_max_abs_mean <= options.tol) return;
     const bool slope_continuation = result.slope_accuracy_retry_stages > 0;
     std::ostringstream message;
     if (result.gpu_status_code == 2) {
@@ -3107,6 +3885,11 @@ void require_accepted_absorption(const HdfeOptions& options,
     if (!result.weighted_gs_moments_met) {
         message << "; weighted Gauss-Seidel fixed-effect moments exceed the comparable limit";
     }
+    if (!result.weighted_rows_met) {
+        message << "; the weights are too far apart for this method, which leaves the rows with small weights "
+                   "unsolved (relative residual by rows " << std::scientific << result.weighted_level_rel
+                << (result.mlsmr_used ? ")" : "; the automatic method and MLSMR solve them)");
+    }
     if (!result.cuda_projection_moments_met) {
         message << "; CUDA projection fixed-effect moments exceed the comparable limit";
     }
@@ -3139,6 +3922,12 @@ void require_accepted_absorption(const HdfeOptions& options,
         message << " The continuation sequence was exhausted with iteration budget remaining.";
     } else {
         message << " Check variable scaling and model identification; do not treat a solver stop as a precision certificate.";
+    }
+    if (slopes) {
+        message << " With slopes in absorb(), write an effect and its slopes as one term, g##c.x or g##c.(x z). "
+                   "Where the effect itself is absorbed, subtracting its mean from x does not change the model and "
+                   "helps when that mean is large.";
+        if (result.gpu_status_code >= 2) message << " Slopes on the same effect are solved together only on the CPU.";
     }
     throw std::runtime_error(message.str());
 }
@@ -3550,6 +4339,8 @@ constexpr std::uint64_t kCpuStrictRepairCacheGeneration = 0x2262484144c8ULL;
 constexpr std::uint64_t kWeightedPartialOutRepairCacheGeneration = 0x2262484144c9ULL;
 constexpr std::uint64_t kAkmRelativeFwlCacheGeneration = 0x2262484144caULL;
 constexpr std::uint64_t kEffectiveBackendCacheProvenance = 0x2262484144cbULL;
+// partial_out_finish_enabled(); the method of the call, 0 or 2, is mixed in (0x2262484144ce).
+constexpr std::uint64_t kPartialOutRouteCacheGeneration = 0x2262484144ccULL;
 constexpr std::int32_t kAbsorptionCacheConverged = 1;
 constexpr std::int32_t kAbsorptionCachePublishedSavefe = 2;
 constexpr std::int32_t kAbsorptionCacheCpuRefined = 4;
@@ -3631,6 +4422,9 @@ constexpr std::uint64_t kOrdinaryAutoRoutingRetryPolicyVersion = 2ULL;
 // The verified abs_residual_rel above which a certified sweep primary is
 // re-solved with MLSMR; also the acceptance trigger of the R1 tier.
 constexpr double kOrdinaryAutoRoutingRetryTrigger = 1.0e-11;
+// The iterations past which a sweep is replaced whatever its certificate
+// (slow_sweep_retry_enabled); kFinishLongest of the weighted rule.
+using detail::kSlowSweepIterations;
 // The reduced-system tier: mixed into the absorption cache key while the tier
 // is on for the fit (its effective switch: the fit's request, else the process
 // default, on unless XHDFE_REDUCED_PCG=0). "C232_RPC", replacing
@@ -3650,13 +4444,29 @@ constexpr std::uint64_t kReducedPcgChatStopCacheTag = 0x4431305f43484154ULL;
 // with the tier on, whose partition the key cannot identify, is ever read.
 constexpr std::uint64_t kReducedPcgPartitionCacheTag = 0x5041525449544e31ULL;
 // S1 (perf/joint-factor-20261130): an entry written while the CPU tier could continue with the
-// joint factor ("S1_JOINT") never serves a fit without it, and the reverse; with
+// joint factor never serves a fit without it, and the reverse; with
 // XHDFE_REDUCED_PCG_JOINT off (the default) or D10 not applying, the key is the key before S1,
 // word for word. With an S1 test hook active the key carries one more word.
-constexpr std::uint64_t kReducedPcgJointCacheTag = 0x53315f4a4f494e54ULL;
+// The bounded AMD admission may change the result's route. Use "S2_JOINT" so a
+// fit here cannot read a transform written under the former ordering policy.
+constexpr std::uint64_t kReducedPcgJointCacheTag = 0x53325f4a4f494e54ULL;
+// "S3_JOINT" (23dec2026): the verdict read without the exact null directions of the reduced system.
+constexpr std::uint64_t kReducedPcgJointNullCacheTag = 0x53335f4a4f494e54ULL;
+constexpr std::uint64_t kReducedPcgFixedLoopsCacheTag = 0x4c4f4f505f563031ULL;  // "LOOP_V01"
+constexpr std::uint64_t kReducedPcgJointBlocksCacheTag = 0x424c4f4b5f563031ULL;  // "BLOK_V01"
+constexpr std::uint64_t kReducedPcgNarrowCacheTag = 0x4e4152575f563031ULL;      // "NARW_V01"
+constexpr std::uint64_t kReducedPcgWeightsCacheTag = 0x574549475f563031ULL;     // "WEIG_V01", weighted fits alone
 // Cache namespace for fits that request the alternative search-direction product.
 constexpr std::uint64_t kReducedPcgSplitCacheTag = 0x53504c49545f5631ULL;
 constexpr std::uint64_t kReducedPcgApplyFineAutoCacheWord = 0x4155544f5f415050ULL;
+// "C2_SCOPE" (23dec2026), in the key of the fits whose route changed with
+// comparable_full_scope_enabled(): a transform stored before it, or with its
+// switch off, may be the sweep's that the retry now replaces.
+constexpr std::uint64_t kComparableFullScopeCacheTag = 0x43325f53434f5045ULL;
+constexpr std::uint64_t kWeightedSweepFinishCacheTag = 0x43325f4c4556454cULL;
+constexpr std::uint64_t kWeightedRowsCacheTag = 0x43325f524f575331ULL;  // "C2_ROWS1"
+constexpr std::uint64_t kSlowSweepRetryCacheTag = 0x43325f534c4f5745ULL;  // "C2_SLOWE"
+constexpr std::uint64_t kSavefeProjectionFirstCacheTag = 0x43325f4649525354ULL;  // "C2_FIRST"
 // Package D (D4, 14dec2026): "D4STRICT", in the key of a strict-residual fit or
 // partial_out() with the absolute check. A record of an earlier version stored under a
 // sweep code without an LSMR or MLSMR state cannot show whether that check applies to
@@ -3707,6 +4517,196 @@ struct CachedSavefePublication {
 };
 
 struct SavefeCacheMiss {};
+
+bool weights_apart(const Eigen::VectorXd* weights, double factor) {
+    return weights != nullptr && weights->maxCoeff() > factor * weights->minCoeff();
+}
+
+// What the finish of a sweep of `method` leaves in auto_routing_retry_*. `status`: 1 the sweep needed nothing, 2 replaced,
+// 3 the second solve failed and the sweep stands, 4 replaced after the sweep left early.
+void report_finish(detail::AbsorptionResult& out, int status, AbsorptionMethod method, int sweeps, double reading,
+                   int iterations, double residual, double seconds) {
+    out.auto_routing_retry_policy_enabled = out.auto_routing_retry_eligible = true;
+    out.auto_routing_retry_fired = status > 1;
+    out.auto_routing_retry_status = status;
+    out.auto_routing_retry_primary_method = static_cast<int>(method);
+    out.auto_routing_retry_primary_iterations = sweeps;
+    out.auto_routing_retry_primary_abs_residual_rel = reading;
+    out.auto_routing_retry_iterations = iterations;
+    out.auto_routing_retry_abs_residual_rel = residual;
+    out.auto_routing_retry_elapsed_seconds = seconds;
+}
+
+// `sweep` ran to its own stop because the finish of `tried`, the same sweep left early, had failed. Its iterations on the
+// device count both.
+void report_failed_finish(detail::AbsorptionResult& sweep, const detail::AbsorptionResult& tried) {
+    sweep.add_prior_cuda_iterations(tried);
+    sweep.gpu_absorption_iterations += tried.gpu_absorption_iterations;
+    report_finish(sweep, 3, static_cast<AbsorptionMethod>(tried.auto_routing_retry_primary_method), sweep.iterations,
+                  std::max({sweep.abs_residual_rel, sweep.weighted_level_rel, sweep.cuda_level_rel}),
+                  tried.auto_routing_retry_iterations, tried.auto_routing_retry_abs_residual_rel,
+                  tried.auto_routing_retry_elapsed_seconds);
+}
+
+// The rule of the retry for a sweep of partial_out() on the CPU: true when MLSMR, from the original data and within what
+// the sweep left of options.max_iter, replaced `result`. Otherwise only its auto_routing_retry_* change.
+bool finish_cpu_sweep(const Eigen::Ref<const Eigen::VectorXd>& y, const Eigen::Ref<const Eigen::MatrixXd>& X,
+                      const std::vector<Eigen::VectorXi>& fes, const Eigen::VectorXd* weights,
+                      const HdfeOptions& options, AbsorptionMethod method, detail::AbsorptionResult& result) {
+    const bool left = result.early_routing_left != 0;  // a sweep that options.sweep_limit ended
+    if (!(left || result.converged) || method == AbsorptionMethod::Mlsmr || result.mlsmr_used || result.schwarz_used ||
+        result.gpu_attempted) return false;
+    const double reading = std::max(result.abs_residual_rel, result.weighted_level_rel);
+    const int sweeps = result.iterations;
+    if (!left && result.precision_certified && result.weighted_rows_met &&
+        !(reading > kOrdinaryAutoRoutingRetryTrigger) &&
+        (sweeps <= kSlowSweepIterations || !slow_sweep_retry_enabled())) {
+        report_finish(result, 1, method, sweeps, reading, 0, 0.0, 0.0);
+        return false;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    detail::AbsorptionResult solved;
+    solved.converged = solved.precision_certified = false;
+    try {
+        if (read_env_bool("XHDFE_TEST_AUTO_ROUTING_RETRY_THROW").value_or(false)) throw std::bad_alloc();  // tests only
+        HdfeOptions again = options;
+        again.absorption_method = AbsorptionMethod::Mlsmr;
+        again.max_iter -= sweeps;
+        if (again.max_iter > 0) {
+            solved = detail::absorb_fixed_effects_v6(y, X, fes, weights, again, AbsorptionMethod::Mlsmr, {});
+        }
+    } catch (...) {
+        solved.converged = false;
+    }
+    if (read_env_bool("XHDFE_TEST_AUTO_ROUTING_RETRY_FAIL").value_or(false)) solved.converged = false;  // tests only
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    const bool replaced = solved.converged && solved.precision_certified && solved.weighted_rows_met;
+    report_finish(replaced ? solved : result, !replaced ? 3 : left ? 4 : 2, method, sweeps, reading, solved.iterations,
+                  solved.abs_residual_rel, seconds);
+    if (replaced) {
+        solved.iterations += sweeps;
+        result = std::move(solved);
+    }
+    return replaced;
+}
+
+// The rule of cuda_finish_enabled() leaves this solve on the device as it is.
+bool cuda_sweep_stands(const detail::AbsorptionResult& result, const Eigen::VectorXd* weights) {
+    return result.cuda_direct ||
+           (!(std::max(result.abs_residual_rel, result.cuda_level_rel) > kOrdinaryAutoRoutingRetryTrigger) &&
+            result.iterations <= kSlowSweepIterations && !weights_apart(weights, detail::kPlainWeightSpread));
+}
+
+#ifdef HDFE_USE_CUDA
+// Replaces the weighted sweep `result` by the solve of the CPU's reduced system from the original data, with its products
+// on the device. True when it did, with the counts and marks of repair_cuda_projection(). Otherwise only the iterations on
+// the device change, and LSMR follows there with the iterations that the sweep left: as on the CPU, a declined attempt
+// spends none of them. A fit with saved effects has them from this solve (fe_alpha_*). It takes the shapes of the operator
+// on the device, two to five effects.
+bool finish_by_reduced_system(const Eigen::Ref<const Eigen::VectorXd>& y, const Eigen::Ref<const Eigen::MatrixXd>& X,
+                              const std::vector<Eigen::VectorXi>& fes, const Eigen::VectorXd* weights,
+                              const HdfeOptions& options, detail::ReducedPcgOutcome& outcome,
+                              detail::AbsorptionResult& result) {
+#ifdef HDFE_USE_OPENMP
+    if (omp_in_parallel() != 0) return false;
+#endif
+    HdfeOptions again = options;
+    again.max_iter -= result.iterations;
+    if (weights == nullptr || fes.size() < 2 || fes.size() > 5 || again.max_iter <= 0 ||
+        !detail::reduced_pcg_effective(options) || !detail::reduced_pcg_cuda_effective(options) ||
+        !detail::reduced_pcg_weights_enabled()) return false;
+    again.retain_fixed_effects = false;
+    again.ordinary_krylov_parity_floor = true;
+    outcome.device_products = true;
+    outcome.keep_effects = options.retain_fixed_effects;
+    namespace opt = detail::optimisation;
+    using F = opt::Feature;
+    opt::start(F::Reduced);
+    opt::start(F::CudaReduced);
+    opt::ReplaceableAttempt attempt;
+    std::optional<detail::AbsorptionResult> solved;
+    {
+        const detail::ScopedGpuBackendOverride recurrence(detail::GpuBackend::Cpu);
+        solved = detail::absorb_reduced_pcg(y, X, fes, again, kOrdinaryAutoRoutingRetryTrigger, &outcome, true, false, weights);
+    }
+    attempt.settle();
+    if (result.cuda_device_iterations >= 0)
+        result.cuda_device_iterations = result.reported_gpu_iterations() + outcome.iterations;
+    if (!solved || solved->fe_levels != result.fe_levels) {
+        outcome.status = 2;
+        attempt.replace(outcome.reason, opt::Refit);
+        opt::reject(F::Reduced, outcome.reason, opt::Refit);
+        opt::reject(F::CudaReduced, outcome.reason, opt::Refit);
+        return false;
+    }
+    opt::accept(F::Reduced, 2);
+    opt::accept(F::CudaReduced);
+    solved->iterations = result.iterations + outcome.iterations;
+    solved->gpu_absorption_iterations = result.gpu_absorption_iterations + outcome.iterations;
+    solved->cuda_device_iterations = result.cuda_device_iterations;
+    solved->gpu_used = solved->gpu_attempted = solved->gpu_absorption_converged = true;
+    solved->gpu_status_code = 1;
+    solved->cuda_projection_repaired = true;
+    solved->keep_retry_report(result);
+    result = std::move(*solved);
+    return true;
+}
+#endif
+
+// The rule of cuda_finish_enabled(), for the solves with options.cuda_finish: true when `result`, the sweep of `method`
+// on the device, was replaced. Otherwise only its auto_routing_retry_* change (report_finish; status 4 after a solve that
+// options.cuda_sweep_limit ended) and the iterations on the device, which count the discarded solve. With `reduced`, null
+// for a fit with a cache or a mobility profile, weighted solves try finish_by_reduced_system() first: its status is then 1
+// (it replaced the sweep) or 2 (declined).
+bool finish_cuda_sweep(const Eigen::Ref<const Eigen::VectorXd>& y, const Eigen::Ref<const Eigen::MatrixXd>& X,
+                       const std::vector<Eigen::VectorXi>& fes, const Eigen::VectorXd* weights,
+                       const HdfeOptions& options, AbsorptionMethod method, detail::AbsorptionResult& result,
+                       detail::ReducedPcgOutcome* reduced) {
+#ifdef HDFE_USE_CUDA
+    const bool left = result.cuda_sweep_left;  // a solve that options.cuda_sweep_limit ended
+    if (!options.cuda_finish || !(left || (result.gpu_used && result.converged)) || result.cg_restart_required ||
+        result.mlsmr_used || result.schwarz_used || result.cuda_projection_repaired ||
+        result.auto_routing_retry_status == 3) return false;
+    const double reading = std::max(result.abs_residual_rel, result.cuda_level_rel);
+    const int sweeps = result.iterations;
+    const auto report = [&](int status, int iterations, double residual, double seconds) {
+        report_finish(result, status, method, sweeps, reading, iterations, residual, seconds);
+    };
+    if (!left && cuda_sweep_stands(result, weights)) {
+        report(1, 0, 0.0, 0.0);
+        return false;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    bool replaced = false;
+    try {
+        if (read_env_bool("XHDFE_TEST_AUTO_ROUTING_RETRY_THROW").value_or(false)) throw std::bad_alloc();  // tests only
+        HdfeOptions again = options;
+        if (read_env_bool("XHDFE_TEST_AUTO_ROUTING_RETRY_FAIL").value_or(false)) again.max_iter = sweeps + 1;  // tests only
+        result.gpu_used = true;
+        replaced = (reduced != nullptr && finish_by_reduced_system(y, X, fes, weights, again, *reduced, result)) ||
+                   detail::repair_cuda_projection(y, X, fes, weights, again, result);
+    } catch (...) {
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    const int spent = result.iterations - sweeps;
+    if (replaced) {
+        report(left ? 4 : 2, spent, result.abs_residual_rel, seconds);
+    } else {
+        result.gpu_used = !left;
+        result.iterations = sweeps;
+        report(3, spent, 0.0, seconds);
+    }
+    return replaced;
+#else
+    (void)y; (void)X; (void)fes; (void)weights; (void)options; (void)method; (void)result; (void)reduced;
+    return false;
+#endif
+}
+
+// The saved effects of a projection that comparable_full_scope_enabled() brought
+// did not converge. The fit runs again under the previous scope, which publishes
+// the capturing sweep: a fit that had estimates before keeps them.
+struct FullScopeRetreat {};
 
 struct AbsorptionCacheRecord {
     AbsorptionMethod method = AbsorptionMethod::Auto;
@@ -3771,24 +4771,27 @@ void hash_update_double(std::uint64_t& hash, double value) {
 // options: the conditions of the tier's entry in fit() that both key sites know
 // for certain ("method", "criterion", "tolerance_mode", "tol", "gpu", "weights",
 // "groupvar", "fe_count", "parity_floor", "forced_solver"), and "iv", which fit()
-// states and partial_out() (no instruments) passes as false. At the snapshot both
-// sites hash (the tuned options before the solve) these fields equal what the
-// entry reads: nothing writes them between the snapshot and the entry. The set
-// errs on the side of the words: a fit the tier then refuses for a reason known
-// only later (slopes, whose fits use no cache; saved effects without a
-// projection; the group retry; a profile write; a nested region) keeps them,
-// which can only cost a miss; a fit outside the set (the fast mode, a weighted
-// fit, a GPU fit, an IV fit, a forced solver, the parity floor off, the tier off)
-// keeps the key of 2.34.2 word for word.
+// states and partial_out() (no instruments) passes as false. full_scope is fit()'s
+// comparable_full_scope (false in partial_out(), whose key it leaves alone): with
+// it "groupvar", "iv", more than five effects and weights (unless
+// reduced_pcg_weights_enabled() is off) no longer refuse the tier. At
+// the snapshot both sites hash (the tuned options before the solve) these fields
+// equal what the entry reads: nothing writes them between the snapshot and the
+// entry. The set errs on the side of the words: a fit the tier then refuses for a
+// reason known only later (slopes, whose fits use no cache; saved effects without
+// a projection; the group retry; a profile write; a nested region) keeps them,
+// which can only cost a miss; a fit outside the set (the fast mode, a GPU fit,
+// a forced solver, the parity floor off, the tier off) keeps the
+// key of 2.34.2 word for word, but for kComparableFullScopeCacheTag.
 bool reduced_pcg_partition_keyed(const HdfeOptions& options, const Eigen::VectorXd* weights,
-                                 std::size_t effects, bool instrumented) {
+                                 std::size_t effects, bool instrumented, bool full_scope) {
     return detail::reduced_pcg_effective(options) && !gpu_backend_env_requested() &&
            options.absorption_method == AbsorptionMethod::Auto &&
            options.convergence_criterion == ConvergenceCriterion::Auto &&
            options.tolerance_mode == ToleranceMode::ReghdfeComparable && options.tol > 0.0 &&
-           weights == nullptr && !options.save_groupvar && effects >= 2 && effects <= 5 &&
-           options.ordinary_krylov_parity_floor && !options.use_krylov && !options.use_sparse_solver &&
-           !instrumented;
+           (weights == nullptr || (full_scope && detail::reduced_pcg_weights_enabled())) && effects >= 2 &&
+           (full_scope || (!options.save_groupvar && effects <= 5 && !instrumented)) &&
+           options.ordinary_krylov_parity_floor && !options.use_krylov && !options.use_sparse_solver;
 }
 
 // Package C (C3, 14dec2026): the XHDFE_ variables of the process environment that
@@ -3921,7 +4924,8 @@ AbsorptionCacheKey hash_absorption_signature(const Eigen::Ref<const Eigen::Vecto
                                              bool instrumented = false,
                                              bool capture = false,
                                              bool e1_enabled = false,
-                                             bool require_cpu_refined = false) {
+                                             bool require_cpu_refined = false,
+                                             bool full_scope = false) {
     // Separate the combined-cache key from historical keys that hash each FE.
     detail::CacheDigestBuilder hash(input_fe_structure ? UINT64_C(0x5848444645434f4d)
                                                        : UINT64_C(0x5848444645494e50));
@@ -3972,31 +4976,44 @@ AbsorptionCacheKey hash_absorption_signature(const Eigen::Ref<const Eigen::Vecto
         update(kReducedPcgChatStopCacheTag);
     // Round 02 (Astra): only where the CPU tier can take the fit by its options and it saves no effects (the E1
     // projection never uses S1).
-    if (reduced_pcg_partition_keyed(options, weights, fes.size(), instrumented) && !options.retain_fixed_effects &&
+    const bool partition_keyed =
+        reduced_pcg_partition_keyed(options, weights, fes.size(), instrumented, full_scope);
+    // The tier serves a fit with saved effects as one without them where it runs first.
+    const bool saves_as_plain = full_scope && options.retain_fixed_effects &&
+        options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+        options.absorption_method == AbsorptionMethod::Auto && savefe_projection_first_enabled();
+    if (partition_keyed && (!options.retain_fixed_effects || saves_as_plain) &&
         detail::reduced_pcg_joint_applies(options, kOrdinaryAutoRoutingRetryTrigger)) {
-        update(kReducedPcgJointCacheTag);
+        update(detail::reduced_pcg_joint_null_enabled() ? kReducedPcgJointNullCacheTag : kReducedPcgJointCacheTag);
+        if (detail::reduced_pcg_joint_blocks_enabled()) update(kReducedPcgJointBlocksCacheTag);
+        if (detail::reduced_pcg_narrow_enabled()) update(kReducedPcgNarrowCacheTag);
         const std::uint64_t hook_word = detail::reduced_pcg_joint_hook_word();
         if (hook_word != 0) update(hook_word);
     }
-    if (fes.size() == 3 && !options.retain_fixed_effects &&
-        detail::reduced_pcg_split_effective(options) &&
-        reduced_pcg_partition_keyed(options, weights, fes.size(), instrumented) &&
-        detail::reduced_pcg_chat_stop_applies(options, kOrdinaryAutoRoutingRetryTrigger))
+    if (fes.size() == 3 && (!options.retain_fixed_effects || saves_as_plain) &&
+        detail::reduced_pcg_split_effective(options) && partition_keyed &&
+        detail::reduced_pcg_chat_stop_applies(options, kOrdinaryAutoRoutingRetryTrigger)) {
         update(kReducedPcgSplitCacheTag);
+        if (options.reduced_pcg_ssor && !detail::reduced_pcg_runs_effective(options) &&
+            !detail::reduced_pcg_joint_applies(options, kOrdinaryAutoRoutingRetryTrigger))
+            update(UINT64_C(0x53534f525f563032));  // SSOR_V02, sparse borders and long calendars
+    }
     // Package D, 3.1 (23nov2026) and round 09 (B): for a fit the CPU tier can
     // take by its options (reduced_pcg_partition_keyed: its switch on, no GPU
-    // requested, the comparable mode, unweighted, ...), the key identifies the
+    // requested, the comparable mode, ...), the key identifies the
     // partition of the tier's segment pass: the policy in force (the effective
     // request of the fit, its own or the process value, where it can take
     // effect, else 1; or the automatic rule with its version) and the base
     // blocks that partition is built from (the deterministic chunks of the rows,
     // which follow the processors visible to the process above the floor of 48).
     // No entry written without these words is read by such a fit: those of
-    // 2.34.2 and of package A among them. Every other fit (the fast mode, a
-    // weighted fit, a GPU fit, the tier off) keeps the key of 2.34.2, word for word.
-    if (reduced_pcg_partition_keyed(options, weights, fes.size(), instrumented)) {
+    // 2.34.2 and of package A among them. Every other fit (the fast mode, a GPU
+    // fit, the tier off) keeps the key of 2.34.2, word for word.
+    if (partition_keyed) {
         const int apply_fine = detail::reduced_pcg_apply_fine_effective(options);
         update(kReducedPcgPartitionCacheTag);
+        if (weights != nullptr) update(kReducedPcgWeightsCacheTag);
+        if (detail::reduced_pcg_fixed_loops_enabled()) update(kReducedPcgFixedLoopsCacheTag);
         if (apply_fine == kReducedPcgApplyFineAuto) {
             update(kReducedPcgApplyFineAutoCacheWord);
             update(detail::reduced_pcg_apply_fine_auto_rule());
@@ -4011,6 +5028,24 @@ AbsorptionCacheKey hash_absorption_signature(const Eigen::Ref<const Eigen::Vecto
     // one of them off never shares an entry with one that has it on.
     update((cpu_weighted_retry_enabled() ? 1ULL : 0ULL) |
            (cpu_retry_accounting_enabled() ? 2ULL : 0ULL));
+    // The fits whose route comparable_full_scope may have changed (through the
+    // retry, E1 or the reduced tier): they never read an entry written before it.
+    // Every other fit keeps its key, word for word.
+    if (full_scope &&
+        (options.ordinary_auto_routing_retry || options.retain_fixed_effects || partition_keyed) &&
+        comparable_full_scope_reaches(options, weights, fes.size(), y.size(), instrumented)) {
+        update(kComparableFullScopeCacheTag);
+        if (weights != nullptr && weighted_sweep_finish_enabled()) update(kWeightedSweepFinishCacheTag);
+    }
+    if (options.weighted_rows) update(kWeightedRowsCacheTag);
+    // The fits whose sweep slow_sweep_retry_enabled() may replace, plain ones among them.
+    if (full_scope && options.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+        options.absorption_method == AbsorptionMethod::Auto && options.tol > 0.0 && options.tol <= 1.0e-8 &&
+        (options.ordinary_auto_routing_retry || options.retain_fixed_effects || partition_keyed) &&
+        slow_sweep_retry_enabled()) {
+        update(kSlowSweepRetryCacheTag);
+    }
+    if (saves_as_plain) update(kSavefeProjectionFirstCacheTag);
     update(weights ? 1ULL : 0ULL);
     update(options.fit_intercept ? 1ULL : 0ULL);
     update(options.drop_singletons ? 1ULL : 0ULL);
@@ -5899,6 +6934,46 @@ struct AutoMlsmrSelectionDiagnostics {
     double per_sweep_rho = std::numeric_limits<double>::quiet_NaN();
 };
 
+// The selector's readers also record the values and their sources in
+// e(opt_tuning). Resolve them in the original order, stopping at the same
+// size gate even when the numerical probe can wait for a tier decline.
+struct AutoMlsmrPolicy {
+    const int min_rows = read_env_int("XHDFE_AUTO_MLSMR_MIN_ROWS", 200000, 1);
+    const int min_rhs = read_env_int("XHDFE_AUTO_MLSMR_MIN_RHS", 2, 1);
+
+    struct Probe {
+        explicit Probe(ToleranceMode mode)
+            : parity_grade_tolerance(mode == ToleranceMode::ReghdfeComparable ||
+                                     mode == ToleranceMode::StrictResidual),
+              fast_tolerance(mode == ToleranceMode::XhdfeFast) {}
+
+        const int probe_rows = read_env_int("XHDFE_AUTO_MLSMR_PROBE_ROWS", 200000, 1000);
+        const int probe_sweeps = read_env_int("XHDFE_AUTO_MLSMR_PROBE_SWEEPS", 4, 2);
+        const int min_levels = read_env_int("XHDFE_AUTO_MLSMR_MIN_LEVELS", 4096, 1);
+        const bool parity_grade_tolerance;
+        const double default_rho_threshold = parity_grade_tolerance ? 0.645 : 0.80;
+        const double rho_threshold =
+            read_env_double("XHDFE_AUTO_MLSMR_RHO_THRESHOLD", default_rho_threshold, 0.0, 1.0);
+        const bool fast_tolerance;
+        const int fast_min_rows = read_env_int("XHDFE_AUTO_MLSMR_FAST_MIN_ROWS", 1000000, 1);
+        const int fast_min_rhs = read_env_int("XHDFE_AUTO_MLSMR_FAST_MIN_RHS", 8, 1);
+        const int fast_min_fes = read_env_int("XHDFE_AUTO_MLSMR_FAST_MIN_FES", 3, 1);
+        const double fast_rho_min = read_env_double("XHDFE_AUTO_MLSMR_FAST_RHO_MIN", 0.60, 0.0, 1.0);
+        const double fast_rho_max = read_env_double("XHDFE_AUTO_MLSMR_FAST_RHO_MAX", 0.675, 0.0, 1.0);
+        const int parity_small_n_rows = read_env_int("XHDFE_AUTO_MLSMR_PARITY_SMALL_N_ROWS", 1000000, 1);
+        const int parity_small_n_min_rhs = read_env_int("XHDFE_AUTO_MLSMR_PARITY_SMALL_N_MIN_RHS", 4, 1);
+        const double parity_small_n_rho_threshold =
+            read_env_double("XHDFE_AUTO_MLSMR_PARITY_SMALL_N_RHO_THRESHOLD", 0.735, 0.0, 1.0);
+        const double precision_rho_threshold =
+            read_env_double("XHDFE_AUTO_MLSMR_PRECISION_RHO_THRESHOLD", 0.62, 0.0, 1.0);
+    };
+    std::optional<Probe> probe;
+
+    AutoMlsmrPolicy(int n, int rhs_count, ToleranceMode mode) {
+        if (n >= min_rows && rhs_count >= min_rhs) probe.emplace(mode);
+    }
+};
+
 AbsorptionMethod select_auto_mlsmr_method(
     const std::vector<Eigen::VectorXi>& fes,
     const Eigen::VectorXd* weights,
@@ -5908,7 +6983,8 @@ AbsorptionMethod select_auto_mlsmr_method(
     AutoMlsmrSelectionDiagnostics* diagnostics = nullptr,
     int threads = 1,
     detail::ParallelWorkObserver* observer = nullptr,
-    const std::vector<int>* full_levels_hint = nullptr) {
+    const std::vector<int>* full_levels_hint = nullptr,
+    const AutoMlsmrPolicy* prepared = nullptr) {
     if (diagnostics != nullptr) {
         *diagnostics = AutoMlsmrSelectionDiagnostics{};
     }
@@ -5942,53 +7018,20 @@ AbsorptionMethod select_auto_mlsmr_method(
         return sweep_fallback;
     }
     const int n = static_cast<int>(fes.empty() ? 0 : fes[0].size());
-    const int min_rows =
-        read_env_int("XHDFE_AUTO_MLSMR_MIN_ROWS", 200000, 1);
-    const int min_rhs =
-        read_env_int("XHDFE_AUTO_MLSMR_MIN_RHS", 2, 1);
-    if (n < min_rows || rhs_count < min_rhs) {
-        trace_fallback(n < min_rows ? "too_few_rows" : "too_few_rhs",
+    const auto policy = prepared ? *prepared : AutoMlsmrPolicy(n, rhs_count, options.tolerance_mode);
+    if (!policy.probe) {
+        trace_fallback(n < policy.min_rows ? "too_few_rows" : "too_few_rhs",
                        n, 0, 0, std::numeric_limits<double>::quiet_NaN(),
                        std::numeric_limits<double>::quiet_NaN());
         return sweep_fallback;
     }
 
-    const int probe_rows =
-        read_env_int("XHDFE_AUTO_MLSMR_PROBE_ROWS", 200000, 1000);
-    const int probe_sweeps =
-        read_env_int("XHDFE_AUTO_MLSMR_PROBE_SWEEPS", 4, 2);
-    const int min_levels =
-        read_env_int("XHDFE_AUTO_MLSMR_MIN_LEVELS", 4096, 1);
-    const bool parity_grade_tolerance =
-        options.tolerance_mode == ToleranceMode::ReghdfeComparable ||
-        options.tolerance_mode == ToleranceMode::StrictResidual;
-    const double default_rho_threshold = parity_grade_tolerance ? 0.645 : 0.80;
-    const double rho_threshold =
-        read_env_double("XHDFE_AUTO_MLSMR_RHO_THRESHOLD", default_rho_threshold, 0.0, 1.0);
-    const bool fast_tolerance =
-        options.tolerance_mode == ToleranceMode::XhdfeFast;
-    const int fast_min_rows =
-        read_env_int("XHDFE_AUTO_MLSMR_FAST_MIN_ROWS", 1000000, 1);
-    const int fast_min_rhs =
-        read_env_int("XHDFE_AUTO_MLSMR_FAST_MIN_RHS", 8, 1);
-    const int fast_min_fes =
-        read_env_int("XHDFE_AUTO_MLSMR_FAST_MIN_FES", 3, 1);
-    const double fast_rho_min =
-        read_env_double("XHDFE_AUTO_MLSMR_FAST_RHO_MIN", 0.60, 0.0, 1.0);
-    const double fast_rho_max =
-        read_env_double("XHDFE_AUTO_MLSMR_FAST_RHO_MAX", 0.675, 0.0, 1.0);
-    const int parity_small_n_rows =
-        read_env_int("XHDFE_AUTO_MLSMR_PARITY_SMALL_N_ROWS", 1000000, 1);
-    const int parity_small_n_min_rhs =
-        read_env_int("XHDFE_AUTO_MLSMR_PARITY_SMALL_N_MIN_RHS", 4, 1);
-    const double parity_small_n_rho_threshold =
-        read_env_double("XHDFE_AUTO_MLSMR_PARITY_SMALL_N_RHO_THRESHOLD", 0.735, 0.0, 1.0);
-    const double precision_rho_threshold =
-        read_env_double("XHDFE_AUTO_MLSMR_PRECISION_RHO_THRESHOLD", 0.62, 0.0, 1.0);
-
+    const auto& settings = *policy.probe;
+    const int probe_sweeps = settings.probe_sweeps;
+    const double rho_threshold = settings.rho_threshold;
     const AutoMlsmrProbeSample sample =
-        build_auto_mlsmr_probe_sample(fes, weights, probe_rows);
-    if (sample.n <= 0 || sample.total_levels < min_levels) {
+        build_auto_mlsmr_probe_sample(fes, weights, settings.probe_rows);
+    if (sample.n <= 0 || sample.total_levels < settings.min_levels) {
         trace_fallback(sample.n <= 0 ? "empty_sample" : "too_few_levels",
                        n, sample.n, sample.total_levels,
                        std::numeric_limits<double>::quiet_NaN(), rho_threshold);
@@ -6016,12 +7059,12 @@ AbsorptionMethod select_auto_mlsmr_method(
     const double sample_rho =
         std::pow(std::max(0.0, ratio), 1.0 / static_cast<double>(probe_sweeps - 1));
     const bool parity_small_low_rhs =
-        parity_grade_tolerance &&
-        n < parity_small_n_rows &&
-        rhs_count < parity_small_n_min_rhs;
+        settings.parity_grade_tolerance &&
+        n < settings.parity_small_n_rows &&
+        rhs_count < settings.parity_small_n_min_rhs;
     const double effective_rho_threshold =
         parity_small_low_rhs
-            ? std::max(rho_threshold, parity_small_n_rho_threshold)
+            ? std::max(rho_threshold, settings.parity_small_n_rho_threshold)
             : rho_threshold;
     struct Decision {
         bool fast_large_rhs_band = false;
@@ -6034,22 +7077,22 @@ AbsorptionMethod select_auto_mlsmr_method(
         // many-RHS, multi-way designs enter the moderate-rho band where MLSMR won
         // the base-DGP difficult 1M/10M runs without catching Section 5 fast.
         decision.fast_large_rhs_band =
-            fast_tolerance &&
-            n >= fast_min_rows &&
-            rhs_count >= fast_min_rhs &&
-            static_cast<int>(fes.size()) >= fast_min_fes &&
-            rho >= fast_rho_min &&
-            rho <= fast_rho_max;
+            settings.fast_tolerance &&
+            n >= settings.fast_min_rows &&
+            rhs_count >= settings.fast_min_rhs &&
+            static_cast<int>(fes.size()) >= settings.fast_min_fes &&
+            rho >= settings.fast_rho_min &&
+            rho <= settings.fast_rho_max;
         // A moderate-contraction, low-RHS band is scientifically unsafe under the
         // short fast polish and pathologically slow under strict MAP.  The same
         // sampled contraction signal identifies all affected core designs; keep
         // comparable mode on its established, tighter sweep rule.
         decision.low_rhs_precision_band =
-            (fast_tolerance ||
+            (settings.fast_tolerance ||
              options.tolerance_mode == ToleranceMode::StrictResidual) &&
-            n >= min_rows && n < parity_small_n_rows &&
-            rhs_count < parity_small_n_min_rhs && fes.size() >= 3 &&
-            rho >= precision_rho_threshold;
+            n >= policy.min_rows && n < settings.parity_small_n_rows &&
+            rhs_count < settings.parity_small_n_min_rhs && fes.size() >= 3 &&
+            rho >= settings.precision_rho_threshold;
         decision.mlsmr = rho >= effective_rho_threshold ||
                          decision.fast_large_rhs_band ||
                          decision.low_rhs_precision_band;
@@ -6139,10 +7182,10 @@ AbsorptionMethod select_auto_mlsmr_method(
                   << " threshold=" << rho_threshold
                   << " effective_threshold=" << effective_rho_threshold
                   << " tolerance_mode="
-                  << (parity_grade_tolerance ? "parity" : "xhdfe-fast")
+                  << (settings.parity_grade_tolerance ? "parity" : "xhdfe-fast")
                   << " fast_large_rhs_band=" << (fast_large_rhs_band ? 1 : 0)
                   << " low_rhs_precision_band=" << (low_rhs_precision_band ? 1 : 0)
-                  << " precision_rho_threshold=" << precision_rho_threshold
+                  << " precision_rho_threshold=" << settings.precision_rho_threshold
                   << " parity_small_low_rhs=" << (parity_small_low_rhs ? 1 : 0)
                   << " selected=" << (choose_mlsmr ? "mlsmr" : method_name(sweep_fallback));
         std::cerr << " largest_fe=" << largest_fe << " full_levels=";
@@ -7095,17 +8138,102 @@ int count_bipartite_components_impl(const Eigen::VectorXi& base_raw,
     return components;
 }
 
+// Only for observed pairs outside the original prefix's size range. Every
+// observed long level has an edge to a short level in the full graph. Once
+// the short levels are connected by witnessed edges, no more rows are needed.
+bool extended_observed_prefix(const int* long_ids, const int* short_ids,
+                              int rows, int short_levels, int long_levels) {
+    constexpr int limit = detail::sparse_rank::kComponentPrefixRowLimit;
+    constexpr int witnesses = 1 << 12;
+    struct Slot { int key = 0, value = -1; };
+    const bool trace = detail::sparse_rank::profile_enabled();
+    using Clock = std::chrono::steady_clock;
+    const auto start = trace ? Clock::now() : Clock::time_point{};
+    const std::uint64_t budget = std::min<std::uint64_t>(
+        detail::sparse_rank::kBudgetBytes, std::uint64_t{8} * rows);
+    std::uint64_t bytes = 0;
+    int examined = 0, collisions = 0;
+    const auto finish = [&](bool joined, const char* reason) {
+        if (trace) {
+            const std::chrono::duration<double, std::milli> elapsed = Clock::now() - start;
+            std::fprintf(stderr,
+                "cpu_profile label=sparse_rank site=components path=%s base=observed other=observed"
+                " n=%d cells=%lld short_levels=%d examined=%d proof_rows=%d extra_probes=%d"
+                " required_bytes=%llu budget_bytes=%llu reason=%s ms=%.6f\n",
+                joined ? "observed_prefix_extended" : "observed_prefix_extended_inconclusive",
+                rows, static_cast<long long>(short_levels) * long_levels, short_levels, examined,
+                joined ? examined : 0, collisions, static_cast<unsigned long long>(bytes),
+                static_cast<unsigned long long>(budget), reason, elapsed.count());
+        }
+        return joined;
+    };
+    if (short_levels > std::min(rows, limit) || long_levels > rows) return finish(false, "size");
+
+    // At most 32768 short levels, with a power-of-two table at most half full.
+    int capacity = 1;
+    while (capacity < 2 * short_levels) capacity *= 2;
+    bytes = sizeof(Slot) * (witnesses + capacity) + sizeof(int) * short_levels;
+    if (bytes > budget) return finish(false, "budget");
+    try {
+        auto witness = std::make_unique<Slot[]>(witnesses);
+        auto labels = std::make_unique<Slot[]>(capacity);
+        std::unique_ptr<int[]> parent(new int[short_levels]);
+        std::fill_n(parent.get(), short_levels, -1);
+        const auto root = [&](int v) {
+            while (parent[v] >= 0) v = parent[v];
+            return v;
+        };
+        const auto hash = [](int id) {
+            const auto u = static_cast<std::uint32_t>(id);
+            return u ^ (u >> 16);
+        };
+        int seen = 0, joins = 0;
+        for (int i = 0; i < std::min(rows, limit); ++i) {
+            examined = i + 1;
+            const int x = long_ids[i], y = short_ids[i];
+            int slot = static_cast<int>(hash(y) & (capacity - 1));
+            while (labels[slot].value >= 0 && labels[slot].key != y) {
+                // Allow at most one extra prefix's worth of probes in all.
+                if (collisions == limit) return finish(false, "probe_limit");
+                ++collisions;
+                slot = (slot + 1) & (capacity - 1);
+            }
+            if (labels[slot].value < 0) {
+                if (seen == short_levels) return finish(false, "extra_level");
+                labels[slot] = {y, seen++};
+            }
+            const int code = labels[slot].value;
+            auto& w = witness[hash(x) & (witnesses - 1)];
+            // A collision evicts an edge. Only an equal long ID supplies one.
+            if (w.value < 0 || w.key != x) {
+                w = {x, code};
+                continue;
+            }
+            int a = root(code), b = root(w.value);
+            if (a == b) continue;
+            // Roots store negative sizes. Attach the smaller tree to the larger.
+            if (parent[a] > parent[b]) std::swap(a, b);
+            parent[a] += parent[b];
+            parent[b] = a;
+            if (++joins == short_levels - 1) return finish(true, "connected");
+        }
+    } catch (const std::bad_alloc&) {
+        return finish(false, "memory");
+    }
+    return finish(false, "unproved_connectivity");
+}
+
 // The two non-nested intercept effects have redundancy (0, 1) when
 // their observed bipartite graph is connected and both have more than one
 // level. Connectivity also excludes either effect being a function of the
 // other. A prefix is only useful as evidence of actual paths between every
 // short level: distinct-level counts alone say nothing about connectivity.
+template <class AllowExtension>
 std::optional<std::size_t> connected_nonnested_pair(
     const std::vector<Eigen::VectorXi>& fes, const std::vector<int>& levels,
-    const std::vector<uint8_t>& nested) {
+    const std::vector<uint8_t>& nested, const AllowExtension& allow_extension) {
     const auto rows = fes[0].size();
-    if (rows < detail::sparse_rank::kComponentBitmapMinRows ||
-        std::count(nested.begin(), nested.end(), uint8_t{0}) != 2) {
+    if (std::count(nested.begin(), nested.end(), uint8_t{0}) != 2) {
         return std::nullopt;
     }
     std::array<std::size_t, 2> pair{};
@@ -7119,10 +8247,18 @@ std::optional<std::size_t> connected_nonnested_pair(
     const std::size_t long_dim = short_dim == pair[0] ? pair[1] : pair[0];
     const int short_levels = levels[short_dim];
     const int long_levels = levels[long_dim];
-    if (short_levels < 2 || short_levels > detail::sparse_rank::kComponentPrefixShortLimit ||
+    if (short_levels < 2 ||
         detail::sparse_rank::pair_node_count(short_levels, long_levels) >
             std::numeric_limits<int>::max()) {
         return std::nullopt;
+    }
+    if (rows < detail::sparse_rank::kComponentBitmapMinRows ||
+        short_levels > detail::sparse_rank::kComponentPrefixShortLimit) {
+        if (rows > std::numeric_limits<int>::max() || fes[short_dim].size() != rows ||
+            fes[long_dim].size() != rows || !allow_extension()) return std::nullopt;
+        const bool joined = extended_observed_prefix(fes[long_dim].data(), fes[short_dim].data(),
+                                                     static_cast<int>(rows), short_levels, long_levels);
+        return joined ? std::optional<std::size_t>(pair[1]) : std::nullopt;
     }
     const auto start = std::chrono::steady_clock::now();
     const int proof = detail::sparse_rank::connected_observed_prefix_rows(
@@ -7131,6 +8267,204 @@ std::optional<std::size_t> connected_nonnested_pair(
         proof > 0 ? "observed_prefix" : "observed_prefix_inconclusive", "observed", "observed",
         rows, static_cast<long long>(short_levels) * long_levels, start, proof);
     return proof > 0 ? std::optional<std::size_t>(pair[1]) : std::nullopt;
+}
+
+// The saved effects of a fit keep directions that change no fitted value: in every connected component of the graph of
+// two effects, a constant can move from one to the other. Sweeps that start at zero leave them in one place. With the
+// effects in the order of the sweeps, for every pair (a, b) and every component of its graph, the weighted sum over its
+// rows of the effects after a and up to b is zero: a region that contains whole firms, for example, has no effect of
+// its own, and those of the firms hold it. This moves there the effects that another solver finished. The publication
+// centres the second effect in each component of the first pair, and the others over the sample: with
+// `first_pair_centred` nothing is left to do when the graph of every other pair is connected.
+void settle_effects_as_sweeps(const std::vector<Eigen::VectorXi>& fes, const detail::AbsorptionResult& absorption,
+                              const Eigen::VectorXd* weights, bool first_pair_centred,
+                              std::vector<Eigen::VectorXd>& effects) {
+    const int dims = static_cast<int>(effects.size());
+    if (dims < (first_pair_centred ? 3 : 2)) return;
+    const int n = static_cast<int>(effects[0].size());
+    bool given = absorption.fe_group_ids.size() == effects.size();
+    for (const std::vector<int>& codes : absorption.fe_group_ids) given = given && static_cast<int>(codes.size()) == n;
+    std::vector<std::vector<int>> compact(given ? 0 : effects.size());
+    for (std::size_t d = 0; d < compact.size(); ++d) {
+        const FeLookup lookup = build_lookup_compact(fes[d], -1);
+        compact[d].resize(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) compact[d][static_cast<std::size_t>(i)] = lookup.at(i, fes[d](i));
+    }
+    std::vector<const int*> code(effects.size());
+    std::vector<int> groups(effects.size());
+    for (std::size_t d = 0; d < effects.size(); ++d) {
+        const std::vector<int>& mine = given ? absorption.fe_group_ids[d] : compact[d];
+        code[d] = mine.data();
+        groups[d] = 1 + *std::max_element(mine.begin(), mine.end());
+    }
+
+    struct Pair {
+        int a = 0, b = 0;            // effects, later in the order of the sweeps
+        int classes = 1;             // the components of their graph; the labels are kept when there are several
+        std::vector<int> of_a, of_b;  // the component of each level, -1 on a level without rows
+    };
+    // The levels of the effect with fewer of them are united through the first row of each level of the other, and the
+    // scan stops as soon as one component is left.
+    std::vector<int> first;
+    const auto link = [&](int a, int b) {
+        const std::size_t u = static_cast<std::size_t>(groups[static_cast<std::size_t>(a)] < groups[static_cast<std::size_t>(b)] ? b : a);
+        const std::size_t v = static_cast<std::size_t>(a) + static_cast<std::size_t>(b) - u;
+        first.assign(static_cast<std::size_t>(groups[u]), -1);
+        UnionFind united(groups[v]);
+        int left = groups[v];
+        for (int i = 0; i < n && left > 1; ++i) {
+            int& seen = first[static_cast<std::size_t>(code[u][i])];
+            const int other = code[v][i];
+            if (seen < 0) {
+                seen = other;
+            } else if (seen != other && united.find(seen) != united.find(other)) {
+                united.unite(seen, other);
+                --left;
+            }
+        }
+        Pair out;
+        out.a = a;
+        out.b = b;
+        if (left == 1) return out;
+        out.classes = 0;
+        std::vector<int> label(static_cast<std::size_t>(groups[v]), -1);
+        std::vector<int> of_u(first.size(), -1), of_v(label.size(), -1);
+        for (std::size_t l = 0; l < first.size(); ++l) {
+            if (first[l] < 0) continue;
+            int& mine = label[static_cast<std::size_t>(united.find(first[l]))];
+            if (mine < 0) mine = out.classes++;
+            of_u[l] = mine;
+        }
+        for (std::size_t l = 0; l < of_v.size(); ++l) of_v[l] = label[static_cast<std::size_t>(united.find(static_cast<int>(l)))];
+        out.of_a = std::move(u == static_cast<std::size_t>(a) ? of_u : of_v);
+        out.of_b = std::move(u == static_cast<std::size_t>(a) ? of_v : of_u);
+        return out;
+    };
+    std::vector<Pair> pairs;
+    for (int a = 0; a < dims; ++a) {
+        for (int b = a + 1; b < dims; ++b) {
+            if (first_pair_centred && b == 1) continue;
+            Pair pair = link(a, b);
+            if (pair.classes > 1) pairs.push_back(std::move(pair));
+        }
+    }
+    if (pairs.empty()) return;
+    if (first_pair_centred) {
+        Pair pair = link(0, 1);
+        if (pair.classes > 1) pairs.push_back(std::move(pair));
+    }
+
+    std::vector<Eigen::VectorXd> mass(effects.size()), value(effects.size());
+    double size = 0.0;
+    for (std::size_t d = 0; d < effects.size(); ++d) {
+        mass[d] = Eigen::VectorXd::Zero(groups[d]);
+        value[d] = Eigen::VectorXd::Zero(groups[d]);
+        for (int i = 0; i < n; ++i) {
+            mass[d][code[d][i]] += weights ? (*weights)[i] : 1.0;
+            value[d][code[d][i]] = effects[d][i];
+        }
+        size = std::max(size, value[d].cwiseAbs().maxCoeff());
+    }
+    std::vector<int> order = absorption.sweep_order_used;
+    if (static_cast<int>(order.size()) != dims) {
+        std::vector<Eigen::VectorXd> sums(effects.size());  // numbered as the sweeps number the levels
+        for (std::size_t d = 0; d < effects.size(); ++d) {
+            const int low = fes[d].minCoeff(), high = fes[d].maxCoeff();
+            const bool ranked = detail::sparse_rank::indexer_numbers_by_rank(n, low, high, groups[d]);
+            sums[d] = Eigen::VectorXd::Zero(ranked ? groups[d] : std::max(groups[d], high - low + 1));
+            sums[d].head(groups[d]) = mass[d];
+        }
+        order = detail::sweep_order_by_profile(sums, weights == nullptr);
+    }
+    std::vector<int> place(effects.size());
+    for (int p = 0; p < dims; ++p) place[static_cast<std::size_t>(order[static_cast<std::size_t>(p)])] = p;
+    // One unknown per component of each pair, the constant that leaves b for a; the conditions of all the pairs hold at
+    // once. With Z these moves, D the weights of the levels and L the normal equations below their diagonal, the matrix
+    // is Z'(D + L)Z, scaled here to a unit diagonal. Its symmetric part is Z'DZ / 2: only moves that cancel out are
+    // singular, and GMRES solves it in a few steps where passes over the pairs may never settle. Whatever it returns,
+    // the sum of the effects of each row does not change.
+    Eigen::Index unknowns = 0;
+    std::vector<Eigen::Index> start;
+    for (Pair& pair : pairs) {
+        if (place[static_cast<std::size_t>(pair.a)] > place[static_cast<std::size_t>(pair.b)]) {
+            std::swap(pair.a, pair.b);
+            std::swap(pair.of_a, pair.of_b);
+        }
+        start.push_back(unknowns);
+        unknowns += pair.classes;
+    }
+    Eigen::VectorXd scale = Eigen::VectorXd::Zero(unknowns);
+    const auto each = [&](std::size_t p, bool later, auto&& body) {  // the levels of one side with their component
+        const Pair& pair = pairs[p];
+        const std::vector<int>& of = later ? pair.of_b : pair.of_a;
+        for (std::size_t l = 0; l < of.size(); ++l) {
+            if (of[l] >= 0) body(static_cast<Eigen::Index>(l), start[p] + of[l]);
+        }
+    };
+    for (std::size_t p = 0; p < pairs.size(); ++p) {
+        each(p, true, [&](Eigen::Index l, Eigen::Index c) { scale[c] += mass[static_cast<std::size_t>(pairs[p].b)][l]; });
+    }
+    for (Eigen::Index c = 0; c < unknowns; ++c) scale[c] = scale[c] > 0.0 ? std::sqrt(scale[c]) : 1.0;
+    const auto conditions = [&](const std::vector<Eigen::VectorXd>& at) {
+        Eigen::VectorXd out = Eigen::VectorXd::Zero(unknowns);
+        for (std::size_t p = 0; p < pairs.size(); ++p) {
+            const std::size_t later = static_cast<std::size_t>(pairs[p].b);
+            each(p, true, [&](Eigen::Index l, Eigen::Index c) { out[c] += mass[later][l] * at[later][l]; });
+            for (int q = place[static_cast<std::size_t>(pairs[p].a)] + 1; q < place[later]; ++q) {
+                const std::size_t d = static_cast<std::size_t>(order[static_cast<std::size_t>(q)]);
+                for (int i = 0; i < n; ++i) {
+                    out[start[p] + pairs[p].of_b[static_cast<std::size_t>(code[later][i])]] +=
+                        (weights ? (*weights)[i] : 1.0) * at[d][code[d][i]];
+                }
+            }
+        }
+        return Eigen::VectorXd(out.cwiseQuotient(scale));
+    };
+    const auto move = [&](const Eigen::VectorXd& by, double sign, std::vector<Eigen::VectorXd>& at) {
+        for (std::size_t p = 0; p < pairs.size(); ++p) {
+            Eigen::VectorXd& later = at[static_cast<std::size_t>(pairs[p].b)];
+            Eigen::VectorXd& earlier = at[static_cast<std::size_t>(pairs[p].a)];
+            each(p, true, [&](Eigen::Index l, Eigen::Index c) { later[l] += sign * by[c] / scale[c]; });
+            each(p, false, [&](Eigen::Index l, Eigen::Index c) { earlier[l] -= sign * by[c] / scale[c]; });
+        }
+    };
+    constexpr int kBasis = 30;
+    Eigen::VectorXd left = conditions(value);
+    const double goal = std::max(1e-13 * left.norm(), 1e-15 * size * scale.norm());
+    for (int cycle = 0; cycle < 10 && left.norm() > goal; ++cycle) {
+        const double before = left.norm();
+        std::vector<Eigen::VectorXd> basis{left / before};
+        Eigen::MatrixXd h = Eigen::MatrixXd::Zero(kBasis + 1, kBasis);
+        Eigen::VectorXd y;
+        for (int k = 0; k < kBasis; ++k) {
+            std::vector<Eigen::VectorXd> moved(effects.size());
+            for (std::size_t d = 0; d < effects.size(); ++d) moved[d] = Eigen::VectorXd::Zero(groups[d]);
+            move(basis[static_cast<std::size_t>(k)], 1.0, moved);
+            Eigen::VectorXd next = conditions(moved);
+            for (int twice = 0; twice < 2; ++twice) {
+                for (int j = 0; j <= k; ++j) {
+                    const double part = basis[static_cast<std::size_t>(j)].dot(next);
+                    h(j, k) += part;
+                    next -= part * basis[static_cast<std::size_t>(j)];
+                }
+            }
+            h(k + 1, k) = next.norm();
+            const Eigen::MatrixXd small = h.topLeftCorner(k + 2, k + 1);
+            Eigen::VectorXd target = Eigen::VectorXd::Zero(k + 2);
+            target[0] = before;
+            y = small.colPivHouseholderQr().solve(target);
+            if ((small * y - target).norm() <= goal || h(k + 1, k) <= 1e-13) break;
+            basis.push_back(next / h(k + 1, k));
+        }
+        Eigen::VectorXd step = Eigen::VectorXd::Zero(unknowns);
+        for (Eigen::Index j = 0; j < y.size(); ++j) step += y[j] * basis[static_cast<std::size_t>(j)];
+        move(step, -1.0, value);
+        left = conditions(value);
+        if (!(left.norm() < 0.5 * before)) break;
+    }
+    for (std::size_t d = 0; d < effects.size(); ++d) {
+        for (int i = 0; i < n; ++i) effects[d][i] = value[d][code[d][i]];
+    }
 }
 
 // The components of a pair of effects (count_bipartite_components_impl()).
@@ -8085,13 +9419,854 @@ FeDofInfo compute_fe_dof_for_intercept_dims(
     return info;
 }
 
+// C2 (credit overhead, 20dec2026): compute_fe_dof_for_intercept_dims() on one level intercept, without
+// the copy of its codes. With a single effect, compute_fe_dof_reghdfe() assigns it redundancy 0; what
+// remains to keep is its lookup (its sparse-rank decisions and its failures) and its profile lines.
+[[gnu::noinline]] void dof_single_intercept_lookup(const Eigen::VectorXi& codes, int expected_levels,
+                                                   int threads, bool explicit_threads) {
+    auto dof_t0 = std::chrono::steady_clock::now();
+    {
+#ifdef HDFE_USE_OPENMP
+        const FeLookup lookup =
+            build_lookup_compact_team(codes, expected_levels, std::max(1, threads), explicit_threads);
+#else
+        const FeLookup lookup = build_lookup_compact(codes, expected_levels);
+#endif
+        static_cast<void>(lookup);
+    }
+    cpu_profile_log_elapsed("dof_lookups", dof_t0);
+    dof_t0 = std::chrono::steady_clock::now();
+    cpu_profile_log_elapsed("dof_coarsening", dof_t0);
+    cpu_profile_log_elapsed("dof_components", std::chrono::steady_clock::now());
+}
+
+// Only the fused team paths can defer initialisation to the first writer.
+// The serial scan and the reference paths add to zeroed storage as before.
+struct SingletonColumn {
+    std::unique_ptr<int[]> entries;
+    std::size_t length = 0;
+
+    void allocate(int groups, bool zero) {
+        length = static_cast<std::size_t>(groups);
+        entries.reset(new int[length]);
+        if (zero) std::fill_n(entries.get(), length, 0);
+    }
+    int* data() noexcept { return entries.get(); }
+    const int* begin() const noexcept { return entries.get(); }
+    const int* end() const noexcept { return entries.get() + length; }
+    std::size_t size() const noexcept { return length; }
+    int& operator[](std::size_t i) noexcept { return entries[i]; }
+    const int& operator[](std::size_t i) const noexcept { return entries[i]; }
+};
+
+#ifdef HDFE_STATA_RETAINED_FE
+class RetainedProjectionUse {
+    detail::optimisation::FitLog* const log_ = detail::optimisation::current;
+    const detail::RuntimeControls* const controls_ = detail::active_runtime_controls();
+    const bool already_used_ = used_outcome() != nullptr;
+
+    const char** used_outcome() const noexcept {
+        if (!log_ || !controls_ || log_ != detail::optimisation::current ||
+            controls_ != detail::active_runtime_controls()) return nullptr;
+        const auto* setting = controls_->find(detail::retained_fe::key);
+        if (!setting) return nullptr;
+        auto& outcomes = log_->setting_outcomes;
+        const auto it = outcomes.find(setting);
+        if (it == outcomes.end() || std::string_view(it->second) != "used") return nullptr;
+        return &it->second;
+    }
+
+public:
+    void discard() const noexcept {
+        if (already_used_) return;
+        if (auto* outcome = used_outcome()) *outcome = "consulted";
+    }
+};
+
+// Like the read facts, this mode belongs to the Stata fit or session only.
+// Consult it on the calling thread, before the scan's first team.
+detail::retained_fe::Offer retained_code_request(const detail::retained_fe::Columns& fes) {
+    const auto* controls = detail::active_runtime_controls();
+    const auto* fit = detail::optimisation::current;
+    if (!controls || !controls->keyed() || !fit) return {};
+    const auto& backend = (*fit)[detail::optimisation::Feature::Backend].request;
+    if (backend && *backend != static_cast<int>(detail::GpuBackend::Cpu)) return {};
+    const auto* setting = controls->find(detail::retained_fe::key);
+    const bool requested = setting && (setting->origin == detail::RuntimeOrigin::Option ||
+                                       setting->origin == detail::RuntimeOrigin::StataGlobal);
+    if (requested) {
+        detail::optimisation::observe_setting(setting);
+        if (setting->value != "on" && setting->value != "verify") return {};
+    }
+    try {
+        auto packet = std::make_unique<detail::retained_fe::Packet>();
+        packet->owner = &fes;
+        packet->requested = requested;
+        packet->verify = requested && setting->value == "verify";
+        packet->profile = cpu_profile_enabled();
+        packet->fields.resize(fes.size());
+        return packet;
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+}
+
+// Both wave implementations have finished using the counters. The
+// selector keeps its original levels and every FE keeps its original IDs.
+template<class Index>
+void offer_retained_counts(detail::retained_fe::Offer& offer, const detail::retained_fe::Columns& fes,
+                           const Index& index, std::vector<SingletonColumn>& counts,
+                           const std::vector<int>& levels, int retained) noexcept {
+    if (retained <= 0 || levels.size() != fes.size()) {
+        offer.reset();
+        return;
+    }
+    offer->n = retained;
+    bool any = false;
+    for (std::size_t d = 0; d < fes.size(); ++d) {
+        const auto& dim = index[d];
+        auto& c = counts[d];
+        if (dim.ranks || !dim.renumbered.group_ids.empty() || dim.raw != fes[d].data() ||
+            dim.shift < 0 || dim.groups <= 0 || c.size() != static_cast<std::size_t>(dim.groups) ||
+            levels[d] <= 0 || levels[d] > retained) continue;
+        int lo = 0, hi = dim.groups - 1;
+        while (lo <= hi && c[lo] <= 0) ++lo;
+        while (lo <= hi && c[hi] <= 0) --hi;
+        const long long range = 1LL + hi - lo;
+        if (range < levels[d] || range > 2LL * retained ||
+            hi > std::numeric_limits<int>::max() - dim.shift) continue;
+        auto& field = offer->fields[d];
+        field.index = d;
+        field.shift = dim.shift;
+        field.groups = dim.groups;
+        field.minimum = dim.shift + lo;
+        field.maximum = dim.shift + hi;
+        field.levels = levels[d];
+        if (levels[d] != range) field.table = std::move(c.entries);
+        any = true;
+    }
+    if (!any && !offer->profile) offer.reset();
+}
+#endif
+
+// Only the ordinary fit can accept an implicit all-kept mask. Other
+// callers receive the original vector, including the precode verifier.
+struct SingletonWaveMask {
+    std::unique_ptr<uint8_t[]> bytes;
+    std::size_t length = 0;
+    void allocate(std::size_t n) {
+        bytes.reset(new uint8_t[n]);
+        length = n;
+    }
+    std::size_t size() const noexcept { return length; }
+    uint8_t* data() noexcept { return bytes.get(); }
+    const uint8_t* data() const noexcept { return bytes.get(); }
+    uint8_t& operator[](std::size_t i) noexcept { return bytes[i]; }
+    const uint8_t& operator[](std::size_t i) const noexcept { return bytes[i]; }
+};
+
+#ifdef HDFE_USE_OPENMP
+constexpr char kSingletonCountsFused[] = "XHDFE_SINGLETON_COUNTS_FUSED";
+constexpr char kSingletonWavesTeam[] = "XHDFE_SINGLETON_WAVES_TEAM";
+
+bool singleton_stata_switch(const char* key, bool& requested) {
+    // Only the Stata fit and session can override this default, including
+    // when other options are imported from the environment.
+    const auto* controls = detail::active_runtime_controls();
+    const auto* fit = detail::optimisation::current;
+    if (!controls || !controls->keyed() || !fit) return false;
+    const auto& backend = (*fit)[detail::optimisation::Feature::Backend].request;
+    // CUDA since 29dec2026, where the fit is on it now (a nested fit on the CPU carries the request of the outer one):
+    // each caller (the counts, the waves, the filter) has its own scope.
+    if (backend && *backend != static_cast<int>(detail::GpuBackend::Cpu) &&
+        (*backend != static_cast<int>(detail::GpuBackend::Cuda) ||
+         detail::effective_gpu_backend() != detail::GpuBackend::Cuda)) return false;
+    const auto* setting = controls->find(key);
+    if (!setting || (setting->origin != detail::RuntimeOrigin::Option &&
+                     setting->origin != detail::RuntimeOrigin::StataGlobal)) return true;
+    requested = true;
+    detail::optimisation::observe_setting(setting);
+    return setting->value == "1";
+}
+
+// XOR of row indices in [0, end).
+int singleton_xor_before(int end) noexcept {
+    switch (end & 3) {
+        case 0: return 0;
+        case 1: return end - 1;
+        case 2: return 1;
+        default: return end;
+    }
+}
+
+// Each block owns the runs starting in it, including the empty levels
+// after each run. Only the first block writes any leading gaps.
+int singleton_sorted_counts(const int* code, int shift, int n, int groups, int* cnt, int* axr,
+                            int threads, detail::ParallelWorkObserver* observer) {
+    const int blocks = detail::deterministic_parallel_chunk_count(n);
+    int team = 1;
+    if (observer) observer->begin_region(threads);
+#pragma omp parallel num_threads(threads)
+    {
+        bool observed = false;
+#pragma omp for schedule(static) nowait
+        for (int b = 0; b < blocks; ++b) {
+            if (b == 0) team = omp_get_num_threads();
+            if (observer && !observed) {
+                observer->observe_work();
+                observed = true;
+            }
+            int i = detail::deterministic_parallel_chunk_begin(n, b, blocks);
+            const int hi = detail::deterministic_parallel_chunk_end(n, b, blocks);
+            if (i && code[i - 1] == code[i]) {
+                if (code[hi - 1] == code[i]) continue;
+                i = static_cast<int>(std::upper_bound(code + i, code + hi, code[i]) - code);
+            }
+            if (i == 0) {
+                for (int g = 0; g < code[0] - shift; ++g) cnt[g] = axr[g] = 0;
+            }
+            while (i < hi) {
+                const int first = i, value = code[i];
+                do ++i; while (i < hi && code[i] == value);
+                if (i == hi && i < n && code[i] == value)
+                    i = static_cast<int>(std::upper_bound(code + i, code + n, value) - code);
+                const int g = value - shift;
+                cnt[g] = i - first;
+                axr[g] = singleton_xor_before(i) ^ singleton_xor_before(first);
+                const int stop = i < n ? code[i] - shift : groups;
+                for (int z = g + 1; z < stop; ++z) cnt[z] = axr[z] = 0;
+            }
+        }
+    }
+    if (observer) observer->end_region();
+    return team;
+}
+
+void singleton_merge_range(const std::vector<std::vector<int>>& counts,
+                           const std::vector<std::vector<int>>& sums, int actual,
+                           int lo, int hi, int* __restrict cnt, int* __restrict axr) noexcept {
+    bool first = true;
+    for (int t = 0; t < actual; ++t) {
+        if (counts[t].empty()) continue;
+        const int* c = counts[t].data();
+        const int* a = sums[t].data();
+        if (first) {
+            std::copy(c + lo, c + hi, cnt + lo);
+            std::copy(a + lo, a + hi, axr + lo);
+            first = false;
+        } else {
+            for (int g = lo; g < hi; ++g) {
+                cnt[g] += c[g];
+                axr[g] ^= a[g];
+            }
+        }
+    }
+}
+
+constexpr char kSingletonRank[] = "XHDFE_SINGLETON_RANK";
+
+bool singleton_rank_enabled(bool& requested) {
+#if defined(XHDFE_STATA_BUILD_CPU)
+    const auto* controls = detail::active_runtime_controls();
+    auto* fit = detail::optimisation::current;
+    if (std::strcmp(XHDFE_STATA_BUILD_CPU, "native") != 0 || !controls ||
+        controls->legacy_environment() || !controls->keyed() || !fit) return false;
+    const auto& backend = (*fit)[detail::optimisation::Feature::Backend].request;
+    if (backend && *backend != static_cast<int>(detail::GpuBackend::Cpu)) return false;
+    const auto* setting = controls->find(kSingletonRank);
+    if (!setting || (setting->origin != detail::RuntimeOrigin::Option &&
+                     setting->origin != detail::RuntimeOrigin::StataGlobal)) return true;
+    requested = true;
+    detail::optimisation::observe_setting(setting);
+    return setting->value == "1";
+#else
+    (void)requested;
+    return false;
+#endif
+}
+
+// Keep the scan's observer and its accumulated maxima. Count the actual
+// workers in each static region separately, including the final write.
+struct SingletonRankRun {
+    int threads;
+    detail::ParallelWorkObserver& observer;
+    mutable int team = 1;
+    mutable int workers = 1;
+    mutable bool complete = true;
+
+    template<class Body>
+    void run(int units, Body body) const {
+        if (units <= 1) {
+            if (units == 1) body(0);
+            team = workers = 1;
+            return;
+        }
+        int active = 0;
+        observer.begin_region(threads);
+#pragma omp parallel num_threads(threads) reduction(+:active)
+        {
+            bool observed = false;
+#pragma omp for schedule(static)
+            for (int unit = 0; unit < units; ++unit) {
+                if (!observed) {
+                    observer.observe_work();
+                    ++active;
+                    observed = true;
+                }
+                if (unit == 0) team = omp_get_num_threads();
+                body(unit);
+            }
+        }
+        observer.end_region();
+        workers = active;
+        complete = complete && team == threads && workers == std::min(units, threads);
+    }
+
+    template<class Body>
+    void operator()(int units, Body body) const { run(units, body); }
+};
+
+// One witness per rank, in consecutive windows if necessary. The first
+// pass checks coverage and the last value of each window precedes the next.
+void verify_singleton_ranks(const int* raw, const int* codes, int n, int levels,
+                            std::uint64_t budget) {
+    namespace sr = detail::sparse_rank;
+    constexpr char site[] = "singleton_rank";
+    sr::verify_check(levels > 0 && levels <= n, site, "levels");
+    const int window = static_cast<int>(std::min<std::uint64_t>(levels, budget / sizeof(int)));
+    sr::verify_check(window > 0, site, "budget");
+    std::unique_ptr<int[]> first(new int[static_cast<std::size_t>(window)]);
+    int previous = -1;
+    for (int start = 0; start < levels;) {
+        const int length = std::min(window, levels - start);
+        std::fill_n(first.get(), length, -1);
+        for (int i = 0; i < n; ++i) {
+            const int g = codes[i];
+            sr::verify_check(g >= 0 && g < levels, site, "rank");
+            if (g < start || g >= start + length) continue;
+            int& row = first[g - start];
+            if (row < 0) row = i;
+            sr::verify_check(raw[row] == raw[i], site, "value");
+        }
+        for (int j = 0; j < length; ++j) {
+            const int row = first[j];
+            sr::verify_check(row >= 0, site, "missing");
+            sr::verify_check(previous < 0 || raw[previous] < raw[row], site, "order");
+            previous = row;
+        }
+        start += length;
+    }
+}
+
+// The output is the only persistent column. The scan's range arrays are
+// released before an index allocation or a return to the original indexer.
+bool singleton_private_ranks(const Eigen::VectorXi& raw, int min_id, int max_id,
+                             int threads, int observed_team, detail::ParallelWorkObserver& observer,
+                             std::vector<int>& low, std::vector<int>& high,
+                             std::unique_ptr<int[]>& ranks, int& groups,
+                             const std::chrono::steady_clock::time_point& start) {
+    namespace sr = detail::sparse_rank;
+    const int n = static_cast<int>(raw.size());
+    const int parts = static_cast<int>(low.size());
+    const std::uint64_t budget = std::min<std::uint64_t>(8ULL * n, sr::kBudgetBytes);
+    const bool bitmap = sr::fits(min_id, max_id, n);
+    SingletonRankRun run{threads, observer, observed_team, std::min(observed_team, parts)};
+    const auto release = [&]() {
+        std::vector<int>().swap(low);
+        std::vector<int>().swap(high);
+    };
+    const auto decline = [&](const char* reason) {
+        release();
+        if (sr::profile_enabled()) {
+            std::cerr << "cpu_profile label=singleton_rank used=0 reason=" << reason
+                      << " team=" << run.team << " workers=" << run.workers << '\n';
+        }
+        return false;
+    };
+    if (parts <= 1 || observed_team != threads || observer.active_workers() <= 1) return decline("team");
+    if (9ULL * parts > budget) return decline("budget");
+    if (bitmap) {
+        const std::uint64_t words = sr::words_for(min_id, max_id);
+        const int chunks = detail::deterministic_parallel_chunk_count(static_cast<int>(words));
+        const std::uint64_t prefix = 8ULL * (static_cast<std::uint64_t>(chunks) + 1);
+        if (prefix > budget - 12ULL * words) return decline("prefix_budget");
+        release();
+    }
+    int levels = 0;
+    const char* path = "bitmap";
+    std::unique_ptr<int[]> codes;
+    try {
+        codes.reset(new int[static_cast<std::size_t>(n)]);
+        if (bitmap) {
+            sr::Index index;
+            if (!sr::build_index(raw.data(), n, min_id, max_id, run, index)) return decline("budget");
+            sr::map_ranks(raw.data(), n, index, codes.get(), run);
+            levels = index.levels;
+        } else {
+            const auto sorted = sr::sort_sparse_codes(raw.data(), n, codes.get(), levels,
+                                                      run, low, high, true);
+            if (sorted.allocation_failed) return decline("memory");
+            if (!run.complete || run.team <= 1) return decline("team");
+            if (!sorted.path) return decline("budget");
+            if (sorted.team != run.team || sorted.workers != run.workers) return decline("team");
+            path = sorted.path;
+        }
+    } catch (const std::bad_alloc&) {
+        return decline("memory");
+    }
+    release();
+    if (!run.complete || run.workers <= 1) return decline("team");
+    if (sr::verify_enabled()) {
+        try {
+            verify_singleton_ranks(raw.data(), codes.get(), n, levels, budget);
+        } catch (const std::bad_alloc&) {
+            return decline("memory");
+        }
+        if (bitmap) {
+            // Repeat the historical first-appearance check only in audit mode.
+            FeIndexerLite ref;
+            sr::verify_check(build_indexer_lite_sparse_rank(raw, min_id, max_id, threads,
+                                                           &observer, ref, "singleton_lite"),
+                             "singleton_rank", "reference");
+            sr::verify_check(ref.num_groups == levels, "singleton_rank", "reference_levels");
+        }
+    }
+    groups = levels;
+    ranks = std::move(codes);
+    sr::profile_line("singleton_lite", path, bitmap ? "private_rank" : "bitmap_budget",
+                     n, min_id, max_id, levels, run.team, start, run.workers);
+    return true;
+}
+
+// Rank order differs from first appearance. A singleton's only row is
+// its first. Order just the newly appended suffix, or collect in row
+// order when k * ceil(log2(k)) would reach the cost of a full pass.
+void order_singleton_suffix(const int* ranks, const SingletonColumn& counts, int n,
+                            std::vector<int>& current, std::size_t first, std::size_t last) {
+    const std::uint64_t k = last - first;
+    if (k > 1) {
+        int bits = 0;
+        for (std::uint64_t x = k - 1; x; x >>= 1) ++bits;
+        if (k * bits < static_cast<std::uint64_t>(n)) {
+            std::sort(current.begin() + first, current.begin() + last);
+        } else if (last == current.size()) {
+            current.resize(first);
+            for (int i = 0; i < n; ++i)
+                if (counts[ranks[i]] == 1) current.push_back(i);
+        } else {
+            // The team has already filled later dimensions. Leave them in place.
+            std::size_t next = first;
+            for (int i = 0; i < n; ++i) {
+                if (counts[ranks[i]] != 1) continue;
+                if (next == last) throw std::logic_error("Singleton queue overflow");
+                current[next++] = i;
+            }
+            if (next != last) throw std::logic_error("Singleton queue length mismatch");
+        }
+    }
+    namespace sr = detail::sparse_rank;
+    if (sr::verify_enabled()) {
+        std::size_t next = first;
+        for (int i = 0; i < n; ++i) {
+            if (counts[ranks[i]] == 1) {
+                sr::verify_check(next < last && next < current.size() && current[next] == i,
+                                 "singleton_rank", "queue");
+                ++next;
+            }
+        }
+        sr::verify_check(next == last && last <= current.size(), "singleton_rank", "queue_size");
+        sr::verify_ok("singleton_rank");
+    }
+}
+
+// Atomic capture is required for both the byte exchange and the 2 -> 1
+// transition. Keep the original algorithm on older OpenMP implementations.
+#if defined(_OPENMP) && _OPENMP >= 201107
+namespace singleton_waves {
+using Queue = std::vector<int>;
+using Columns = std::vector<SingletonColumn>;
+using Observer = detail::ParallelWorkObserver;
+using Clock = std::chrono::steady_clock;
+
+struct Part {
+    int present = 0;
+    std::size_t offset = 0;
+};
+
+struct InitialProfile {
+    int queue_team = 0, queue_workers = 0, fill_team = 0, fill_workers = 0;
+};
+
+// Place independent blocks in dimension and level order. The prefix can
+// exceed the row count since one row can be a singleton in several effects.
+template<class Index>
+bool initial(const Index& index, const Columns& counts, const Columns& sums, int n, int threads,
+             Observer& observer, Queue& levels, Queue& current, SingletonWaveMask& keep,
+             InitialProfile* profile) {
+    const int blocks = detail::deterministic_parallel_chunk_count(n);
+    if (index.size() > std::vector<Part>().max_size() / blocks) return false;
+    std::vector<Part> parts(index.size() * blocks);
+    levels.assign(index.size(), 0);
+    observer.begin_region(threads);
+#pragma omp parallel num_threads(threads)
+    {
+        bool observed = false;
+#pragma omp for schedule(static) nowait
+        for (int b = 0; b < blocks; ++b) {
+            if (profile && b == 0) profile->queue_team = omp_get_num_threads();
+            for (std::size_t d = 0; d < index.size(); ++d) {
+                const int groups = index[d].groups;
+                const int lo = detail::deterministic_parallel_chunk_begin(groups, b, blocks);
+                const int hi = detail::deterministic_parallel_chunk_end(groups, b, blocks);
+                if (!observed && hi > lo) {
+                    observer.observe_work();
+                    observed = true;
+                    if (profile) {
+#pragma omp atomic
+                        ++profile->queue_workers;
+                    }
+                }
+                int present = 0, single = 0;
+                for (int g = lo; g < hi; ++g) {
+                    const int c = counts[d][g];
+                    present += c > 0;
+                    single += c == 1;
+                }
+                parts[d * blocks + b] = {present, static_cast<std::size_t>(single)};
+            }
+        }
+    }
+    observer.end_region();
+    std::size_t total = 0;
+    for (std::size_t d = 0; d < index.size(); ++d) {
+        for (int b = 0; b < blocks; ++b) {
+            Part& part = parts[d * blocks + b];
+            levels[d] += part.present;
+            const std::size_t size = part.offset;
+            if (size > current.max_size() - total) return false;
+            part.offset = total;
+            total += size;
+        }
+    }
+    if (total) {
+        current.resize(total);
+        keep.allocate(n);
+        observer.begin_region(threads);
+#pragma omp parallel num_threads(threads)
+        {
+            bool observed = false;
+#pragma omp for schedule(static) nowait
+            for (int b = 0; b < blocks; ++b) {
+                if (!observed) {
+                    observer.observe_work();
+                    observed = true;
+                    if (profile) {
+                        if (b == 0) profile->fill_team = omp_get_num_threads();
+#pragma omp atomic
+                        ++profile->fill_workers;
+                    }
+                }
+                const int first = detail::deterministic_parallel_chunk_begin(n, b, blocks);
+                const int last = detail::deterministic_parallel_chunk_end(n, b, blocks);
+                std::fill(keep.data() + first, keep.data() + last, uint8_t{1});
+                for (std::size_t d = 0; d < index.size(); ++d) {
+                    const std::size_t pos = d * blocks + b;
+                    std::size_t cursor = parts[pos].offset;
+                    if (cursor == (pos + 1 == parts.size() ? total : parts[pos + 1].offset)) continue;
+                    const int groups = index[d].groups;
+                    const int lo = detail::deterministic_parallel_chunk_begin(groups, b, blocks);
+                    const int hi = detail::deterministic_parallel_chunk_end(groups, b, blocks);
+                    for (int g = lo; g < hi; ++g)
+                        if (counts[d][g] == 1) current[cursor++] = sums[d][g];
+                }
+            }
+        }
+        observer.end_region();
+    }
+    for (std::size_t d = 0; d < index.size(); ++d) {
+        if (!index[d].ranks) continue;
+        const auto first = parts[d * blocks].offset;
+        const auto last = d + 1 == index.size() ? total : parts[(d + 1) * blocks].offset;
+        order_singleton_suffix(index[d].ranks.get(), counts[d], n, current, first, last);
+    }
+    return true;
+}
+
+struct Transition {
+    std::size_t dimension;
+    int level;
+};
+
+#if defined(__cpp_aligned_new) && __cpp_aligned_new >= 201606
+struct alignas(128) Worker {
+#else
+struct Worker {
+#endif
+    Queue dc, dx, vanished;
+    std::vector<Transition> touched;
+    std::size_t active = 0;
+    int dropped = 0;
+    bool attempted = false, changed = false, failed = false;
+
+    void record(std::size_t d, int g) noexcept {
+        changed = true;
+        if (failed) return;
+        try {
+            touched.push_back({d, g});
+        } catch (...) {
+            // Finish all updates and barriers, then reconstruct the queue.
+            failed = true;
+        }
+    }
+};
+
+struct WaveProfile {
+    int team = 1, workers = 0, writers = 0;
+    std::size_t private_dims = 0;
+    bool rebuilt = false;
+};
+
+// A false return is possible only before the first change to the mask.
+// The serial loop can then process this wave with its original input.
+template<class Index>
+bool parallel_wave(const Index& index, Columns& counts, Columns& sums, int threads,
+                   Observer& observer, const Queue& current, Queue& next, SingletonWaveMask& keep,
+                   int& dropped, Queue& levels, std::size_t budget, WaveProfile* profile) {
+    constexpr auto absent = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> offset;
+    std::vector<Worker> workers;
+    std::size_t slots = 0;
+    try {
+        offset.assign(index.size(), absent);
+        for (std::size_t d = 0; d < index.size(); ++d) {
+            const std::size_t groups = index[d].groups;
+            if (groups <= budget - slots) {
+                offset[d] = slots;
+                slots += groups;
+                if (profile) ++profile->private_dims;
+            }
+        }
+        workers.resize(threads);
+        for (Worker& p : workers) {
+            p.dc.resize(slots);
+            p.dx.resize(slots);
+            p.vanished.resize(index.size());
+        }
+        observer.begin_region(threads);
+    } catch (const std::bad_alloc&) {
+        return false;
+    } catch (const std::length_error&) {
+        return false;
+    }
+    int actual = 1;
+    const auto m = static_cast<std::int64_t>(current.size());
+#pragma omp parallel num_threads(threads)
+    {
+        const int tid = omp_get_thread_num();
+        if (tid == 0) actual = omp_get_num_threads();
+        Worker& p = workers[tid];
+#pragma omp for schedule(static)
+        for (std::int64_t j = 0; j < m; ++j) {
+            if (!p.attempted) {
+                observer.observe_work();
+                p.attempted = true;
+            }
+            const int row = current[j];
+            uint8_t& flag = keep[row];
+            uint8_t was_active;
+#pragma omp atomic capture
+            { was_active = flag; flag = 0; }
+            if (!was_active) continue;
+            ++p.dropped;
+            for (std::size_t d = 0; d < index.size(); ++d) {
+                const int g = index[d].level(row);
+                if (offset[d] != absent) {
+                    const std::size_t pos = offset[d] + g;
+                    ++p.dc[pos];
+                    p.dx[pos] ^= row;
+                } else {
+                    int& c = counts[d][g];
+                    int& x = sums[d][g];
+                    int previous;
+#pragma omp atomic capture
+                    previous = c--;
+#pragma omp atomic update
+                    x ^= row;
+                    if (previous == 2) p.record(d, g);
+                    if (previous == 1) ++p.vanished[d];
+                }
+            }
+        }
+        // The loop barrier publishes the XOR updates and local tables.
+        // Only the merging worker records transitions of private levels.
+        if (slots) {
+#pragma omp single nowait
+            {
+                for (std::size_t d = 0; d < index.size(); ++d) {
+                    if (offset[d] == absent) continue;
+                    for (int g = 0; g < index[d].groups; ++g) {
+                        const std::size_t pos = offset[d] + g;
+                        int dc = 0, dx = 0;
+                        for (int t = 0; t < actual; ++t) {
+                            dc += workers[t].dc[pos];
+                            dx ^= workers[t].dx[pos];
+                        }
+                        if (!dc) continue;
+                        const int previous = counts[d][g];
+                        const int left = counts[d][g] = previous - dc;
+                        sums[d][g] ^= dx;
+                        if (previous >= 2 && left <= 1) p.record(d, g);
+                        if (!left) ++p.vanished[d];
+                    }
+                }
+            }
+        }
+        // Compact each worker's transitions to the rows still live. The
+        // destination never overtakes the source, so no second list is needed.
+        if (!p.failed) {
+            for (const Transition item : p.touched) {
+                if (counts[item.dimension][item.level] == 1)
+                    p.touched[p.active++].level = sums[item.dimension][item.level];
+            }
+        }
+    }
+    observer.end_region();
+
+    std::size_t total = 0;
+    bool changed = false, failed = false;
+    for (int t = 0; t < actual; ++t) {
+        const Worker& p = workers[t];
+        dropped += p.dropped;
+        for (std::size_t d = 0; d < index.size(); ++d) levels[d] -= p.vanished[d];
+        changed |= p.changed;
+        failed |= p.failed;
+        if (p.active > next.max_size() - total) throw std::length_error("Singleton wave size");
+        total += p.active;
+        if (profile) {
+            profile->workers += p.attempted;
+            profile->writers += p.dropped > 0;
+        }
+    }
+    if (profile) profile->team = actual;
+    if (!failed) {
+        try {
+            next.reserve(total ? total : static_cast<std::size_t>(changed));
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+    }
+    if (failed) {
+        // Each old singleton has gone. Recollect the new ones from the
+        // completed state, after releasing all private storage.
+        std::vector<Worker>().swap(workers);
+        std::vector<std::size_t>().swap(offset);
+        if (profile) profile->rebuilt = true;
+        for (std::size_t d = 0; d < index.size(); ++d)
+            for (int g = 0; g < index[d].groups; ++g)
+                if (counts[d][g] == 1) next.push_back(sums[d][g]);
+    } else {
+        for (int t = 0; t < actual; ++t)
+            for (std::size_t i = 0; i < workers[t].active; ++i)
+                next.push_back(workers[t].touched[i].level);
+    }
+    // All transitions may have ended at zero. Preserve the final empty
+    // wave by visiting one row already removed, as the serial queue would.
+    if (changed && next.empty()) next.push_back(current.front());
+    return true;
+}
+
+template<class Index>
+bool run(const Index& index, Columns& counts, Columns& sums, int n, int threads, Observer& observer,
+         SingletonWaveMask& output, Queue& final_levels, int& dropped_out, bool requested,
+         bool profile, Clock::time_point start) {
+    Queue current, next, levels;
+    SingletonWaveMask keep;
+    InitialProfile initial_profile;
+    try {
+        if (!initial(index, counts, sums, n, threads, observer, levels, current, keep,
+                     profile ? &initial_profile : nullptr)) return false;
+    } catch (const std::bad_alloc&) {
+        return false;
+    } catch (const std::length_error&) {
+        return false;
+    }
+    // Even an empty queue has used the team to count the surviving levels.
+    if (requested) detail::optimisation::setting_used(kSingletonWavesTeam);
+    if (profile)
+        std::fprintf(stderr, "cpu_profile label=singleton_waves_team selected=1 used=1 requested_threads=%d"
+                     " queue_team=%d queue_workers=%d fill_team=%d fill_workers=%d entries=%zu mask=%d\n",
+                     threads, initial_profile.queue_team, initial_profile.queue_workers,
+                     initial_profile.fill_team, initial_profile.fill_workers, current.size(), keep.size() != 0);
+
+    int dropped = 0;
+    std::size_t wave = 0;
+    while (!current.empty()) {
+        const auto wave_start = profile ? Clock::now() : Clock::time_point{};
+        const int before = dropped;
+        const std::size_t budget = std::min(current.size(), keep.size() - dropped) / threads;
+        const bool selected = budget >= 256;
+        WaveProfile use;
+        next.clear();
+        const bool parallel = selected && parallel_wave(index, counts, sums, threads, observer,
+            current, next, keep, dropped, levels, budget, profile ? &use : nullptr);
+        if (!parallel) {
+            for (const int row : current) {
+                if (!keep[row]) continue;
+                keep[row] = 0;
+                ++dropped;
+                for (std::size_t d = 0; d < index.size(); ++d) {
+                    const int g = index[d].level(row);
+                    int& c = counts[d][g];
+                    int& x = sums[d][g];
+                    x ^= row;
+                    if (--c == 1) next.push_back(x);
+                    else if (!c) --levels[d];
+                }
+            }
+        }
+        current.swap(next);
+        if (profile) {
+            const std::chrono::duration<double, std::milli> elapsed = Clock::now() - wave_start;
+            ++wave;
+            std::fprintf(stderr, "cpu_profile label=singleton_wave wave=%zu dropped=%d ms=%.9g\n"
+                         "cpu_profile label=singleton_wave_team wave=%zu selected=%d used=%d"
+                         " team=%d workers=%d writers=%d private_dims=%zu rebuilt=%d\n",
+                         wave, dropped - before, elapsed.count(), wave, selected, parallel,
+                         use.team, parallel ? use.workers : 1, parallel ? use.writers : int(dropped > before),
+                         parallel ? use.private_dims : std::size_t{0}, use.rebuilt);
+        }
+    }
+    final_levels = std::move(levels);
+    output = std::move(keep);
+    dropped_out = dropped;
+    if (profile) {
+        std::fprintf(stderr, "cpu_profile label=singleton_wave_summary waves=%zu dropped=%d\n", wave, dropped);
+        cpu_profile_log_elapsed("singleton_waves", start);
+    }
+    return true;
+}
+}  // namespace singleton_waves
+#endif
+#endif
+
 std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::VectorXi>& fes,
                                                        int* dropped_out,
                                                        int num_threads_hint,
                                                        int runtime_capacity,
                                                        bool explicit_thread_request,
                                                        detail::ParallelWorkObserver* observer,
-                                                       std::vector<int>* levels_out = nullptr) {
+                                                       std::vector<int>* levels_out = nullptr,
+                                                       bool allow_private_ranks = false
+#ifdef XHDFE_TIER_PRECODE
+                                                       , const detail::TierPrecode* verify_precode = nullptr
+#endif
+                                                       , const detail::FeReadFacts* facts = nullptr
+                                                       , bool allow_fused_counts = false
+                                                       , SingletonWaveMask* wave_mask = nullptr
+#ifdef HDFE_STATA_RETAINED_FE
+                                                       , detail::retained_fe::Offer* retained_out = nullptr
+#endif
+                                                       ) {
     if (levels_out) {
         levels_out->clear();
     }
@@ -8139,8 +10314,11 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
         int shift = 0;
         int groups = 0;
         bool ascending = false;
+        bool from_read = false;
+        std::unique_ptr<int[]> ranks;  //!< private to this scan, never exported
         FeIndexerLite renumbered;  //!< only when the range is not compact
         int level(int row) const {
+            if (ranks) return ranks[row];
             return renumbered.group_ids.empty()
                        ? raw[row] - shift
                        : renumbered.group_ids[static_cast<std::size_t>(row)];
@@ -8148,18 +10326,56 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
     };
     std::vector<ScanDim> indexers(fes.size());
     bool team_scan = false;
+    bool fused_counts = false;
+    bool team_waves = false;
 #ifdef HDFE_USE_OPENMP
     team_scan = scan_threads > 1 &&
                 (explicit_thread_request || n >= kParallelScanMinObs);
+#ifdef HDFE_STATA_RETAINED_FE
+    if (retained_out && team_scan && observer && levels_out && dropped_out && wave_mask && allow_fused_counts)
+        *retained_out = retained_code_request(fes);
+#endif
+    bool counts_requested = false;
+#if defined(_OPENMP) && _OPENMP >= 201107
+    // Shared eligibility, independent Stata switches. Only fit() offers
+    // the output mask and can omit it when no rows are dropped.
+    bool waves_requested = false;
+    team_waves = team_scan && allow_fused_counts && observer && wave_mask && levels_out && dropped_out &&
+                 singleton_stata_switch(kSingletonWavesTeam, waves_requested);
+#endif
     if (team_scan) {
+        fused_counts = allow_fused_counts && observer && singleton_stata_switch(kSingletonCountsFused, counts_requested);
         const int blocks = detail::deterministic_parallel_chunk_count(n);
+        bool rank_requested = false;
+        const bool private_ranks = allow_private_ranks && observer && singleton_rank_enabled(rank_requested);
+        const auto dense_groups = [n](int min_id, int max_id) {
+            const long long range =
+                static_cast<long long>(max_id) - static_cast<long long>(min_id) + 1LL;
+            constexpr long long kDenseRangeCap = 50000000LL;
+            return range > 0 && range <= kDenseRangeCap && range <= static_cast<long long>(n) * 2LL
+                       ? static_cast<int>(range) : 0;
+        };
+        int scans_avoided = 0;
         for (std::size_t d = 0; d < fes.size(); ++d) {
             ScanDim& dim = indexers[d];
             const int* const raw = fes[d].data();
             dim.raw = raw;
+            const auto* fact = facts ? facts->match(d, raw, n) : nullptr;
+            const int known_groups = fact ? dense_groups(fact->min_id, fact->max_id) : 0;
+            if (known_groups) {
+                dim.shift = fact->min_id;
+                dim.groups = known_groups;
+                dim.ascending = fact->ascending;
+                dim.from_read = true;
+                ++scans_avoided;
+                continue;
+            }
+            // Sparse ranks require their original low/high vectors, the
+            // observed team and the work of this very region.
             std::vector<int> low(static_cast<std::size_t>(blocks), raw[0]);
             std::vector<int> high(static_cast<std::size_t>(blocks), raw[0]);
             std::vector<uint8_t> sorted(static_cast<std::size_t>(blocks), 1);
+            int observed_team = 1;
             if (observer) {
                 observer->begin_region(scan_threads);
             }
@@ -8170,6 +10386,7 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
                 for (int block = 0; block < blocks; ++block) {
                     if (observer && !observed_work) {
                         observer->observe_work();
+                        if (block == 0) observed_team = omp_get_num_threads();
                         observed_work = true;
                     }
                     const int first =
@@ -8197,21 +10414,27 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
             }
             const int min_id = *std::min_element(low.begin(), low.end());
             const int max_id = *std::max_element(high.begin(), high.end());
-            const long long range =
-                static_cast<long long>(max_id) - static_cast<long long>(min_id) + 1LL;
-            constexpr long long kDenseRangeCap = 50000000LL;
-            if (range > 0 && range <= kDenseRangeCap &&
-                range <= static_cast<long long>(n) * 2LL) {
-                dim.shift = min_id;
-                dim.groups = static_cast<int>(range);
+            const int groups = dense_groups(min_id, max_id);
+            // Sparse ranks may release sorted and continue before the end of this iteration.
+            if (groups || fused_counts)
                 dim.ascending = std::all_of(sorted.begin(), sorted.end(),
                                             [](uint8_t flag) { return flag != 0; });
+            if (groups) {
+                dim.shift = min_id;
+                dim.groups = groups;
             } else {
-                // Phase 1 of the Stata-path plan: the sparse dimension is
-                // renumbered on the scan's team, by the same order of first
-                // appearance; XHDFE_SPARSE_RANK=0, or an index above its
-                // budget, keeps the serial build.
+                // Private ranks keep the original first-appearance order
+                // in the initial queue. A decline restores the phase 1
+                // bitmap or serial indexer, with its original numbering.
                 const auto sparse_t0 = std::chrono::steady_clock::now();
+                if (private_ranks && detail::sparse_rank::enabled()) {
+                    std::vector<uint8_t>().swap(sorted);
+                    if (singleton_private_ranks(fes[d], min_id, max_id, scan_threads, observed_team,
+                                                *observer, low, high, dim.ranks, dim.groups, sparse_t0)) {
+                        if (rank_requested) detail::optimisation::setting_used(kSingletonRank);
+                        continue;
+                    }
+                }
                 if (build_indexer_lite_sparse_rank(fes[d], min_id, max_id, scan_threads,
                                                    observer, dim.renumbered, "singleton_lite")) {
                     detail::sparse_rank::profile_line(
@@ -8226,6 +10449,8 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
                 dim.groups = dim.renumbered.num_groups;
             }
         }
+        if (facts && cpu_profile_enabled())
+            std::cerr << "cpu_profile label=fe_read_facts_indexers scans_avoided=" << scans_avoided << '\n';
     } else
 #endif
     {
@@ -8235,16 +10460,32 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
             indexers[d].groups = indexers[d].renumbered.num_groups;
         }
     }
+#ifdef XHDFE_TIER_PRECODE
+    if (verify_precode) cpu_profile_log_elapsed("precode_reference_singleton_indexers", scan_t0);
+    else
+#endif
     cpu_profile_log_elapsed("singleton_indexers", scan_t0);
     scan_t0 = std::chrono::steady_clock::now();
 
-    std::vector<std::vector<int>> counts(indexers.size());
-    std::vector<std::vector<int>> active_xor(indexers.size());
+#ifdef XHDFE_TIER_PRECODE
+    const bool profile_singletons = cpu_profile_enabled() && !verify_precode;
+#else
+    const bool profile_singletons = cpu_profile_enabled();
+#endif
+    std::vector<SingletonColumn> counts(indexers.size()), active_xor(indexers.size());
     for (std::size_t d = 0; d < indexers.size(); ++d) {
         const int groups = indexers[d].groups;
-        counts[d].assign(static_cast<std::size_t>(groups), 0);
-        active_xor[d].assign(static_cast<std::size_t>(groups), 0);
+        counts[d].allocate(groups, !fused_counts);
+        active_xor[d].allocate(groups, !fused_counts);
     }
+    if (profile_singletons) cpu_profile_log_elapsed("singleton_zero", scan_t0);
+    const auto profile_count_route = [&](std::size_t d, const char* route, int team, int intervals) {
+        const auto& dim = indexers[d];
+        std::cerr << "cpu_profile label=singleton_count_route dimension=" << d
+                  << " fused=" << fused_counts << " route=" << route
+                  << " codes=" << (dim.ranks ? "rank" : dim.renumbered.group_ids.empty() ? "raw" : "first")
+                  << " groups=" << dim.groups << " team=" << team << " intervals=" << intervals << '\n';
+    };
 
 #ifdef HDFE_USE_OPENMP
     if (team_scan) {
@@ -8252,8 +10493,9 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
         // aggregation order produces bit-identical counts/xor values. These
         // are transient scratch arrays, not solver state. Low-cardinality
         // dimensions must NOT use atomics (every thread would hammer the same
-        // few cache lines); they get per-thread private arrays merged
-        // serially. High-cardinality dimensions scatter over enough distinct
+        // few cache lines); they get per-thread private arrays. With fused
+        // counts the team merges them before leaving the region.
+        // High-cardinality dimensions scatter over enough distinct
         // addresses that atomic contention is negligible.
         constexpr int kAtomicMinGroups = 65536;
         for (std::size_t d = 0; d < indexers.size(); ++d) {
@@ -8261,6 +10503,22 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
             const int groups = dim.groups;
             int* __restrict cnt = counts[d].data();
             int* __restrict axr = active_xor[d].data();
+            int count_team = 1;
+            const int* __restrict gid =
+                dim.ranks ? dim.ranks.get() :
+                dim.renumbered.group_ids.empty() ? nullptr : dim.renumbered.group_ids.data();
+            const auto count_start = profile_singletons ? std::chrono::steady_clock::now()
+                                                        : std::chrono::steady_clock::time_point{};
+            if (fused_counts && dim.ascending) {
+                // Both sparse numberings are increasing on a sorted column.
+                count_team = singleton_sorted_counts(gid ? gid : dim.raw, gid ? 0 : dim.shift,
+                    n, groups, cnt, axr, scan_threads, (dim.from_read || gid) ? observer : nullptr);
+                if (profile_singletons) {
+                    cpu_profile_log_elapsed("singleton_count_sorted", count_start);
+                    profile_count_route(d, "sorted", count_team, 0);
+                }
+                continue;
+            }
             if (dim.ascending && dim.renumbered.group_ids.empty()) {
                 // Sorted rows: a level is one run. Its count is the length
                 // of the run and its xor the xor of consecutive integers,
@@ -8269,10 +10527,18 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
                 const int shift = dim.shift;
                 std::vector<int> run_begin(static_cast<std::size_t>(groups), -1);
                 int* const begin_of = run_begin.data();
+                const bool observe_sorted = dim.from_read && observer;
+                if (observe_sorted) observer->begin_region(scan_threads);
 #pragma omp parallel num_threads(scan_threads)
                 {
+                    bool observed_work = false;
+                    if (profile_singletons && omp_get_thread_num() == 0) count_team = omp_get_num_threads();
 #pragma omp for schedule(static)
                     for (int i = 0; i < n; ++i) {
+                        if (observe_sorted && !observed_work) {
+                            observer->observe_work();
+                            observed_work = true;
+                        }
                         if (i == 0 || raw[i - 1] != raw[i]) {
                             begin_of[raw[i] - shift] = i;
                         }
@@ -8296,11 +10562,13 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
                         }
                     }
                 }
+                if (observe_sorted) observer->end_region();
+                if (profile_singletons) {
+                    cpu_profile_log_elapsed("singleton_count_sorted", count_start);
+                    profile_count_route(d, "sorted", count_team, 0);
+                }
                 continue;
             }
-            const int* __restrict gid =
-                dim.renumbered.group_ids.empty() ? nullptr
-                                                 : dim.renumbered.group_ids.data();
             const int* __restrict raw = dim.raw;
             const int shift = dim.shift;
             // S1c: private counters per thread are exact and avoid the random atomic updates of a
@@ -8318,6 +10586,11 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
 #pragma omp parallel num_threads(scan_threads)
                 {
                     bool observed_work = false;
+                    if (profile_singletons && omp_get_thread_num() == 0) count_team = omp_get_num_threads();
+                    if (fused_counts) {
+#pragma omp for schedule(static)
+                        for (int g = 0; g < groups; ++g) cnt[g] = axr[g] = 0;
+                    }
                     // CPU overheads S1c (perf/cpu-overheads-20261130): rows of one thread's static chunk
                     // that follow each other in the same group are folded into one count and one XOR, so a
                     // run costs two atomic updates instead of two per row. Counts and XORs of integers do
@@ -8356,7 +10629,13 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
                 if (observer) {
                     observer->end_region();
                 }
+                if (profile_singletons) {
+                    cpu_profile_log_elapsed("singleton_count_atomic", count_start);
+                    profile_count_route(d, "atomic", count_team, 0);
+                }
             } else {
+                std::chrono::steady_clock::time_point team_merge_start;
+                int merge_intervals = 0;
                 std::vector<std::vector<int>> cnt_tls(
                     static_cast<std::size_t>(scan_threads));
                 std::vector<std::vector<int>> axr_tls(
@@ -8369,6 +10648,7 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
 #pragma omp parallel num_threads(scan_threads)
                 {
                     const int tid = omp_get_thread_num();
+                    if (profile_singletons && tid == 0) count_team = omp_get_num_threads();
                     std::vector<int>& c = cnt_tls[static_cast<std::size_t>(tid)];
                     std::vector<int>& a = axr_tls[static_cast<std::size_t>(tid)];
                     try {
@@ -8396,6 +10676,27 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
                         c[static_cast<std::size_t>(g)] += 1;
                         a[static_cast<std::size_t>(g)] ^= i;
                     }
+                    // The loop barrier publishes the completed copies. All
+                    // workers skip both loops if any allocation failed.
+                    if (fused_counts) {
+                        const int actual = omp_get_num_threads();
+                        const int strips = 1 + (groups - 1) / 32;
+                        const int parts = std::min(actual, strips);
+                        if (profile_singletons) {
+#pragma omp single
+                            {
+                                merge_intervals = parts;
+                                team_merge_start = std::chrono::steady_clock::now();
+                            }
+                        }
+#pragma omp for schedule(static) nowait
+                        for (int b = 0; b < parts; ++b) {
+                            const int lo = 32 * detail::deterministic_parallel_chunk_begin(strips, b, parts);
+                            const int hi = b + 1 == parts ? groups :
+                                32 * detail::deterministic_parallel_chunk_end(strips, b, parts);
+                            singleton_merge_range(cnt_tls, axr_tls, actual, lo, hi, cnt, axr);
+                        }
+                    }
                     }
                 }
                 if (observer) {
@@ -8403,6 +10704,22 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
                 }
                 for (const auto& failure : allocation_failures)
                     if (failure) std::rethrow_exception(failure);
+                if (fused_counts) {
+                    if (profile_singletons) {
+                        const auto end = std::chrono::steady_clock::now();
+                        using Millis = std::chrono::duration<double, std::milli>;
+                        std::cerr << "cpu_profile label=singleton_count_private ms="
+                                  << Millis(team_merge_start - count_start).count() << '\n'
+                                  << "cpu_profile label=singleton_merge ms="
+                                  << Millis(end - team_merge_start).count() << '\n';
+                        profile_count_route(d, "private", count_team, merge_intervals);
+                    }
+                    continue;
+                }
+                // Private zeroing and counting share one region and its allocation barrier.
+                if (profile_singletons) cpu_profile_log_elapsed("singleton_count_private", count_start);
+                const auto merge_start = profile_singletons ? std::chrono::steady_clock::now()
+                                                            : std::chrono::steady_clock::time_point{};
                 for (int t = 0; t < scan_threads; ++t) {
                     const std::vector<int>& c = cnt_tls[static_cast<std::size_t>(t)];
                     const std::vector<int>& a = axr_tls[static_cast<std::size_t>(t)];
@@ -8414,11 +10731,18 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
                         axr[g] ^= a[static_cast<std::size_t>(g)];
                     }
                 }
+                if (profile_singletons) {
+                    cpu_profile_log_elapsed("singleton_merge", merge_start);
+                    profile_count_route(d, "private", count_team, 1);
+                }
             }
         }
+        if (fused_counts && counts_requested) detail::optimisation::setting_used(kSingletonCountsFused);
     } else
 #endif
     {
+        const auto count_start = profile_singletons ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
         for (int i = 0; i < n; ++i) {
             for (std::size_t d = 0; d < indexers.size(); ++d) {
                 const int g = indexers[d].level(i);
@@ -8426,21 +10750,72 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
                 active_xor[d][static_cast<std::size_t>(g)] ^= i;
             }
         }
+        if (profile_singletons) {
+            cpu_profile_log_elapsed("singleton_count_serial", count_start);
+            for (std::size_t d = 0; d < indexers.size(); ++d) profile_count_route(d, "serial", 1, 0);
+        }
     }
 
+#ifdef XHDFE_TIER_PRECODE
+    if (verify_precode) cpu_profile_log_elapsed("precode_reference_singleton_counts", scan_t0);
+    else
+#endif
     cpu_profile_log_elapsed("singleton_counts", scan_t0);
+#ifdef XHDFE_TIER_PRECODE
+    if (verify_precode) {
+        for (int d = 0; d < detail::kPrecodeEffects; ++d) {
+            const auto& expected = verify_precode->counts[d];
+            const bool raw_range = indexers[d].renumbered.group_ids.empty() && indexers[d].shift == verify_precode->min_id[d];
+            std::size_t mismatches = 0;
+            if (raw_range && counts[d].size() == expected.size()) {
+                for (std::size_t g = 0; g < expected.size(); ++g) mismatches += counts[d][g] != expected[g];
+            } else {
+                for (int i = 0; i < n; ++i) {
+                    const int code = fes[d][i] - verify_precode->min_id[d];
+                    mismatches += code < 0 || static_cast<std::size_t>(code) >= expected.size() ||
+                        counts[d][indexers[d].level(i)] != expected[code];
+                }
+            }
+            std::cerr << "cpu_profile label=precode_counts dim=" << d << " words=" << expected.size()
+                      << " levels=" << verify_precode->levels[d] << " min_count=" << *std::min_element(expected.begin(), expected.end())
+                      << " max_count=" << *std::max_element(expected.begin(), expected.end()) << " mismatches=" << mismatches << '\n';
+            if (mismatches) throw std::runtime_error("Precode counts differ from the singleton scan");
+        }
+    }
+#endif
     scan_t0 = std::chrono::steady_clock::now();
+#if defined(HDFE_USE_OPENMP) && defined(_OPENMP) && _OPENMP >= 201107
+    if (team_waves && singleton_waves::run(indexers, counts, active_xor, n, scan_threads, *observer,
+            *wave_mask, *levels_out, *dropped_out, waves_requested, profile_singletons, scan_t0)) {
+#ifdef HDFE_STATA_RETAINED_FE
+        if (retained_out && *retained_out)
+            offer_retained_counts(*retained_out, fes, indexers, counts, *levels_out, n - *dropped_out);
+#endif
+        // The fit consumes wave_mask directly, without a second copy.
+        return {};
+    }
+#endif
+    if (profile_singletons && wave_mask)
+        std::fprintf(stderr, "cpu_profile label=singleton_waves_team selected=%d used=0 requested_threads=%d\n",
+                     team_waves, scan_threads);
     std::vector<int> current;
     std::vector<int> next;
     current.reserve(static_cast<std::size_t>(n / 32 + 1024));
     for (std::size_t d = 0; d < indexers.size(); ++d) {
-        const std::vector<int>& dim_counts = counts[d];
-        const std::vector<int>& dim_xor = active_xor[d];
+        const SingletonColumn& dim_counts = counts[d];
+        const SingletonColumn& dim_xor = active_xor[d];
+        const std::size_t first = current.size();
         for (std::size_t g = 0; g < dim_counts.size(); ++g) {
             if (dim_counts[g] == 1) {
                 current.push_back(dim_xor[g]);
             }
         }
+#ifdef HDFE_USE_OPENMP
+        if (indexers[d].ranks)
+            order_singleton_suffix(indexers[d].ranks.get(), dim_counts, n, current, first, current.size());
+#else
+        (void)first;
+#endif
     }
 
     std::vector<uint8_t> keep(static_cast<std::size_t>(n), 1);
@@ -8449,7 +10824,11 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
     // level: that level can lose its last row only when this row is deleted.
     // Queue each level on its transition to one, and ignore duplicates whose
     // rows have already been deleted in this or an earlier wave.
+    int wave = 0;
     while (!current.empty()) {
+        const int before = dropped_total;
+        const auto wave_start = profile_singletons ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point{};
         next.clear();
         for (const int row : current) {
             uint8_t& retained = keep[static_cast<std::size_t>(row)];
@@ -8469,7 +10848,23 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
             }
         }
         current.swap(next);
+        if (profile_singletons) {
+            const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - wave_start;
+            std::cerr << "cpu_profile label=singleton_wave wave=" << ++wave
+                      << " dropped=" << dropped_total - before << " ms=" << elapsed.count() << '\n';
+            if (wave_mask)
+                std::fprintf(stderr, "cpu_profile label=singleton_wave_team wave=%d selected=0 used=0"
+                             " team=1 workers=1 writers=%d private_dims=0 rebuilt=0\n",
+                             wave, dropped_total > before);
+        }
     }
+    if (profile_singletons)
+        std::cerr << "cpu_profile label=singleton_wave_summary waves=" << wave
+                  << " dropped=" << dropped_total << '\n';
+#ifdef XHDFE_TIER_PRECODE
+    if (verify_precode) cpu_profile_log_elapsed("precode_reference_singleton_waves", scan_t0);
+    else
+#endif
     cpu_profile_log_elapsed("singleton_waves", scan_t0);
 
     if (dropped_out) {
@@ -8486,6 +10881,10 @@ std::vector<uint8_t> compute_keep_mask_drop_singletons(const std::vector<Eigen::
             }
             (*levels_out)[d] = present;
         }
+#ifdef HDFE_STATA_RETAINED_FE
+        if (retained_out && *retained_out)
+            offer_retained_counts(*retained_out, fes, indexers, counts, *levels_out, n - dropped_total);
+#endif
     }
     return keep;
 }
@@ -8808,8 +11207,8 @@ struct RowFilterTeam {
     }
 };
 
-std::vector<int> build_keep_indices(const std::vector<uint8_t>& keep,
-                                    const RowFilterTeam& team = {}) {
+template<class Mask>
+std::vector<int> build_keep_indices(const Mask& keep, const RowFilterTeam& team = {}) {
     std::vector<int> out;
 #ifdef HDFE_USE_OPENMP
     if (team.shares(keep.size())) {
@@ -8923,6 +11322,22 @@ Eigen::MatrixXd filter_rows(const Eigen::Ref<const Eigen::MatrixXd>& m,
     return out;
 }
 
+// The rows of the design and, after it, those of the instruments: the design the absorption reads.
+Eigen::MatrixXd filter_beside(const Eigen::Ref<const Eigen::MatrixXd>& X,
+                              const InstrumentView* instruments,
+                              const std::vector<int>& idx,
+                              const RowFilterTeam& team) {
+    if (!instruments) return filter_rows(X, idx, team);
+    Eigen::MatrixXd out(static_cast<Eigen::Index>(idx.size()), X.cols() + instruments->cols());
+    for (Eigen::Index j = 0; j < X.cols(); ++j) {
+        filter_values(X.data() + j * X.outerStride(), out.col(j).data(), idx, team);
+    }
+    for (Eigen::Index j = 0; j < instruments->cols(); ++j) {
+        filter_values(instruments->data() + j * instruments->outerStride(), out.col(X.cols() + j).data(), idx, team);
+    }
+    return out;
+}
+
 std::vector<detail::HeterogeneousSlopeTerm> filter_slope_terms(
     const std::vector<detail::HeterogeneousSlopeTerm>& slopes,
     const std::vector<int>& idx,
@@ -8933,11 +11348,225 @@ std::vector<detail::HeterogeneousSlopeTerm> filter_slope_terms(
         detail::HeterogeneousSlopeTerm filtered;
         filtered.fe_index = slope.fe_index;
         filtered.include_intercept = slope.include_intercept;
+        filtered.shares_intercept = slope.shares_intercept;
+        filtered.intercept_fe_index = slope.intercept_fe_index;
         filtered.values = filter_vector(slope.values, idx, team);
         out.push_back(std::move(filtered));
     }
     return out;
 }
+
+#if defined(XHDFE_STATA_BUILD_CPU) && defined(HDFE_USE_OPENMP) && defined(_OPENMP)
+namespace singleton_filter_runs {
+constexpr char key[] = "XHDFE_FILTER_RUNS";
+using Columns = std::vector<Eigen::VectorXi>;
+using Slopes = std::vector<detail::HeterogeneousSlopeTerm>;
+struct Run { int from, to, length; };
+struct Offset { int rows = 0, runs = 0; };
+struct Profile {
+    const char* fallback = "scope";
+    int blocks = 0, runs = 0, count_team = 0, count_workers = 0;
+    int index_team = 0, index_workers = 0, team = 0, workers = 0;
+};
+
+// Keep the trial private until every block is complete. A short-run
+// result supplies only the ordinary indices. No input buffer is moved.
+struct Output {
+    std::vector<int> indices;
+    Eigen::VectorXd y, weights;
+    Eigen::MatrixXd X;
+    Columns fes, clusters;
+    Slopes slopes;
+};
+
+template<class T>
+struct Column {
+    const T* from;
+    T* to;
+    void copy(const Run* first, const Run* end) const noexcept {
+        for (; first != end; ++first) {
+            const T* src = from + first->from;
+            T* dst = to + first->to;
+            const std::size_t bytes = sizeof(T) * first->length;
+            if (bytes < 64) {
+                for (int j = 0; j < first->length; ++j) dst[j] = src[j];
+            } else std::memcpy(dst, src, bytes);
+        }
+    }
+};
+
+bool filter(const uint8_t* flags, std::size_t length, int n, int m, const RowFilterTeam& team,
+            const Eigen::Ref<const Eigen::VectorXd>& y, const InstrumentView& X,
+            const InstrumentView* z, const Columns& fes, const Eigen::VectorXd* weights,
+            const Columns* owned, const Slopes& slopes, Output& out, Profile& profile) {
+    // Both passes use the same team policy. Keep the original division of
+    // work if automatic selection crosses its threshold after pruning.
+    profile.fallback = "shape";
+    if (!flags || m <= 0 || m >= n || length != static_cast<std::size_t>(n) ||
+        team.shares(n) != team.shares(m) || team.threads < 1 ||
+        sizeof(std::size_t) < 8 || sizeof(Eigen::Index) < 8) return false;
+    constexpr std::size_t block_bytes = 1024 * 1024;
+    constexpr std::size_t max_columns = block_bytes / sizeof(int);
+    auto vector_ok = [n](const auto& v) {
+        return v.size() == n && v.data() && v.innerStride() == 1;
+    };
+    auto matrix_ok = [n](const InstrumentView& a) {
+        if (a.rows() != n || a.cols() < 0 || a.innerStride() != 1 ||
+            static_cast<std::size_t>(a.cols()) > max_columns) return false;
+        if (!a.cols()) return true;
+        // A padded source is valid. Bound the last column offset before
+        // forming any pointers, also for the separate instrument view.
+        constexpr Eigen::Index limit = (std::numeric_limits<Eigen::Index>::max)() / sizeof(double);
+        return a.data() && a.outerStride() >= n &&
+            (a.cols() == 1 || a.outerStride() <= (limit - n) / (a.cols() - 1));
+    };
+    if (!vector_ok(y) || !matrix_ok(X) || (z && !matrix_ok(*z)) ||
+        (weights && !vector_ok(*weights)) || fes.empty() || fes.size() > max_columns ||
+        (owned && owned->size() > max_columns) || slopes.size() > max_columns) return false;
+    for (const auto& fe : fes) if (!vector_ok(fe)) return false;
+    if (owned) for (const auto& c : *owned) if (!vector_ok(c)) return false;
+    for (const auto& slope : slopes) if (!vector_ok(slope.values)) return false;
+
+    // With at most one MiB per row and int-sized row counts, all byte
+    // counts and descriptor comparisons below fit in 64 bits.
+    const Eigen::Index design = X.cols() + (z ? z->cols() : 0);
+    const std::size_t reals = 1 + design + slopes.size() + (weights != nullptr);
+    const std::size_t ints = fes.size() + (owned ? owned->size() : 0);
+    const std::size_t width = reals * sizeof(double) + ints * sizeof(int);
+    const std::size_t columns = reals + ints;
+    if (width > block_bytes) return false;
+    const int budget = static_cast<int>(block_bytes / width);
+    const bool parallel = team.shares(n);
+    const int blocks = std::min(n, std::max(parallel ? team.threads : 1, 1 + (n - 1) / budget));
+    profile.blocks = blocks;
+    std::vector<Offset> start(static_cast<std::size_t>(blocks) + 1);
+    int counters = 0;
+#pragma omp parallel num_threads(team.threads) if(parallel) reduction(+:counters)
+    {
+        bool worked = false;
+#pragma omp for schedule(static) nowait
+        for (int b = 0; b < blocks; ++b) {
+            if (b == 0) profile.count_team = omp_get_num_threads();
+            worked = true;
+            const int lo = detail::deterministic_parallel_chunk_begin(n, b, blocks);
+            const int hi = detail::deterministic_parallel_chunk_end(n, b, blocks);
+            // A run crossing a block boundary contributes once on each side.
+            int rows = flags[lo] != 0, runs = rows;
+#if _OPENMP >= 201307
+#pragma omp simd reduction(+:rows,runs)
+#endif
+            for (int i = lo + 1; i < hi; ++i) {
+                rows += flags[i] != 0;
+                runs += (flags[i] != 0) & (flags[i - 1] == 0);
+            }
+            start[b + 1] = {rows, runs};
+        }
+        counters += worked;
+    }
+    profile.count_workers = counters;
+    for (int b = 0; b < blocks; ++b) {
+        start[b + 1].rows += start[b].rows;
+        start[b + 1].runs += start[b].runs;
+    }
+    profile.runs = start.back().runs;
+    profile.fallback = "count";
+    if (start.back().rows != m || !profile.runs) return false;
+
+    // Writing each descriptor and reading it per column must beat
+    // rereading indices, with at least one cache line of payload per
+    // column and run on average. Decide before allocating any runs.
+    const std::size_t r = profile.runs;
+    const bool by_runs = sizeof(Run) * r * (columns + 1) < sizeof(int) * m * columns &&
+                         width * m >= 64 * columns * r;
+    out.indices.resize(m);
+    std::unique_ptr<Run[]> list;
+    std::vector<Column<double>> values;
+    std::vector<Column<int>> ids;
+    if (by_runs) {
+        list.reset(new Run[r]);
+        values.reserve(reals);
+        ids.reserve(ints);
+        out.y.resize(m);
+        values.push_back({y.data(), out.y.data()});
+        out.X.resize(m, design);
+        for (Eigen::Index j = 0; j < X.cols(); ++j)
+            values.push_back({X.data() + j * X.outerStride(), out.X.col(j).data()});
+        if (z) for (Eigen::Index j = 0; j < z->cols(); ++j)
+            values.push_back({z->data() + j * z->outerStride(), out.X.col(X.cols() + j).data()});
+        auto add_ids = [&](const Columns& input, Columns& dest) {
+            dest.reserve(input.size());
+            for (const auto& c : input) ids.push_back({c.data(), dest.emplace_back(m).data()});
+        };
+        add_ids(fes, out.fes);
+        if (weights) {
+            out.weights.resize(m);
+            values.push_back({weights->data(), out.weights.data()});
+        }
+        if (owned) add_ids(*owned, out.clusters);
+        out.slopes.resize(slopes.size());
+        for (std::size_t i = 0; i < slopes.size(); ++i) {
+            auto& dst = out.slopes[i];
+            dst.fe_index = slopes[i].fe_index;
+            dst.include_intercept = slopes[i].include_intercept;
+            dst.shares_intercept = slopes[i].shares_intercept;
+            dst.intercept_fe_index = slopes[i].intercept_fe_index;
+            dst.values.resize(m);
+            values.push_back({slopes[i].values.data(), dst.values.data()});
+        }
+    }
+
+    // Each block owns disjoint ranges of both arrays and every output
+    // column. The immutable mask is the same one just counted above.
+    int* idx = out.indices.data();
+    Run* runs = list.get();
+    int workers = 0, bad = 0;
+#pragma omp parallel num_threads(team.threads) if(parallel) reduction(+:workers) reduction(|:bad)
+    {
+        bool worked = false;
+#pragma omp for schedule(static) nowait
+        for (int b = 0; b < blocks; ++b) {
+            if (b == 0) profile.index_team = omp_get_num_threads();
+            int pos = start[b].rows;
+            const int stop = start[b + 1].rows;
+            if (pos == stop) continue;
+            int i = detail::deterministic_parallel_chunk_begin(n, b, blocks);
+            const int hi = detail::deterministic_parallel_chunk_end(n, b, blocks);
+            if (!by_runs) {
+                for (; i < hi; ++i) if (flags[i]) idx[pos++] = i;
+                bad |= pos != stop;
+            } else {
+                Run* first = runs + start[b].runs;
+                Run* next = first;
+                Run* end = runs + start[b + 1].runs;
+                while (i < hi) {
+                    if (!flags[i]) { ++i; continue; }
+                    const int begin = i;
+                    do { ++i; } while (i < hi && flags[i]);
+                    const int len = i - begin;
+                    if (next == end || len > stop - pos) { bad = 1; break; }
+                    *next++ = {begin, pos, len};
+                    std::iota(idx + pos, idx + pos + len, begin);
+                    pos += len;
+                }
+                if (pos != stop || next != end) { bad = 1; continue; }
+                for (const auto& c : values) c.copy(first, end);
+                for (const auto& c : ids) c.copy(first, end);
+            }
+            worked = true;
+        }
+        workers += worked;
+    }
+    profile.index_workers = workers;
+    if (bad) return false;
+    if (by_runs) {
+        profile.team = profile.index_team;
+        profile.workers = workers;
+    }
+    profile.fallback = by_runs ? "none" : "short";
+    return true;
+}
+}  // namespace singleton_filter_runs
+#endif
 
 std::vector<int> positive_weight_rows(const Eigen::VectorXd& weights, int zero_count) {
     if (zero_count == weights.size())
@@ -8986,6 +11615,7 @@ struct MixedSavefeRecoveryResult {
     int iterations = 0;
     double max_delta = 0.0;
     bool converged = true;
+    int limit = 0;  // the iterations it could take
 };
 
 struct MixedSavefeDim {
@@ -9032,12 +11662,262 @@ std::vector<std::size_t> resolve_savefe_sweep_order(
     return order;
 }
 
+// One set of slopes with the same group ids, in absorption member order.
+// The sweep position is independent of the intercept and the column order.
+struct SharedSavefeBlock {
+    using Matrix = Eigen::Matrix<long double, Eigen::Dynamic, Eigen::Dynamic>;
+    using Vector = Eigen::Matrix<long double, Eigen::Dynamic, 1>;
+    struct Cell {
+        std::vector<int> rows;
+        std::vector<std::size_t> columns;  // surviving slope dimensions in member order
+        long double mass = 0;
+        Vector mean, root;
+        Eigen::HouseholderQR<Matrix> qr;
+    };
+    struct Scratch {
+        Matrix design;
+        Vector rhs, db;
+        double delta = 0;
+    };
+    std::vector<std::size_t> dims;
+    std::vector<Cell> cells;
+    std::vector<Scratch> scratch;
+    int team = 1;
+    detail::ParallelWorkObserver* observer = nullptr;
+    std::optional<std::size_t> intercept;  // a slope that brings it, or a plain effect of the same FE
+    std::size_t first = 0;
+    int active = 0;
+
+    // A level owns its rows and the same index in every member's coefficients.
+    // Keep each level's arithmetic in row order, including the QR and pivots.
+    template<class Task>
+    void visit_levels(const Task& task) {
+        const int groups = static_cast<int>(cells.size());
+        const int lanes = static_cast<int>(scratch.size());
+        const auto visit = [&](std::size_t lane) {
+            const int begin = detail::deterministic_parallel_chunk_begin(groups, static_cast<int>(lane), lanes);
+            const int end = detail::deterministic_parallel_chunk_end(groups, static_cast<int>(lane), lanes);
+            for (int g = begin; g < end; ++g) task(g, scratch[lane]);
+        };
+        if (lanes == 1) visit(0);
+        else run_serial_tasks_on_team(scratch.size(), visit, team, *observer, team - scratch.size());
+    }
+
+    void prepare(std::vector<MixedSavefeDim>& work, const Eigen::VectorXd* weights,
+                 const std::vector<std::vector<int>>& excluded,
+                 const std::vector<std::vector<int>>& skipped, const HdfeOptions& options) {
+        const auto& ids = work[dims.front()].indexer;
+        cells.resize(ids.num_groups);
+        observer = options.parallel_observer;
+#if defined(HDFE_USE_OPENMP) && defined(__x86_64__) && defined(XHDFE_X87_PRECISION_CONTROL)
+        if (observer && options.num_threads > 1 && !omp_in_parallel() &&
+            (options.num_threads_explicit || ids.group_ids.size() >= kAssignByBlocksMinElements))
+            team = options.num_threads;
+#endif
+        scratch.resize(std::min(team, ids.num_groups));
+        std::vector<std::size_t> omitted(cells.size(), work.size());
+        for (auto& c : cells) c.columns.reserve(dims.size());
+        for (auto d : dims) {
+            // Rank planning and recovery both number groups by first appearance.
+            // The fused CPU indexer may use a different order or have gaps.
+            for (int g : excluded[d]) omitted[g] = d;
+            if (!skipped.empty())
+                for (int i : skipped[d]) omitted[ids.group_ids[i]] = d;
+            for (int g = 0; g < ids.num_groups; ++g)
+                if (omitted[g] != d) cells[g].columns.push_back(d);
+        }
+        for (int i = 0; i < static_cast<int>(ids.group_ids.size()); ++i) {
+            const int g = ids.group_ids[i];
+            cells[g].rows.push_back(i);
+        }
+        visit_levels([&](int g, Scratch& worker) {
+            Cell& c = cells[g];
+            const int m = static_cast<int>(c.rows.size());
+            int k = static_cast<int>(c.columns.size());
+            if (k && (m > std::numeric_limits<Eigen::Index>::max() / k ||
+                      static_cast<std::size_t>(m) > std::vector<long double>().max_size() / k))
+                throw std::length_error("savefe: level design exceeds the matrix index range");
+            c.root.resize(m);
+            c.mean = Vector::Zero(k);
+            for (int p = 0; p < m; ++p) {
+                const int i = c.rows[p];
+                const long double w = weights ? (*weights)[i] : 1.0;
+                c.mass += w;
+                c.root[p] = std::sqrt(w);
+                if (intercept) {
+                    for (int j = 0; j < k; ++j)
+                        c.mean[j] += w * work[c.columns[j]].slope->values[i];
+                }
+            }
+#if LDBL_MAX_EXP == DBL_MAX_EXP
+            if (!detail::ieee_finite(static_cast<double>(c.mass)))
+                throw detail::N1Failure("savefe: non-finite level mass");
+#endif
+            if (!(c.mass > 0)) return;
+            if (intercept) c.mean /= c.mass;
+            if (worker.design.rows() < m || worker.design.cols() < k)
+                worker.design.resize(m, k);
+            auto z = worker.design.topLeftCorner(m, k);
+            for (int j = 0; j < k; ++j) {
+                const auto& v = work[c.columns[j]].slope->values;
+                for (int p = 0; p < m; ++p)
+                    z(p,j) = c.root[p] * (v[c.rows[p]] - c.mean[j]);
+            }
+#if LDBL_MAX_EXP == DBL_MAX_EXP
+            for (int j = 0; j < k; ++j)
+                if (!detail::ieee_finite(static_cast<double>(c.mean[j])) ||
+                    !detail::ieee_finite(work[c.columns[j]].swzz[g]))
+                    throw detail::N1Failure("savefe: non-finite level mean or second moment");
+#endif
+            if (k) c.qr.compute(z);
+            // Only a block with an intercept reserves one direction for it.
+            const int capacity = m - (intercept ? 1 : 0);
+            for (int j = 0; j < k;) {
+                if (j == capacity) {
+                    k = j;
+                    c.columns.resize(k);
+                } else {
+                    const long double r = c.qr.matrixQR()(j,j);
+                    const double swzz = work[c.columns[j]].swzz[g];
+#if LDBL_MAX_EXP == DBL_MAX_EXP
+                    if (!detail::ieee_finite(static_cast<double>(r)))
+                        throw detail::N1Failure("savefe: non-finite level QR pivot");
+                    // A large pivot necessarily clears a finite double threshold.
+                    // For tiny pivots, compare in units of 2^-1000 on both sides.
+                    const double pivot = std::abs(static_cast<double>(r));
+                    const bool independent = pivot > 0x1p500 ||
+                        (pivot < 0x1p-500 && swzz < 0x1p-950
+                            ? std::ldexp(pivot, 500) * std::ldexp(pivot, 500) >
+                                1e-12 * std::ldexp(swzz, 1000)
+                            : r*r > 1e-12 * swzz);
+                    if (independent) {
+#else
+                    if (r*r > 1e-12 * swzz) {
+#endif
+                        ++j;
+                        continue;
+                    }
+                    c.columns.erase(c.columns.begin() + j);
+                    --k;
+                    for (int t = j; t < k; ++t) {
+                        c.mean[t] = c.mean[t+1];
+                        z.col(t) = z.col(t+1);
+                    }
+                }
+                // A failed pivot must not project out a later independent
+                // direction. The complete case keeps the original QR intact.
+                if (k) c.qr.compute(z.leftCols(k));
+            }
+            // No scalar update may reintroduce a dropped column.
+            for (auto d : dims) {
+                auto& w = work[d];
+                w.sw[g] = w.swz[g] = w.swzz[g] = 0;
+            }
+            if (intercept && !work[*intercept].slope) work[*intercept].sw[g] = 0;
+        });
+        for (auto& worker : scratch) worker.design.resize(0, 0);
+        active = static_cast<int>(std::count_if(cells.begin(), cells.end(),
+            [](const Cell& c) { return c.mass > 0; }));
+    }
+
+    double apply(std::vector<MixedSavefeDim>& work, const Eigen::VectorXd* weights,
+                 Eigen::VectorXd& residual) {
+        for (auto& worker : scratch) worker.delta = 0;
+        visit_levels([&](int g, Scratch& worker) {
+            const Cell& c = cells[g];
+            if (!(c.mass > 0)) return;
+            const int k = static_cast<int>(c.columns.size());
+            auto& delta = worker.delta;
+            auto& db = worker.db;
+            long double da = 0;
+            if (intercept) {
+                for (int i : c.rows) {
+                    const long double w = weights ? (*weights)[i] : 1.0;
+                    da += w * residual[i];
+                }
+                da /= c.mass;
+#if LDBL_MAX_EXP == DBL_MAX_EXP
+                if (!detail::ieee_finite(static_cast<double>(da)))
+                    throw detail::N1Failure("savefe: non-finite level intercept update");
+#endif
+            }
+            if (k) {
+                const int m = static_cast<int>(c.rows.size());
+                if (worker.rhs.size() < m) worker.rhs.resize(m);
+                auto rhs = worker.rhs.head(m);
+                for (int p = 0; p < rhs.size(); ++p)
+                    rhs[p] = c.root[p] * (residual[c.rows[p]] - da);
+                db = c.qr.solve(rhs);
+            }
+            if (intercept) {
+                work[*intercept].alpha[g] += static_cast<double>(da);
+                delta = std::max(delta, std::abs(static_cast<double>(da)));
+            }
+            for (int j = 0; j < k; ++j) {
+#if LDBL_MAX_EXP == DBL_MAX_EXP
+                if (!detail::ieee_finite(static_cast<double>(db[j])))
+                    throw detail::N1Failure("savefe: non-finite level slope update");
+#endif
+                work[c.columns[j]].beta[g] += static_cast<double>(db[j]);
+                delta = std::max(delta, std::abs(static_cast<double>(db[j])));
+            }
+            for (int i : c.rows) {
+                long double v = da;
+                for (int j = 0; j < k; ++j)
+                    v += db[j] * (work[c.columns[j]].slope->values[i] - c.mean[j]);
+                residual[i] = static_cast<double>(residual[i] - v);
+#if LDBL_MAX_EXP == DBL_MAX_EXP
+                if (!detail::ieee_finite(residual[i]))
+                    throw detail::N1Failure("savefe: non-finite level residual");
+#endif
+            }
+        });
+        double delta = 0;
+        for (const auto& worker : scratch) delta = std::max(delta, worker.delta);
+        return delta;
+    }
+
+    void restore(const std::vector<MixedSavefeDim>& work, const std::vector<std::size_t>& owners,
+                 std::vector<Eigen::VectorXd>& restored) const {
+        if (!intercept) return;
+        // The fit has one level direction. Return each centring adjustment to
+        // its written owner, retaining the centred state for a possible retry.
+        const auto restore_owner = [&](std::size_t owner) {
+            auto& alpha = restored[owner];
+            alpha = work[owner].alpha;
+            for (std::size_t g = 0; g < cells.size(); ++g) {
+                const Cell& c = cells[g];
+                if (!(c.mass > 0)) continue;
+                long double a = alpha[g];
+                for (std::size_t j = 0; j < c.columns.size(); ++j) {
+                    const auto d = c.columns[j];
+                    if (owners[d] == owner) a -= c.mean[j] * work[d].beta[g];
+                }
+                alpha[g] = static_cast<double>(a);
+#if LDBL_MAX_EXP == DBL_MAX_EXP
+                if (!detail::ieee_finite(alpha[g]))
+                    throw detail::N1Failure("savefe: non-finite restored intercept");
+#endif
+            }
+        };
+        if (!work[*intercept].slope) restore_owner(*intercept);
+        for (auto owner : dims) {
+            if (work[owner].slope->include_intercept) restore_owner(owner);
+        }
+    }
+};
+
+template<class Finalise>
 MixedSavefeRecoveryResult recover_mixed_savefe_effects(
     const Eigen::VectorXd& partial,
+    const Eigen::VectorXd& absorbed_residual,
     const std::vector<Eigen::VectorXi>& fes,
     const std::vector<detail::HeterogeneousSlopeTerm>& slopes,
     const Eigen::VectorXd* weights,
-    const HdfeOptions& options) {
+    const HdfeOptions& options,
+    const std::vector<std::vector<int>>& excluded,
+    const detail::AbsorptionResult& absorption,
+    Finalise&& finalise) {
     const int n = static_cast<int>(partial.size());
     if (n == 0) {
         throw std::runtime_error("Partial residual vector must be non-empty");
@@ -9050,22 +11930,17 @@ MixedSavefeRecoveryResult recover_mixed_savefe_effects(
         result.converged = true;
         return result;
     }
+    // Each dimension contributes one column, plus one for each slope
+    // carrying its own intercept. Both the count and slot map use int.
+    const auto extra = std::count_if(slopes.begin(), slopes.end(),
+                                    [](const auto& slope) { return slope.include_intercept; });
+    if (static_cast<std::uint64_t>(dims) + extra > std::numeric_limits<int>::max())
+        throw std::length_error("savefe: too many saved FE columns");
     if (weights && weights->size() != n) {
         throw std::runtime_error("Weights must have the same length as the outcome");
     }
 
     const int scale_exponent = detail::fe_recovery_scale_exponent(partial);
-    if (scale_exponent < 0) {
-        Eigen::VectorXd normalized = partial;
-        detail::scale_fe_recovery_vector(normalized, -scale_exponent);
-        auto recovered = recover_mixed_savefe_effects(normalized, fes, slopes, weights, options);
-        for (auto& value : recovered.contributions)
-            detail::scale_fe_recovery_vector(value, scale_exponent);
-        for (auto& value : recovered.save_effects)
-            detail::scale_fe_recovery_vector(value, scale_exponent);
-        recovered.max_delta = std::ldexp(recovered.max_delta, scale_exponent);
-        return recovered;
-    }
 
     std::vector<const detail::HeterogeneousSlopeTerm*> slope_by_dim(dims, nullptr);
     for (const auto& slope : slopes) {
@@ -9124,8 +11999,68 @@ MixedSavefeRecoveryResult recover_mixed_savefe_effects(
     const double fe_tol = options.fe_tolerance > 0.0 ? options.fe_tolerance : options.tol;
     const int max_iter = std::max(1, options.max_iter);
     Eigen::VectorXd residual = partial;
-    double last_max_delta = 0.0;
-    bool converged = false;
+    if (scale_exponent < 0) detail::scale_fe_recovery_vector(residual, -scale_exponent);
+    result.converged = false;
+
+    std::vector<SharedSavefeBlock> blocks;
+    std::vector<int> block_of;
+    std::vector<std::size_t> owners;
+    if (!excluded.empty()) {
+        block_of.assign(dims, -1);
+        owners.resize(dims);
+        auto same_ids = [&](std::size_t a, std::size_t b) {
+            if (absorption.fe_group_ids.size() == dims && absorption.fe_means.size() == dims) {
+                return absorption.fe_means[a].size() == absorption.fe_means[b].size() &&
+                       absorption.fe_group_ids[a] == absorption.fe_group_ids[b];
+            }
+            // Some backends return no CPU indexers.
+            return (fes[a].array() == fes[b].array()).all();
+        };
+        for (std::size_t d1 = 0; d1 < dims; ++d1) {
+            if (!slope_by_dim[d1] || block_of[d1] >= 0) continue;
+            SharedSavefeBlock b;
+            for (std::size_t d = d1; d < dims; ++d) {
+                if (!slope_by_dim[d] || block_of[d] >= 0 || (d != d1 && !same_ids(d1, d))) continue;
+                b.dims.push_back(d);
+                if (!b.intercept && slope_by_dim[d]->include_intercept) b.intercept = d;
+            }
+            // absorb(g g#c.x): the plain effect holds the level that the slopes do not bring.
+            for (std::size_t d = 0; d < dims && !b.intercept; ++d) {
+                if (!slope_by_dim[d] && block_of[d] < 0 && same_ids(d1, d)) b.intercept = d;
+            }
+            const bool plain_owner = b.intercept && !slope_by_dim[*b.intercept];
+            for (auto d : b.dims) {
+                const auto* s = slope_by_dim[d];
+                if (s->include_intercept) {
+                    owners[d] = d;
+                } else if (s->shares_intercept && s->intercept_fe_index >= 0) {
+                    const auto owner = static_cast<std::size_t>(s->intercept_fe_index);
+                    if (owner >= d || !slope_by_dim[owner] || !slope_by_dim[owner]->include_intercept ||
+                        !same_ids(owner, d))
+                        throw std::runtime_error("savefe: inconsistent shared intercept");
+                    owners[d] = owner;
+                } else if (b.intercept) {
+                    owners[d] = *b.intercept;
+                }
+            }
+            if (b.dims.size() < 2 && !plain_owner) continue;
+            b.prepare(work, weights, excluded, absorption.savefe_skipped_rows, options);
+            if (!b.active) continue;
+            for (auto d : b.dims) block_of[d] = static_cast<int>(blocks.size());
+            if (plain_owner) block_of[*b.intercept] = static_cast<int>(blocks.size());
+            // Use the same position in both directions as the fused CPU sweep.
+            b.first = *std::find_if(order.begin(), order.end(), [&](auto d) {
+                return block_of[d] == static_cast<int>(blocks.size());
+            });
+            blocks.push_back(std::move(b));
+        }
+    }
+
+    // Beside effects that nearly share their constant, the blocks can need more iterations than maxiter(). They go on from
+    // where they are for as many again, with the same slopes and the same rule, so that what is saved does not depend on
+    // the limit.
+    result.limit = blocks.empty() ? max_iter
+        : static_cast<int>(std::min<std::int64_t>(2 * std::int64_t{max_iter}, std::numeric_limits<int>::max()));
 
     auto run_dim = [&](std::size_t dim) -> double {
         MixedSavefeDim& wdim = work[dim];
@@ -9210,57 +12145,109 @@ MixedSavefeRecoveryResult recover_mixed_savefe_effects(
         return max_delta;
     };
 
-    {
-        SavefeTimer timer("savefe_mixed_recover_loop");
-        for (int iter = 0; iter < max_iter; ++iter) {
-            double max_delta = 0.0;
-            for (const std::size_t dim : order) {
-                max_delta = std::max(max_delta, run_dim(dim));
-            }
-            if (use_symmetric) {
-                for (std::size_t pos = order.size(); pos-- > 0;) {
-                    max_delta = std::max(max_delta, run_dim(order[pos]));
-                }
-            }
-            last_max_delta = max_delta;
-            if (fe_tol <= 0.0 || max_delta <= fe_tol) {
-                result.iterations = iter + 1;
-                converged = true;
-                break;
+    auto slope_step = [&](std::size_t d) {
+        if (block_of.empty() || block_of[d] < 0) return run_dim(d);
+        auto& b = blocks[block_of[d]];
+        const double change = d == b.first ? b.apply(work, weights, residual) : 0.0;
+        if (b.active == work[d].indexer.num_groups) return change;
+        return std::max(change, run_dim(d));
+    };
+
+    // absorb(g#c.x h): the step of a slope without the effect of its own identifier, beside another effect, takes the
+    // constant as well, as in the absorption (constant_left, fe_absorption.cpp). What it takes goes to the level of the
+    // other effect, less the part that the slopes had of it.
+    struct ConstantStep {
+        std::vector<std::size_t> dims;
+        std::vector<Eigen::VectorXd> slopes;  // of the constant on the slope variables
+        Eigen::VectorXd left;                 // what they leave of it
+        double left_sq = 0.0;
+        std::size_t level = 0;
+    };
+    const auto weighted_product = [&](const Eigen::VectorXd& a, const Eigen::VectorXd& b) {
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) sum += (weights ? (*weights)(i) : 1.0) * a(i) * b(i);
+        return sum;
+    };
+    std::vector<std::optional<ConstantStep>> constant_step(dims);
+    for (const std::size_t d : order) {
+        if (!slope_by_dim[d] || slope_by_dim[d]->include_intercept) continue;
+        ConstantStep taken;
+        taken.dims.assign(1, d);
+        if (!block_of.empty() && block_of[d] >= 0) {
+            const auto& b = blocks[block_of[d]];
+            if (b.intercept || d != b.first || b.active != work[d].indexer.num_groups) continue;
+            taken.dims.assign(b.dims.begin(), b.dims.end());
+        }
+        bool own_effect = false;
+        std::optional<std::size_t> level;
+        for (std::size_t other = 0; other < dims && !own_effect; ++other) {
+            const auto* slope = slope_by_dim[other];
+            if (slope && !slope->include_intercept) continue;
+            own_effect = (fes[other].array() == fes[d].array()).all();
+            if (!level && !slope) level = other;
+        }
+        if (own_effect || !level) continue;
+        taken.level = *level;
+        const Eigen::VectorXd kept = residual;
+        residual.setOnes();
+        slope_step(d);
+        slope_step(d);  // removes the rounding of the first
+        taken.left = residual;
+        residual = kept;
+        for (const std::size_t dim : taken.dims) {
+            taken.slopes.push_back(work[dim].beta);
+            work[dim].beta.setZero();
+        }
+        taken.left_sq = weighted_product(taken.left, taken.left);
+        constexpr double kRounding = 64.0 * std::numeric_limits<double>::epsilon();
+        const double constant_sq = weights ? weights->sum() : static_cast<double>(n);
+        if (taken.left_sq < 0.5 * constant_sq && taken.left_sq > kRounding * kRounding * constant_sq)
+            constant_step[d] = std::move(taken);
+    }
+    auto step = [&](std::size_t d) {
+        double change = slope_step(d);
+        if (constant_step[d]) {
+            const ConstantStep& taken = *constant_step[d];
+            const double constant = weighted_product(residual, taken.left) / taken.left_sq;
+            residual.noalias() -= constant * taken.left;
+            work[taken.level].alpha.array() += constant;
+            change = std::max(change, std::abs(constant));
+            for (std::size_t j = 0; j < taken.dims.size(); ++j) {
+                work[taken.dims[j]].beta.noalias() -= constant * taken.slopes[j];
+                change = std::max(change, std::abs(constant) * taken.slopes[j].cwiseAbs().maxCoeff());
             }
         }
-    }
+        return change;
+    };
 
-    if (!converged) {
-        result.iterations = max_iter;
-    }
-    result.max_delta = last_max_delta;
-    result.converged = converged;
-
-    {
+    std::vector<Eigen::VectorXd> restored(dims);
+    auto expand = [&] {
         SavefeTimer timer("savefe_mixed_recover_expand");
+        for (const auto& b : blocks) b.restore(work, owners, restored);
+        std::size_t slot = 0;
         for (std::size_t dim = 0; dim < dims; ++dim) {
-            MixedSavefeDim& wdim = work[dim];
-            result.contributions[dim] = Eigen::VectorXd::Zero(n);
+            const MixedSavefeDim& wdim = work[dim];
+            const auto& alpha = restored[dim].size() ? restored[dim] : wdim.alpha;
+            result.contributions[dim].resize(n);
             const bool has_slope = wdim.slope != nullptr;
             const bool has_intercept = !has_slope || wdim.slope->include_intercept;
             int alpha_slot = -1;
             int beta_slot = -1;
             if (has_intercept) {
-                alpha_slot = static_cast<int>(result.save_effects.size());
+                alpha_slot = static_cast<int>(slot++);
                 result.save_alpha_slot_by_dim[dim] = alpha_slot;
-                result.save_effects.emplace_back(Eigen::VectorXd::Zero(n));
+                if (slot > result.save_effects.size()) result.save_effects.emplace_back(n);
             }
             if (has_slope) {
-                beta_slot = static_cast<int>(result.save_effects.size());
-                result.save_effects.emplace_back(Eigen::VectorXd::Zero(n));
+                beta_slot = static_cast<int>(slot++);
+                if (slot > result.save_effects.size()) result.save_effects.emplace_back(n);
             }
 
             for (int i = 0; i < n; ++i) {
                 const int g = wdim.indexer.group_ids[static_cast<std::size_t>(i)];
                 double contribution = 0.0;
                 if (has_intercept) {
-                    const double a = wdim.alpha(g);
+                    const double a = alpha(g);
                     contribution += a;
                     result.save_effects[static_cast<std::size_t>(alpha_slot)](i) = a;
                 }
@@ -9272,7 +12259,58 @@ MixedSavefeRecoveryResult recover_mixed_savefe_effects(
                 result.contributions[dim](i) = contribution;
             }
         }
+        if (scale_exponent < 0) {
+            for (auto& value : result.contributions)
+                detail::scale_fe_recovery_vector(value, scale_exponent);
+            for (auto& value : result.save_effects)
+                detail::scale_fe_recovery_vector(value, scale_exponent);
+        }
+    };
+
+    {
+        SavefeTimer timer("savefe_mixed_recover_loop");
+        bool targeted = false;
+        for (int iter = 0; iter < result.limit; ++iter) {
+            double max_delta = 0.0;
+            for (const std::size_t dim : order) {
+                max_delta = std::max(max_delta, step(dim));
+            }
+            if (use_symmetric) {
+                for (std::size_t pos = order.size(); pos-- > 0;) {
+                    max_delta = std::max(max_delta, step(order[pos]));
+                }
+            }
+            result.iterations = iter + 1;
+            result.max_delta = max_delta;
+            if (fe_tol <= 0.0 || max_delta <= fe_tol) {
+                expand();
+                try {
+                    finalise(result);
+                } catch (const detail::N1Failure& failure) {
+                    if (result.iterations == result.limit)
+                        throw detail::N1Failure(std::string(failure.what()) +
+                            ". Tighten tolerance() too or relax fetolerance().");
+                    // The absorbed residual need not be exactly orthogonal to
+                    // every FE. Continue on the outstanding part of the actual
+                    // projection, retaining the current coefficients and QR.
+                    if (!targeted) {
+                        if (scale_exponent < 0) {
+                            Eigen::VectorXd scaled = absorbed_residual;
+                            detail::scale_fe_recovery_vector(scaled, -scale_exponent);
+                            residual -= scaled;
+                        } else {
+                            residual -= absorbed_residual;
+                        }
+                        targeted = true;
+                    }
+                    continue;
+                }
+                result.converged = true;
+                break;
+            }
+        }
     }
+    if (scale_exponent < 0) result.max_delta = std::ldexp(result.max_delta, scale_exponent);
 
     if (savefe_profile_enabled()) {
         std::ostringstream oss;
@@ -9306,6 +12344,18 @@ void center_mixed_savefe_effects(std::vector<Eigen::VectorXd>& contributions,
         contributions[dim].array() -= mean;
         save_effects[static_cast<std::size_t>(slot)].array() -= mean;
         if (!fit_intercept) removed_mean+=mean;
+    }
+    if (fit_intercept && anchor_dim>=0) {
+        // A term with slopes only has no intercept to centre, and its mean belongs to the effect that has one: the
+        // effects then have mean zero, and the constant is that of the fit without saved effects.
+        double slope_mean=0.0;
+        for (std::size_t dim = 0; dim < dims; ++dim) {
+            const int slot = save_alpha_slot_by_dim[dim];
+            if (slot < 0 || slot >= static_cast<int>(save_effects.size()))
+                slope_mean+=weighted_mean(contributions[dim], weights);
+        }
+        contributions[anchor_dim].array()-=slope_mean;
+        save_effects[save_alpha_slot_by_dim[anchor_dim]].array()-=slope_mean;
     }
     if (!fit_intercept && anchor_dim>=0) {
         // The intercept-bearing FE supplies the level when beta has no constant.
@@ -9442,6 +12492,7 @@ struct SlopeRankTermPlan {
 };
 
 struct SlopeRankPlan {
+    std::vector<std::vector<int>> savefe_excluded;  // by FE dimension, first-appearance ids
     std::vector<SlopeRankTermPlan> terms;  // one per slope term, in the caller's order
     // The effective slope terms, when a value changed; else the caller's terms are used as they are.
     std::optional<std::vector<detail::HeterogeneousSlopeTerm>> effective;
@@ -9454,6 +12505,8 @@ struct SlopeRankTermTally {
     double sums_ms = 0.0;
     double decision_ms = 0.0;
     std::size_t candidates = 0, eliminated = 0, zeroed = 0, shifted = 0;
+    std::vector<int>* excluded = nullptr;
+    bool nearly_constant = false;  // an eliminated group is not constant
 };
 
 // One slope term with its intercept, on its own effect's indexer (the effective values, and the omission values,
@@ -9486,7 +12539,7 @@ XHDFE_SLOPE_RANK_EXACT_FP void plan_slope_term(const FeIndexerLite& idx, const E
     // 2. Candidates: sw > 0 and sw szz - sz^2 <= 4 T(n_g) sw szz. The other groups keep their slope, untouched.
     std::vector<int> slot(groups, -1);
     std::vector<std::size_t> candidates;
-    int rank = 0;
+    std::int64_t rank = 0;
     for (std::size_t g = 0; g < groups; ++g) {
         if (!(sw[g] > 0.0)) {
             continue;
@@ -9546,8 +12599,10 @@ XHDFE_SLOPE_RANK_EXACT_FP void plan_slope_term(const FeIndexerLite& idx, const E
             const long double css = a2[k] - a1[k] * a1[k] / a0[k];
             if (!(css > threshold * aq[k])) {
                 rank += 1;
+                if (tally.excluded) tally.excluded->push_back(static_cast<int>(g));
                 ++tally.eliminated;
                 const bool constant = varies[k] == 0;
+                tally.nearly_constant = tally.nearly_constant || !constant;
                 if (!(constant && (rows[g] < 256 || first[k] == 0.0))) {
                     action[k] = kZero;
                     ++tally.zeroed;
@@ -9593,25 +12648,31 @@ XHDFE_SLOPE_RANK_EXACT_FP void plan_slope_term(const FeIndexerLite& idx, const E
             }
         }
     }
-    plan.rank = rank;
+    if (rank > std::numeric_limits<int>::max())
+        throw std::length_error("heterogeneous slope rank exceeds the count range");
+    plan.rank = static_cast<int>(rank);
     tally.decision_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - decision_t0).count();
 }
 
 // Every slope term with its intercept, once per fit, before any reader of the slope values; on the fit's team,
-// observer and thread request, as the degrees of freedom built the same indexer until 2.40.0.
+// observer and thread request, as the degrees of freedom built the same indexer until 2.40.0. A term that shares the
+// intercept of another one (fe##c.(x z)) takes the same decision for its degrees of freedom only: its values are left
+// as they are.
 SlopeRankPlan plan_slope_ranks(const std::vector<Eigen::VectorXi>& fes,
                                const std::vector<detail::HeterogeneousSlopeTerm>& slopes,
                                const Eigen::VectorXd* weights, int threads, bool explicit_threads,
-                               detail::ParallelWorkObserver* observer, bool audit) {
+                               detail::ParallelWorkObserver* observer, bool audit, bool savefe = false) {
     SlopeRankPlan plan;
+    if (savefe && !slopes.empty())
+        plan.savefe_excluded.resize(fes.size());
     plan.terms.resize(slopes.size());
     std::vector<Eigen::VectorXd> effective(slopes.size()), omission(slopes.size());
     bool changed = false;
     bool zeroed = false;
     for (std::size_t t = 0; t < slopes.size(); ++t) {
         const auto& slope = slopes[t];
-        if (!slope.include_intercept) {
+        if (!slope.include_intercept && !slope.shares_intercept) {
             continue;
         }
         if (slope.fe_index < 0 || slope.fe_index >= static_cast<int>(fes.size())) {
@@ -9626,7 +12687,15 @@ SlopeRankPlan plan_slope_ranks(const std::vector<Eigen::VectorXi>& fes,
         }
         const FeIndexerLite idx = build_slope_rank_indexer(fe, threads, explicit_threads, observer);
         SlopeRankTermTally tally;
+        if (!plan.savefe_excluded.empty()) tally.excluded = &plan.savefe_excluded[slope.fe_index];
         plan_slope_term(idx, slope.values, weights, audit, plan.terms[t], effective[t], omission[t], tally);
+        if (!slope.include_intercept) {
+            const int rank = plan.terms[t].rank;
+            plan.terms[t] = SlopeRankTermPlan{};
+            plan.terms[t].rank = rank;
+            effective[t].resize(0);
+            omission[t].resize(0);
+        }
         changed = changed || effective[t].size() > 0;
         zeroed = zeroed || omission[t].size() > 0;
         if (cpu_profile_enabled()) {
@@ -9645,6 +12714,8 @@ SlopeRankPlan plan_slope_ranks(const std::vector<Eigen::VectorXi>& fes,
                 detail::HeterogeneousSlopeTerm term;
                 term.fe_index = slopes[t].fe_index;
                 term.include_intercept = slopes[t].include_intercept;
+                term.shares_intercept = slopes[t].shares_intercept;
+                term.intercept_fe_index = slopes[t].intercept_fe_index;
                 term.values = std::move(values[t]);
                 terms.push_back(std::move(term));
             } else {
@@ -9660,6 +12731,25 @@ SlopeRankPlan plan_slope_ranks(const std::vector<Eigen::VectorXi>& fes,
         plan.omission.emplace(assemble(omission));
     }
     return plan;
+}
+
+// Whether a slope whose values plan_slope_ranks() leaves as they are (fe#c.z beside fe##c.x, or fe##c.(x z)) is nearly
+// constant in some group. The sweeps leave that direction, which its threshold eliminates, mostly unabsorbed; the network
+// absorbs it.
+bool nearly_constant_slope(const std::vector<Eigen::VectorXi>& fes, const std::vector<detail::HeterogeneousSlopeTerm>& slopes,
+                           const Eigen::VectorXd* weights, int threads, bool explicit_threads,
+                           detail::ParallelWorkObserver* observer) {
+    for (const auto& slope : slopes) {
+        if (slope.include_intercept) continue;
+        SlopeRankTermPlan plan;
+        SlopeRankTermTally tally;
+        Eigen::VectorXd effective, omission;
+        plan_slope_term(build_slope_rank_indexer(fes[static_cast<std::size_t>(slope.fe_index)], threads, explicit_threads,
+                                                 observer),
+                        slope.values, weights, false, plan, effective, omission, tally);
+        if (tally.nearly_constant) return true;
+    }
+    return false;
 }
 
 // savefe: the recovery saw z - m_g in a shifted group, so its intercept is that of the centred slope; return it to
@@ -9717,19 +12807,22 @@ void apply_heterogeneous_slope_dof(
         const int base_num_coefs = dof.num_coefs[static_cast<std::size_t>(d)];
         int slope_num_coefs = base_levels;
         if (adjust_continuous) {
-            // C1: a slope with its intercept reads the fit's one decision (plan_slope_ranks()).
+            // C1: a slope with its intercept, its own or a shared one, reads the fit's one decision
+            // (plan_slope_ranks()).
             const bool planned = plan && t < plan->terms.size() && plan->terms[t].rank >= 0;
             const int rank = planned ? plan->terms[t].rank
                                      : heterogeneous_slope_rank(
                                            fes[static_cast<std::size_t>(d)], slope, weights, threads,
                                            explicit_threads, observer);
-            slope_num_coefs = slope.include_intercept
+            slope_num_coefs = slope.include_intercept || (planned && slope.shares_intercept)
                                    ? std::max(0, rank - base_levels)
                                    : rank;
             slope_num_coefs = std::min(base_levels, slope_num_coefs);
         }
         const int slope_redundant = std::max(0, base_levels - slope_num_coefs);
         if (slope.include_intercept) {
+            if (base_levels > std::numeric_limits<int>::max() / 2)
+                throw std::length_error("heterogeneous slope levels exceed the count range");
             dof.levels[static_cast<std::size_t>(d)] = 2 * base_levels;
             dof.redundant[static_cast<std::size_t>(d)] =
                 base_redundant + slope_redundant;
@@ -9987,7 +13080,35 @@ std::vector<uint8_t> compute_rank_collinearity_mask_from_gram(
     double rank_collinear_tol,
     const std::vector<int>& collinear_priority,
     bool* decisions_separated,
-    const Eigen::VectorXd* uncentered_diagonal);
+    const Eigen::VectorXd* uncentered_diagonal,
+    std::vector<uint8_t>* centring_lost = nullptr);
+
+// Whether the rounding of the centring misled the FP64 screening. It may have omitted a column that
+// varies, its centred diagonal not being positive, or kept a constant, whose centred diagonal is then
+// the rounding of two sums over the sample: at most N eps, well below 2^-20, of the uncentred one.
+// Only the wide decision, on translated values, places both. The values themselves tell a constant,
+// over the rows that weigh. Without `centring_lost` only the constants are looked for.
+bool centring_misled_screening(const Eigen::Ref<const Eigen::MatrixXd>& X, const std::vector<int>& columns,
+                               const Eigen::VectorXd* weights, const std::vector<uint8_t>& omitted,
+                               const std::vector<uint8_t>& centring_lost,
+                               const Eigen::Ref<const Eigen::MatrixXd>& gram,
+                               const Eigen::VectorXd& uncentered_diagonal) {
+    const auto weighs = [weights](Eigen::Index i) { return !weights || (*weights)[i] > 0.0; };
+    Eigen::Index first = 0;
+    while (first < X.rows() && !weighs(first)) ++first;
+    for (std::size_t pos = 0; pos < omitted.size(); ++pos) {
+        const Eigen::Index j = static_cast<Eigen::Index>(pos);
+        const bool out = omitted[pos] != 0;
+        if (out ? centring_lost.empty() || !centring_lost[pos]
+                : gram(j, j) > 0x1p-20 * uncentered_diagonal[j]) continue;
+        const auto column = X.col(columns[pos]);
+        bool varies = false;
+        for (Eigen::Index i = first + 1; i < X.rows() && !varies; ++i)
+            varies = column[i] != column[first] && weighs(i);
+        if (varies == out) return true;
+    }
+    return false;
+}
 
 std::vector<uint8_t> precise_rank_mask_with_anchor(
     const Eigen::Ref<const Eigen::MatrixXd>& X,
@@ -10029,7 +13150,16 @@ std::vector<uint8_t> compute_rank_collinearity_mask(
     int anchor_col = -1,
     const Eigen::VectorXd* gram_y = nullptr,
     Eigen::MatrixXd* gram_xtx = nullptr,
-    Eigen::VectorXd* gram_xty = nullptr) {
+    Eigen::VectorXd* gram_xty = nullptr
+#ifdef XHDFE_TIER_FUSED_GRAM
+    , detail::TierGram* absorbed_gram = nullptr
+#endif
+#if HDFE_LOCAL_CLUSTER_SCORES_ENABLED
+    , detail::SmallClusterPlan* small_cluster = nullptr
+#endif
+    , BesideStats* beside = nullptr, detail::ExtendedGramTeam* reuse = nullptr
+    , bool* centring_lost = nullptr
+    ) {
     std::vector<uint8_t> result(static_cast<std::size_t>(std::max(0,slope_cols)),0);
     if(kept_slope_cols.empty() || slope_cols<=0) return result;
 
@@ -10057,13 +13187,32 @@ std::vector<uint8_t> compute_rank_collinearity_mask(
         detail::optimisation::accept(detail::optimisation::Feature::Collinearity, p);
     }
     // Above eight columns (at most kLocalGramMax) the same per-element expressions as I1a, in local tables, in
-    // place of the dynamic matrices written inside the loop (the same gate as I1a). The run's X'y, for the OLS
-    // that reuses this pass's normal equations, is formed only there, and only when asked for.
+    // place of the dynamic matrices written inside the loop (the same gate as I1a). The run's X'y is
+    // formed only when the OLS requests the normal equations.
     const bool local_gram = !fixed_gram && p <= kLocalGramMax && detail::ols_comparable_scope_active() &&
                             collinearity_fixed_enabled();
-    const bool want_xty = local_gram && gram_y != nullptr && gram_xtx != nullptr && gram_xty != nullptr &&
-                          gram_y->size() == n;
+    const bool moments_requested = gram_y && gram_xtx && gram_xty && gram_y->size() == n;
+#if HDFE_MOMENT_KERNELS
+    const bool kernels = (fixed_gram || local_gram) && p <= detail::moments::kColumns && !anchored &&
+                         detail::fused_passes_enabled();
+#else
+    constexpr bool kernels = false;
+#endif
+    const bool fixed_xty = kExtendedGramReuseSupported && reuse && fixed_gram && !weights && !has_intercept && !anchored;
+    bool want_xty = (local_gram || kernels || fixed_xty) && moments_requested;
     const int chunks = deterministic_moment_chunk_count(n);
+#if HDFE_LOCAL_CLUSTER_SCORES_ENABLED
+    bool small_want_xty = fixed_gram && p == 2 && moments_requested && !weights && !has_intercept && !anchored &&
+        small_cluster && small_cluster->rows == n && small_cluster->chunks == chunks && small_cluster->threads == use_threads;
+    want_xty = want_xty || small_want_xty;
+#endif
+#ifdef XHDFE_TIER_FUSED_GRAM
+    const bool fused = want_xty && p == detail::kTierGramSlopes && !weights && !has_intercept && !anchored &&
+        std::equal(kept_slope_cols.begin(), kept_slope_cols.end(), detail::kTierGramOrder.begin()) &&
+        absorbed_gram && absorbed_gram->take(static_cast<int>(n), chunks, gram_y->data(), transformed_X.data());
+    const char* gram_audit = fused ? std::getenv("XHDFE_TIER_GRAM_AUDIT") : nullptr;
+    const bool compare_fused = gram_audit && std::strcmp(gram_audit, "1") == 0;
+#endif
     std::vector<Eigen::VectorXd> sum_x_tls(
         static_cast<std::size_t>(chunks), Eigen::VectorXd::Zero(p));
     std::vector<Eigen::MatrixXd> sum_xx_tls(
@@ -10071,8 +13220,72 @@ std::vector<uint8_t> compute_rank_collinearity_mask(
     std::vector<double> sum_w_tls(static_cast<std::size_t>(chunks), 0.0);
     std::vector<Eigen::VectorXd> sum_xy_tls;
     if (want_xty) {
+#if HDFE_LOCAL_CLUSTER_SCORES_ENABLED
+        if (small_want_xty) {
+            try {
+                sum_xy_tls.assign(static_cast<std::size_t>(chunks), Eigen::VectorXd::Zero(p));
+            } catch (const std::bad_alloc&) {
+                small_want_xty = want_xty = false;
+            }
+        } else
+#endif
         sum_xy_tls.assign(static_cast<std::size_t>(chunks), Eigen::VectorXd::Zero(p));
     }
+#if HDFE_LOCAL_CLUSTER_SCORES_ENABLED
+    bool small_completed = false;
+    if (small_want_xty) {
+        std::atomic<bool> controls{true}, ordered{true};
+        if (observer) observer->begin_region(use_threads);
+#pragma omp parallel num_threads(use_threads)
+        {
+            const int slot = omp_get_thread_num();
+            const auto fp = detail::small_cluster_fp();
+            if (omp_get_num_threads() != use_threads || !fp.eligible() || fp.mxcsr != small_cluster->caller.mxcsr)
+                controls.store(false, std::memory_order_relaxed);
+            small_cluster->fp[slot] = fp;
+#pragma omp barrier
+            if (controls.load(std::memory_order_relaxed)) {
+#pragma omp for schedule(static, 1)
+                for (int chunk = 0; chunk < chunks; ++chunk) {
+                    if (observer) observer->observe_work();
+                    const int begin = static_cast<int>(deterministic_moment_chunk_begin(n, chunk, chunks));
+                    const int end = static_cast<int>(deterministic_moment_chunk_end(n, chunk, chunks));
+                    if (!small_cluster->scan(chunk, begin, end)) ordered.store(false, std::memory_order_relaxed);
+                    const auto part = detail::small_gram_part(gram_y->data(), col_ptrs[0], col_ptrs[1], begin, end);
+                    sum_x_tls[chunk](0) = part.sx[0]; sum_x_tls[chunk](1) = part.sx[1];
+                    sum_xy_tls[chunk](0) = part.xy[0]; sum_xy_tls[chunk](1) = part.xy[1];
+                    sum_xx_tls[chunk](0, 0) = part.xx[0];
+                    sum_xx_tls[chunk](1, 0) = part.xx[1];
+                    sum_xx_tls[chunk](1, 1) = part.xx[2];
+                }
+            }
+        }
+        if (observer) observer->end_region();
+        small_completed = controls.load(std::memory_order_relaxed);
+        small_cluster->moments_ready = small_completed;
+        if (small_completed) {
+            small_cluster->response = gram_y->data();
+            small_cluster->design = transformed_X.data();
+            if (ordered.load(std::memory_order_relaxed))
+                small_cluster->finish(gram_y->data(), transformed_X.data());
+        }
+        if (!small_completed) want_xty = false;
+        if (cpu_profile_enabled())
+            std::cerr << "cpu_profile label=small_cluster_gram used=" << small_completed
+                      << " reason=" << (small_completed ? "none" : "fp_team")
+                      << " rows=" << n << " chunks=" << chunks << " groups=" << small_cluster->groups
+                      << " score_plan=" << small_cluster->ready << '\n';
+    }
+    if (!small_completed) {
+#endif
+#ifdef XHDFE_TIER_FUSED_GRAM
+    if (!fused || compare_fused) {
+#endif
+#ifdef HDFE_FIT_STATS_BESIDE
+    run_moment_blocks(chunks, use_threads, observer, beside, reuse, &want_xty, "rank", [&](int chunk) {
+    do {
+#else
+    (void)beside;
     if (observer) {
         observer->begin_region(use_threads);
     }
@@ -10080,6 +13293,7 @@ std::vector<uint8_t> compute_rank_collinearity_mask(
 #pragma omp parallel for schedule(static, 1) num_threads(use_threads)
 #endif
     for (int chunk = 0; chunk < chunks; ++chunk) {
+#endif
         if (observer) {
             observer->observe_work();
         }
@@ -10088,10 +13302,30 @@ std::vector<uint8_t> compute_rank_collinearity_mask(
         double sum_w_local = 0.0;
         const Eigen::Index begin = deterministic_moment_chunk_begin(n, chunk, chunks);
         const Eigen::Index end = deterministic_moment_chunk_end(n, chunk, chunks);
+#if HDFE_MOMENT_KERNELS
+        if (kernels) {
+            detail::moments::Sums part;
+            detail::moments::add_columns(col_ptrs.data(), want_xty ? gram_y->data() : nullptr, p, begin, end, part,
+                                         weights ? weights->data() : nullptr);
+            sum_w_tls[static_cast<std::size_t>(chunk)] = part.w;
+            for (int j = 0; j < p; ++j) {
+                sum_x_local(j) = part.x[j];
+                if (want_xty) {
+                    sum_xy_tls[static_cast<std::size_t>(chunk)](j) = part.xy[j];
+                }
+                for (int k = 0; k <= j; ++k) {
+                    sum_xx_local(j, k) = part.xx[j][k];
+                }
+            }
+            continue;
+        }
+#endif
         if (fixed_gram) {
             // I1a: the same per-element expressions in local arrays (at most 8 columns).
             double sx[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
             double sxx[36] = {};
+            double sxy[8] = {};
+            const double* const yv = fixed_xty && want_xty ? gram_y->data() : nullptr;
             for (Eigen::Index i = begin; i < end; ++i) {
                 const double w = weights ? weights->data()[i] : 1.0;
                 const double anchor = anchored ? transformed_X(i, anchor_col) : 1.0;
@@ -10102,6 +13336,12 @@ std::vector<uint8_t> compute_rank_collinearity_mask(
                 for (int j = 0; j < p; ++j) {
                     xv[j] = col_ptrs[static_cast<std::size_t>(j)][i];
                     sx[j] += w * xv[j] * anchor;
+                }
+                if (yv) {
+                    const double yi = yv[i];
+                    for (int j = 0; j < p; ++j) {
+                        sxy[j] += w * xv[j] * yi;
+                    }
                 }
                 for (int j = 0; j < p; ++j) {
                     double* row = sxx + j * (j + 1) / 2;
@@ -10114,6 +13354,12 @@ std::vector<uint8_t> compute_rank_collinearity_mask(
                 sum_x_local(j) = sx[j];
                 for (int k = 0; k <= j; ++k) {
                     sum_xx_local(j, k) = sxx[j * (j + 1) / 2 + k];
+                }
+            }
+            if (yv) {
+                Eigen::VectorXd& sum_xy_local = sum_xy_tls[static_cast<std::size_t>(chunk)];
+                for (int j = 0; j < p; ++j) {
+                    sum_xy_local(j) = sxy[j];
                 }
             }
             sum_w_tls[static_cast<std::size_t>(chunk)] = sum_w_local;
@@ -10184,10 +13430,50 @@ std::vector<uint8_t> compute_rank_collinearity_mask(
             }
         }
         sum_w_tls[static_cast<std::size_t>(chunk)] = sum_w_local;
+#ifdef HDFE_FIT_STATS_BESIDE
+    } while (false);
+    });
+#else
     }
     if (observer) {
         observer->end_region();
     }
+#endif
+#ifdef XHDFE_TIER_FUSED_GRAM
+    }
+#endif
+#if HDFE_LOCAL_CLUSTER_SCORES_ENABLED
+    }
+#endif
+#ifdef XHDFE_TIER_FUSED_GRAM
+    if (fused) {
+        int mismatches = 0;
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            const auto& part = (*absorbed_gram->parts)[chunk];
+            auto& x = sum_x_tls[chunk];
+            auto& xx = sum_xx_tls[chunk];
+            auto& xy = sum_xy_tls[chunk];
+            for (int j = 0; j < p; ++j) {
+                if (compare_fused) {
+                    mismatches += !detail::tier_gram_same_word(x(j), part.x[j]);
+                    mismatches += !detail::tier_gram_same_word(xy(j), part.xy[j]);
+                }
+                x(j) = part.x[j];
+                xy(j) = part.xy[j];
+                for (int k = 0; k <= j; ++k) {
+                    const double value = part.xx[j * (j + 1) / 2 + k];
+                    if (compare_fused) mismatches += !detail::tier_gram_same_word(xx(j, k), value);
+                    xx(j, k) = value;
+                }
+            }
+        }
+        if (cpu_profile_enabled() || compare_fused)
+            std::cerr << "cpu_profile label=tier_gram rank=1 groups=" << absorbed_gram->groups << " chunks=" << chunks
+                      << " bytes=" << detail::TierGram::bytes << " words=" << (compare_fused ? chunks * (2 * p + p * (p + 1) / 2) : 0)
+                      << " mismatches=" << mismatches << '\n';
+        if (mismatches) throw std::runtime_error("Fused Gram products differ from the original rank pass");
+    }
+#endif
     Eigen::VectorXd sum_x = Eigen::VectorXd::Zero(p);
     Eigen::MatrixXd sum_xx = Eigen::MatrixXd::Zero(p, p);
     double sum_w = 0.0;
@@ -10219,6 +13505,18 @@ std::vector<uint8_t> compute_rank_collinearity_mask(
                 xtx(j, k) = xtx(k, j);
             }
         }
+#ifdef XHDFE_TIER_FUSED_GRAM
+        if (compare_fused) {
+            std::ostringstream aggregate;
+            aggregate << std::setprecision(17);
+            for (int j = 0; j < p; ++j) {
+                aggregate << "tier_gram aggregate=xy j=" << j + 1 << " value=" << xty(j) << '\n';
+                for (int k = 0; k < p; ++k)
+                    aggregate << "tier_gram aggregate=xx j=" << j + 1 << " k=" << k + 1 << " value=" << xtx(j, k) << '\n';
+            }
+            std::cerr << aggregate.str();
+        }
+#endif
         *gram_xtx = std::move(xtx);
         *gram_xty = std::move(xty);
     }
@@ -10246,19 +13544,28 @@ std::vector<uint8_t> compute_rank_collinearity_mask(
     }
 
     bool separated = true;
+    std::vector<uint8_t> lost;
     const Eigen::VectorXd uncentered_diagonal = sum_xx.diagonal();
     std::vector<uint8_t> selected = compute_rank_collinearity_mask_from_gram(
         gram, kept_slope_cols, rank_collinear_tol, collinear_priority, &separated,
-        &uncentered_diagonal);
+        &uncentered_diagonal, centring_lost ? &lost : nullptr);
+    if (centring_misled_screening(transformed_X, kept_slope_cols, weights, selected, lost, gram,
+                                  uncentered_diagonal))
+        separated = false;
     if (!separated) {
         selected = precise_rank_mask_with_anchor(transformed_X, kept_slope_cols,
             weights, has_intercept, rank_collinear_tol, collinear_priority, threads, observer,
             anchored ? anchor_col : -1);
     }
+    for (std::size_t pos = 0; pos < lost.size(); ++pos)
+        if (lost[pos] && !selected[pos]) *centring_lost = true;
     for(std::size_t pos=0;pos<kept_slope_cols.size();++pos)
         result[static_cast<std::size_t>(kept_slope_cols[pos])]=selected[pos];
     return result;
 }
+
+// The columns that the kernels of moment_kernels.hpp take (moments::kColumns there).
+constexpr int kGramKernelColumns = 16;
 
 struct CrossproductResult {
     Eigen::MatrixXd xtx;
@@ -10267,22 +13574,18 @@ struct CrossproductResult {
     double sum_w = 0.0;
 };
 
-CrossproductResult compute_crossproducts_selected(
+// The cross-products of the columns `col_ptrs` with one another and with y; the first k of them are centred on demand.
+CrossproductResult crossproducts_of_columns(
     const Eigen::Ref<const Eigen::VectorXd>& y,
-    const Eigen::Ref<const Eigen::MatrixXd>& X,
-    const std::vector<int>& slope_cols,
-    int intercept_col,
+    const std::vector<const double*>& col_ptrs,
+    int k,
     const Eigen::VectorXd* weights,
     bool center_slopes,
     int threads,
-    detail::ParallelWorkObserver* observer) {
+    detail::ParallelWorkObserver* observer,
+    BesideStats* beside = nullptr, detail::ExtendedGramTeam* reuse = nullptr) {
     CrossproductResult out;
-    std::vector<int> cols = slope_cols;
-    if (intercept_col >= 0) {
-        cols.push_back(intercept_col);
-    }
-    const int p = static_cast<int>(cols.size());
-    const int k = static_cast<int>(slope_cols.size());
+    const int p = static_cast<int>(col_ptrs.size());
     out.xtx = Eigen::MatrixXd::Zero(p, p);
     out.xty = Eigen::VectorXd::Zero(p);
     if (center_slopes) {
@@ -10293,13 +13596,7 @@ CrossproductResult compute_crossproducts_selected(
         return out;
     }
 
-    std::vector<const double*> col_ptrs(static_cast<std::size_t>(p));
-    const Eigen::Index n = X.rows();
-    const Eigen::Index stride = X.rows();
-    for (int j = 0; j < p; ++j) {
-        col_ptrs[static_cast<std::size_t>(j)] =
-            X.data() + static_cast<Eigen::Index>(cols[static_cast<std::size_t>(j)]) * stride;
-    }
+    const Eigen::Index n = y.size();
 
     int use_threads = 1;
 #ifdef HDFE_USE_OPENMP
@@ -10311,6 +13608,10 @@ CrossproductResult compute_crossproducts_selected(
     // columns or fewer, where these sums feed the OLS directly.
     const bool local_gram = weights == nullptr && p <= kLocalGramMax && detail::ols_comparable_scope_active() &&
                             collinearity_fixed_enabled();
+#if HDFE_MOMENT_KERNELS
+    const bool kernels = detail::ols_comparable_scope_active() && collinearity_fixed_enabled() &&
+                         p <= detail::moments::kColumns && detail::fused_passes_enabled();
+#endif
     const int chunks = deterministic_moment_chunk_count(n);
     std::vector<Eigen::MatrixXd> xtx_tls(
         static_cast<std::size_t>(chunks), Eigen::MatrixXd::Zero(p, p));
@@ -10323,6 +13624,12 @@ CrossproductResult compute_crossproducts_selected(
     }
     std::vector<double> sum_w_tls(static_cast<std::size_t>(chunks), 0.0);
 
+#ifdef HDFE_FIT_STATS_BESIDE
+    run_moment_blocks(chunks, use_threads, observer, beside, reuse, nullptr, "selected", [&](int chunk) {
+    do {
+#else
+    (void)beside;
+    (void)reuse;
     if (observer) {
         observer->begin_region(use_threads);
     }
@@ -10330,6 +13637,7 @@ CrossproductResult compute_crossproducts_selected(
 #pragma omp parallel for schedule(static, 1) num_threads(use_threads)
 #endif
     for (int chunk = 0; chunk < chunks; ++chunk) {
+#endif
         if (observer) {
             observer->observe_work();
         }
@@ -10342,6 +13650,23 @@ CrossproductResult compute_crossproducts_selected(
             deterministic_moment_chunk_begin(n, chunk, chunks);
         const Eigen::Index end =
             deterministic_moment_chunk_end(n, chunk, chunks);
+#if HDFE_MOMENT_KERNELS
+        if (kernels) {
+            detail::moments::Sums part;
+            detail::moments::add_columns(col_ptrs.data(), y.data(), p, begin, end, part, weights ? weights->data() : nullptr);
+            sum_w_tls[static_cast<std::size_t>(chunk)] = part.w;
+            for (int j = 0; j < p; ++j) {
+                xty_local(j) = part.xy[j];
+                for (int l = 0; l <= j; ++l) {
+                    xtx_local(j, l) = part.xx[j][l];
+                }
+                if (sum_x_local && j < k) {
+                    (*sum_x_local)(j) = part.x[j];
+                }
+            }
+            continue;
+        }
+#endif
         if (local_gram) {
             double xv[kLocalGramMax];
             double txy[kLocalGramMax];
@@ -10407,10 +13732,15 @@ CrossproductResult compute_crossproducts_selected(
             }
         }
         sum_w_tls[static_cast<std::size_t>(chunk)] = sum_w_local;
+#ifdef HDFE_FIT_STATS_BESIDE
+    } while (false);
+    });
+#else
     }
     if (observer) {
         observer->end_region();
     }
+#endif
 
     for (int chunk = 0; chunk < chunks; ++chunk) {
         out.xtx.noalias() += xtx_tls[static_cast<std::size_t>(chunk)];
@@ -10442,6 +13772,37 @@ CrossproductResult compute_crossproducts_selected(
     return out;
 }
 
+CrossproductResult compute_crossproducts_selected(
+    const Eigen::Ref<const Eigen::VectorXd>& y,
+    const Eigen::Ref<const Eigen::MatrixXd>& X,
+    const std::vector<int>& slope_cols,
+    int intercept_col,
+    const Eigen::VectorXd* weights,
+    bool center_slopes,
+    int threads,
+    detail::ParallelWorkObserver* observer,
+    BesideStats* beside = nullptr, detail::ExtendedGramTeam* reuse = nullptr) {
+    std::vector<const double*> col_ptrs;
+    col_ptrs.reserve(slope_cols.size() + 1U);
+    for (const int column : slope_cols) {
+        col_ptrs.push_back(X.data() + static_cast<Eigen::Index>(column) * X.rows());
+    }
+    if (intercept_col >= 0) {
+        col_ptrs.push_back(X.data() + static_cast<Eigen::Index>(intercept_col) * X.rows());
+    }
+    return crossproducts_of_columns(y, col_ptrs, static_cast<int>(slope_cols.size()), weights, center_slopes, threads,
+                                    observer, beside, reuse);
+}
+
+// The largest residual norm, as a fraction of the column's, at which a regressor counts as a combination of the ones
+// before it. It follows the tolerance of the absorption, which in the comparable mode is never above 1e-9, whatever
+// tolerance was asked for.
+double rank_collinear_threshold(const HdfeOptions& options) {
+    const double tol = options.tolerance_mode == ToleranceMode::ReghdfeComparable ? std::min(options.tol, 1e-9)
+                                                                                  : options.tol;
+    return std::max(1e-6, tol * 10.0);
+}
+
 // Sequential FP64 rank decision on the (centered) Gram matrix, as in 2.26.2.
 // `decisions_separated` reports whether every decision is safely away from
 // the omission threshold once FP64 Gram rounding is accounted for. With
@@ -10454,6 +13815,11 @@ CrossproductResult compute_crossproducts_selected(
 // resid + unc <= (tol/margin)^2 * base. A separated mask equals the
 // double-double decision; anything else is recomputed in wide arithmetic by
 // the caller (precise_ols_rank_mask), which is the only case that pays.
+// `centring_lost`, when given, marks the columns whose centred diagonal is
+// within the rounding of their own centring (eta * U_jj): constants, and
+// regressors with a mean so large that the centring cancelled their variation.
+// One whose centred diagonal is not positive is omitted here, and the caller
+// tells the two apart (centring_misled_screening).
 constexpr double kRankDecisionMargin = 100.0;
 
 std::vector<uint8_t> compute_rank_collinearity_mask_from_gram(
@@ -10462,9 +13828,11 @@ std::vector<uint8_t> compute_rank_collinearity_mask_from_gram(
     double rank_collinear_tol,
     const std::vector<int>& collinear_priority,
     bool* decisions_separated,
-    const Eigen::VectorXd* uncentered_diagonal) {
+    const Eigen::VectorXd* uncentered_diagonal,
+    std::vector<uint8_t>* centring_lost) {
     const int p = static_cast<int>(gram.rows());
     std::vector<uint8_t> drop_mask(static_cast<std::size_t>(std::max(0, p)), 0);
+    if (centring_lost) *centring_lost = drop_mask;
     bool separated = true;
     if (p <= 0) {
         if (decisions_separated) *decisions_separated = true;
@@ -10523,6 +13891,8 @@ std::vector<uint8_t> compute_rank_collinearity_mask_from_gram(
             throw_crossproduct_overflow();
         }
         if (base_var <= 0.0) {
+            if (centring_lost && uncentered_scale(pos) > 0.0)
+                (*centring_lost)[static_cast<std::size_t>(pos)] = 1;
             drop_mask[static_cast<std::size_t>(pos)] = 1;
             continue;
         }
@@ -10548,6 +13918,8 @@ std::vector<uint8_t> compute_rank_collinearity_mask_from_gram(
         }
         const double uncertainty = eta * uncertainty_scale * uncertainty_scale;
         const double base_uncertainty = eta * uncentered_scale(pos) * uncentered_scale(pos);
+        if (centring_lost && base_var <= base_uncertainty)
+            (*centring_lost)[static_cast<std::size_t>(pos)] = 1;
         if (!hdfe::detail::ieee_finite(uncertainty)) {
             separated = false;
         }
@@ -10991,7 +14363,9 @@ GroupCollapsedData collapse_group_long_format(const Eigen::VectorXd& y,
         const int r = rep_row[static_cast<std::size_t>(g)];
         out.group_values(g) = group_values[static_cast<std::size_t>(g)];
         out.y(g) = y(r);
-        out.X.row(g) = X.row(r);
+        if (out.X.cols() > 0) {
+            out.X.row(g) = X.row(r);
+        }
         if (out.weights) {
             (*out.weights)(g) = (*weights)(r);
         }
@@ -11419,7 +14793,9 @@ GroupCollapsedData filter_group_collapsed(const GroupCollapsedData& data,
             continue;
         }
         out.y(ng) = data.y(g);
-        out.X.row(ng) = data.X.row(g);
+        if (out.X.cols() > 0) {
+            out.X.row(ng) = data.X.row(g);
+        }
         if (data.group_values.size() == G) {
             out.group_values(ng) = data.group_values(g);
         }
@@ -12116,7 +15492,11 @@ void bounds_by_blocks(const int* a, int n, int team, int& min_out, int& max_out,
 bool fe_nested_within_cluster(const Eigen::VectorXi& fe,
                               const Eigen::VectorXi& clusters,
                               int threads = 1,
-                              detail::ParallelWorkObserver* observer = nullptr) {
+                              detail::ParallelWorkObserver* observer = nullptr
+#ifdef HDFE_STATA_CLUSTER_VIEW
+                              , bool borrowed = false
+#endif
+                              ) {
     if (fe.size() != clusters.size()) {
         return false;
     }
@@ -12125,6 +15505,16 @@ bool fe_nested_within_cluster(const Eigen::VectorXi& fe,
         return true;
     }
     if (fe.data() == clusters.data()) {
+#ifdef HDFE_STATA_CLUSTER_VIEW
+        // The separate copy used to enter equal_by_blocks. Preserve that
+        // region if it shrinks the team or could raise an observed maximum.
+        if (borrowed && observer) {
+            const int team = nested_scan_team(n, threads);
+            if (team > 1 && (team < threads || observer->max_team_size() < team ||
+                             observer->active_workers() < team))
+                return equal_by_blocks(fe.data(), clusters.data(), n, team, *observer);
+        }
+#endif
         return true;
     }
     const int team = observer ? nested_scan_team(n, threads) : 1;
@@ -12466,21 +15856,27 @@ void require_original_ols_moments(
     const int width = 4 * p + 1;
     std::vector<long double> values(static_cast<std::size_t>(chunks) * width, 0.0L);
 #if XHDFE_ORIGINAL_OLS_TILING_X87
-    // 2.37.1: the fit's request (tilednormal(), tiled_normal) decides; Default reads the environment variable.
+    // 2.37.1: the fit's request (tilednormal(), tiled_normal) decides; Default reads the environment variable. Without
+    // either, the built-in value: the tiles, which add the same terms in the same order.
+    constexpr bool tiled_built_in = true;
     const auto env_tiling = allow_tiling && options.tiled_normal == ReducedPcgRequest::Default
         ? read_env_bool("XHDFE_ORIGINAL_NORMAL_TILED") : std::nullopt;
     const bool use_tiling = allow_tiling &&
         (options.tiled_normal == ReducedPcgRequest::On ? true
-         : options.tiled_normal == ReducedPcgRequest::Off ? false : env_tiling.value_or(false));
+         : options.tiled_normal == ReducedPcgRequest::Off ? false : env_tiling.value_or(tiled_built_in));
     if (allow_tiling && options.tiled_normal == ReducedPcgRequest::Default) {
-        opt::configure(F::Tiled, env_tiling.value_or(false), env_tiling ? opt::Environment : opt::Builtin);
+        opt::configure(F::Tiled, env_tiling.value_or(tiled_built_in),
+            env_tiling ? opt::setting_source("XHDFE_ORIGINAL_NORMAL_TILED", opt::Environment) : opt::Automatic);
     }
+    const bool tiling_automatic = options.tiled_normal == ReducedPcgRequest::Default && !env_tiling;
     if (use_tiling) opt::start(F::Tiled);
     else if (!allow_tiling) opt::gate(F::Tiled, false, "tolerance_mode");
     else opt::off(F::Tiled);
 #else
     static_cast<void>(allow_tiling);
     constexpr bool use_tiling = false;
+    const bool tiling_automatic = options.tiled_normal == ReducedPcgRequest::Default &&
+                                  !read_env_bool("XHDFE_ORIGINAL_NORMAL_TILED");
     opt::gate(F::Tiled, false, "not_built");
     opt::state(F::Tiled, opt::Unavailable, "not_built", opt::Baseline);
 #endif
@@ -12615,7 +16011,8 @@ void require_original_ols_moments(
         std::cerr << "xhdfe original_normal refined=" << refined << " relative=" << (double)worst
                   << " target=" << (double)target << " arithmetic=" << (double)worst_allowance
                   << " seconds=" << seconds << " pass=" << (failed<0) << '\n';
-        std::cerr << "xhdfe original_normal_collector tiled=" << (use_tiling && !shadow) << '\n';
+        std::cerr << "xhdfe original_normal_collector tiled=" << (use_tiling && !shadow)
+                  << " selection=" << (tiling_automatic ? "automatic" : "request") << '\n';
     }
     if (failed >= 0) {
         if (use_tiling) opt::reject(F::Tiled, "normal_moments");
@@ -12891,6 +16288,8 @@ void record_reduced_pcg_fine(ReducedPcgFineDiagnostics& fine, const detail::Redu
     fine.used = o.fine_used;
     fine.parts = o.fine_parts;
     fine.hinted_applies = o.hinted_applies;
+    fine.ssor_products = o.ssor_products;
+    fine.ssor_status = o.ssor_status;
     fine.alloc_failed = o.fine_alloc_failed;
     fine.retry = o.fine_retry;
     fine.retry_factor = o.fine_retry_factor;
@@ -13558,6 +16957,101 @@ AbsorptionMethod HdfeRegressorV11::select_method(std::size_t num_fes) const {
     return AbsorptionMethod::GaussSeidel;
 }
 
+#ifdef XHDFE_TIER_BUFFERS
+// C1 (credit overhead, 20dec2026): the plugin's audit switch of its borrowed buffers, read only when the
+// residuals are moved outside them.
+[[gnu::noinline]] static bool residual_move_audit_requested() {
+    const char* audit = std::getenv("XHDFE_TIER_BUFFER_AUDIT");
+    return audit && std::strcmp(audit, "1") == 0;
+}
+#endif
+
+#if defined(XHDFE_TIER_BUFFERS) || defined(__linux__)
+static void common_postprocessing(HdfeResults& results_, detail::ParallelWorkObserver& observer,
+                                                  const Eigen::Ref<const Eigen::VectorXd>& y,
+                                                  const Eigen::Ref<const Eigen::MatrixXd>& X,
+                                                  const Eigen::VectorXd* weights,
+                                                  const std::vector<int>& fe_levels,
+                                                  const detail::OlsResult& ols_result, bool defer_residuals) {
+    results_.coefficients = ols_result.coefficients;
+    results_.std_errors = ols_result.std_errors;
+    results_.tvalues = ols_result.tvalues;
+    results_.pvalues = ols_result.pvalues;
+    results_.conf_int = ols_result.conf_int;
+    results_.covariance = ols_result.covariance;
+    // The fit's team (ScopedParallelRuntime) copies the n residuals.
+    int copy_threads = 1;
+#ifdef HDFE_USE_OPENMP
+    copy_threads = omp_get_max_threads();
+#endif
+    if (defer_residuals) results_.residuals.resize(0);
+    else assign_by_blocks(results_.residuals, ols_result.residuals, copy_threads, observer);
+    results_.omitted_reason.clear();
+    results_.fe_collinear_ss_ratio.resize(0);
+    results_.nobs = static_cast<int>(y.size());
+    results_.nobs_full = results_.nobs;
+    results_.num_singletons = 0;
+    results_.nobs_effective = static_cast<double>(results_.nobs);
+    results_.nobs_full_effective = results_.nobs_effective;
+    results_.num_singletons_effective = 0.0;
+    results_.sample_index.resize(0);
+    results_.df_resid = ols_result.df_resid;
+    results_.df_resid_unadj = ols_result.df_resid;
+    results_.df_m = 0.0;
+    results_.df_a = 0.0;
+    results_.df_a_levels = 0.0;
+    results_.df_a_exact = 0.0;
+    results_.df_a_nested = 0.0;
+    results_.r2 = ols_result.r2;
+    results_.r2_within = ols_result.r2_within;
+    results_.sigma2 = ols_result.sigma2;
+    results_.rss = ols_result.rss;
+    results_.tss = ols_result.tss;
+    results_.tss_within = ols_result.within_tss;
+    results_.fe_num_levels = fe_levels;
+    results_.fe_base_levels = fe_levels;
+    results_.fe_base_redundant.clear();
+    results_.fe_redundant.clear();
+    results_.fe_num_coefs.clear();
+    results_.fe_inexact.clear();
+    results_.fe_nested.clear();
+    results_.groupvar.resize(0);
+    results_.fe_effects.clear();
+    results_.fe_save_effects.clear();
+    results_.fe_recovery_iterations = 0;
+    results_.fe_recovery_max_delta = 0.0;
+    results_.fe_recovery_converged = true;
+    results_.abs_residual = 0.0;
+    results_.abs_residual_rel = 0.0;
+    results_.krylov_internal_tolerance = 0.0;
+    results_.krylov_max_final_backward_error = 0.0;
+    results_.krylov_max_condition = 0.0;
+    results_.krylov_max_condition_times_backward_error = 0.0;
+    results_.auto_routing_retry_policy_enabled = false;
+    results_.auto_routing_retry_eligible = false;
+    results_.auto_routing_retry_fired = false;
+    results_.auto_routing_retry_status = 0;
+    results_.auto_routing_retry_primary_method = -1;
+    results_.auto_routing_retry_primary_iterations = 0;
+    results_.auto_routing_retry_primary_abs_residual_rel = 0.0;
+    results_.auto_routing_retry_iterations = 0;
+    results_.auto_routing_retry_abs_residual_rel = 0.0;
+    results_.auto_routing_retry_elapsed_seconds = 0.0;
+    results_.precision_certified = true;
+    results_.num_clusters = ols_result.num_clusters;
+    results_.cluster_counts.clear();
+    results_.cluster_combo_counts.clear();
+    results_.cluster_scale = 1.0;
+}
+void HdfeRegressorV11::apply_common_postprocessing(const Eigen::Ref<const Eigen::VectorXd>& y,
+                                                  const Eigen::Ref<const Eigen::MatrixXd>& X,
+                                                  const Eigen::VectorXd* weights,
+                                                  const std::vector<int>& fe_levels,
+                                                  const detail::OlsResult& ols_result) {
+    common_postprocessing(results_, *parallel_observer_, y, X, weights, fe_levels, ols_result, false);
+}
+
+#else
 void HdfeRegressorV11::apply_common_postprocessing(const Eigen::Ref<const Eigen::VectorXd>& y,
                                                   const Eigen::Ref<const Eigen::MatrixXd>& X,
                                                   const Eigen::VectorXd* weights,
@@ -13633,16 +17127,59 @@ void HdfeRegressorV11::apply_common_postprocessing(const Eigen::Ref<const Eigen:
     results_.cluster_combo_counts.clear();
     results_.cluster_scale = 1.0;
 }
+#endif
+
+// fit() runs the same model with a constant effect when the covariance of an explicit constant comes
+// out indefinite. That fit gives a matrix and nothing else: no cache is read or written.
+struct ConstantEffectFit {
+    static thread_local bool running;
+    ConstantEffectFit() { running = true; }
+    ~ConstantEffectFit() { running = false; }
+};
+thread_local bool ConstantEffectFit::running = false;
+
+// The indexers use int, and the design reserves one more column for y
+// or a constant. Check before narrowing or forming the augmented width.
+static void check_fit_dimensions(Eigen::Index rows, Eigen::Index columns, std::size_t effects,
+                                 Eigen::Index instruments = 0) {
+    const auto limit = std::numeric_limits<int>::max();
+    if (rows > limit || effects > static_cast<std::size_t>(limit) ||
+        columns >= limit || instruments >= limit - columns)
+        throw std::length_error("fit dimensions exceed the index range");
+}
 
 void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                            const Eigen::Ref<const Eigen::MatrixXd>& X,
                            const std::vector<Eigen::VectorXi>& fes,
                            const Eigen::VectorXd* weights,
-                           const std::vector<Eigen::VectorXi>* clusters,
+                           const std::vector<Eigen::VectorXi>* cluster_storage,
                            const Eigen::MatrixXd* instruments,
                            const std::vector<int>& endogenous_idx,
                            const std::vector<detail::HeterogeneousSlopeTerm>* slopes) {
+    const auto* facts = std::exchange(detail::fe_read_facts_input, nullptr);
+#ifdef XHDFE_STATA_BUILD_CPU
+    auto* ram = std::exchange(rcpu::current, nullptr);
+    if (ram && ram->owner != this) throw std::runtime_error("rcpu: wrong fit owner");
+    const bool ram_geometry = ram && ram->structure_hit;
+#endif /* XHDFE_STATA_BUILD_CPU */
     AttemptTransaction attempt(*this);
+    check_fit_dimensions(y.size(), X.cols(), fes.size(), instruments ? instruments->cols() : 0);
+#ifdef HDFE_FIT_CLUSTER_VIEW
+    const detail::BufferInput* buffers = std::exchange(detail::buffer_input, nullptr);
+    const bool borrow_cluster = buffers && buffers->matches(this, fes, y.size()) && !cluster_storage;
+    if (buffers && !borrow_cluster && !cluster_storage)
+        throw std::runtime_error("Borrowed cluster input did not match the fit");
+    const bool buffer_audit = buffers && buffers->audit;
+    const bool cluster_profile = borrow_cluster && (cpu_profile_enabled() || buffer_audit);
+    const detail::FitClusterView cluster_view(cluster_storage, borrow_cluster ? buffers->cluster : nullptr,
+                                             cluster_profile);
+    const FitClusters* clusters = cluster_storage || borrow_cluster ? &cluster_view : nullptr;
+#ifdef XHDFE_TIER_BUFFERS
+    if (borrow_cluster && detail::ordinary_audit_enabled()) cluster_view.materialize("ordinary_audit");
+#endif
+#else
+    const FitClusters* clusters = cluster_storage;
+#endif
     namespace opt = detail::optimisation;
     using F = opt::Feature;
     detail::ReducedPcgFitScope reduced_pcg_fit_scope(detail::reduced_pcg_effective(options_));
@@ -13680,6 +17217,24 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         opt::accept(F::WeightedCpu);
     }
     const bool cuda_execution_required = cuda_requested && !weighted_cpu_routed;
+    // The passes over the rows that only a fit on the CPU took until 29dec2026: integer counts, copies by runs, and a
+    // move in place of a copy. What they make does not depend on the device, so a fit on CUDA takes them too, each with
+    // the switch that it has on the CPU. A fit that its weights send to the CPU keeps out, as before.
+    const auto host_passes = [&] {
+        const auto backend = detail::effective_gpu_backend();
+        return cuda_requested ? cuda_execution_required && backend == detail::GpuBackend::Cuda
+                              : backend == detail::GpuBackend::Cpu;
+    };
+    // A fit on the CPU that asks for the joint factor of the CUDA tier keeps the passes that it had.
+    const bool joint_cuda_on_cpu = joint_cuda_requested && !cuda_requested;
+    // With no setting, a primary Stata fit on CUDA turns to the CPU joint factor where the gate of its route admits it and
+    // its first attempt in the tier stalls. Only that gate reads this choice: the CPU paths that a setting turns off read
+    // joint_cuda_requested.
+    const bool joint_cuda_auto = !joint_cuda_from_stata && cuda_execution_required && options_.reduced_pcg_joint_cuda_auto;
+    if (joint_cuda_auto) {
+        opt::configure(F::JointCuda, 0, opt::Automatic);
+        opt::state(F::JointCuda, opt::NotEvaluated, "not_evaluated");
+    }
     std::optional<detail::ScopedGpuBackendOverride> weighted_cpu_route_scope;
     if (weighted_cpu_routed) {
         weighted_cpu_route_scope.emplace(detail::GpuBackend::Cpu);
@@ -13702,15 +17257,81 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             nobs_full, static_cast<int>(fes.size()), team_registration,
             false);
     const int validation_threads = preprocessing_thread_resolution.effective;
+#ifdef HDFE_STATA_CLUSTER_VIEW
+    if (borrow_cluster) {
+        cluster_view.set_copy_threads(validation_threads);
+        if (detail::ordinary_audit_enabled()) cluster_view.materialize("ordinary_audit");
+    }
+#endif
+#ifdef XHDFE_TIER_RAW_STATS
+    detail::TierRawStats raw_input;
+    RawControlPlan raw_plan;
+    const char* raw_cache = detail::runtime_value("XHDFE_ABSORPTION_CACHE_MODE");
+    const char* raw_chunked = detail::runtime_value("XHDFE_FIT_STATS_CHUNKED");
+    const bool raw_scope = raw_cache && std::strcmp(raw_cache, "off") == 0 &&
+        (!raw_chunked || std::strcmp(raw_chunked, "0") == 0) &&
+        !weights && !instruments && (!slopes || slopes->empty()) && !grouped_call_mark_ &&
+        options_.fit_intercept && !options_.retain_fixed_effects && !options_.save_groupvar && fes.size() == 3 &&
+        clusters && clusters->size() == 1 && options_.se_type == StandardErrorType::Cluster &&
+        options_.tolerance_mode == ToleranceMode::ReghdfeComparable && options_.num_threads > 0 &&
+        detail::effective_gpu_backend() == detail::GpuBackend::Cpu && detail::reduced_pcg_effective(options_);
+    if (!(raw_scope && collect_tier_raw(raw_input, raw_plan, y, X, validation_threads, preprocessing_thread_resolution.capacity))) {
+#endif
     require_finite_vector(y, "y", validation_threads);
     require_finite_matrix(X, "X", validation_threads);
-    for (const auto& fe : fes) {
+#ifdef XHDFE_TIER_RAW_STATS
+    }
+#endif
+#ifdef XHDFE_TIER_PRECODE
+    detail::TierPrecode* precode = std::exchange(detail::precode_input, nullptr);
+    const bool no_precode_request = precode == nullptr;
+    if (precode && (precode->owner != this || !raw_scope || !raw_input.ready || !options_.drop_singletons ||
+                    precode->team != validation_threads || !precode->matches(fes, nobs_full))) {
+        if (precode->owner == this) precode->discard();
+        precode = nullptr;
+    }
+#endif
+#ifdef XHDFE_TIER_BUFFERS
+    if (borrow_cluster && !precode) cluster_view.materialize("precode_refused");
+#endif
+    if (facts && (facts->owner != this || facts->columns.size() != fes.size() ||
+                  !controls || grouped_call_mark_ || options_.weights_are_frequencies
+#ifdef XHDFE_TIER_PRECODE
+                  || !no_precode_request
+#endif
+                  )) facts = nullptr;
+    const bool profile_facts = facts && cpu_profile_enabled();
+    int validations_avoided = 0;
+    int verified = 0;
+    for (std::size_t d = 0; d < fes.size(); ++d) {
+        const auto& fe = fes[d];
         if (fe.size() != y.size()) {
             throw std::runtime_error(
                 "Each fixed-effect vector must have the same length as y");
         }
-        require_nonnegative_ids(fe, "fixed-effect IDs", validation_threads);
+        const auto* fact = facts ? facts->match(d, fe.data(), nobs_full) : nullptr;
+        if (!fact) {
+            require_nonnegative_ids(fe, "fixed-effect IDs", validation_threads);
+            continue;
+        }
+        if (facts->verify) {
+            const int* const end = fe.data() + nobs_full;
+            const auto extrema = std::minmax_element(fe.data(), end);
+            const bool ascending = std::is_sorted(fe.data(), end);
+            if (*extrema.first != fact->min_id || *extrema.second != fact->max_id ||
+                ascending != fact->ascending)
+                throw std::runtime_error("FE read facts differ from the original column");
+            ++verified;
+            if (profile_facts)
+                std::cerr << "cpu_profile label=fe_read_facts_verify dimension=" << d << " verified=1\n";
+        }
+        ++validations_avoided;
     }
+    if (validations_avoided) opt::setting_used(detail::kFeReadFacts);
+    else facts = nullptr;
+    if (profile_facts)
+        std::cerr << "cpu_profile label=fe_read_facts validations_avoided=" << validations_avoided
+                  << " verified=" << verified << '\n';
     if (weights && weights->size() != y.size()) {
         throw std::runtime_error("Weights must have the same length as y");
     }
@@ -13746,6 +17367,17 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             if (c.size() != y.size()) {
                 throw std::runtime_error("Clusters must have the same length as y");
             }
+#ifdef HDFE_STATA_CLUSTER_VIEW
+            // This very column passed FE validation above, directly or
+            // through its checked read facts. No separate cluster scan.
+            if (clusters->borrowed()) {
+                const auto* setting = controls ? controls->find(detail::kClusterView) : nullptr;
+                if (setting && (setting->origin == detail::RuntimeOrigin::Option ||
+                                setting->origin == detail::RuntimeOrigin::StataGlobal))
+                    opt::setting_used(detail::kClusterView);
+                continue;
+            }
+#endif
             require_nonnegative_ids(c, "cluster IDs", validation_threads);
         }
     }
@@ -13787,7 +17419,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
     }
 
     if (zero_weight_count) {
-        PositiveWeightInput sample(y, X, fes, *weights, clusters, instruments, slopes, zero_weight_count);
+        PositiveWeightInput sample(y, X, fes, *weights, legacy_clusters(clusters), instruments, slopes, zero_weight_count);
         fit(sample.y, sample.X, sample.fes, &sample.weights,
             sample.clusters ? &*sample.clusters : nullptr,
             sample.instruments ? &*sample.instruments : nullptr, endogenous_idx,
@@ -13803,9 +17435,26 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
     }
 
     const bool has_fes = !fes.empty();
-    const MobilityProfileConfig mobility_cfg = load_mobility_profile_config();
-    const AbsorptionCacheConfig abs_cache_cfg = load_absorption_cache_config();
-    const FeStructureCacheConfig fe_cache_cfg = load_fe_structure_cache_config();
+    MobilityProfileConfig mobility_cfg = load_mobility_profile_config();
+    AbsorptionCacheConfig abs_cache_cfg = load_absorption_cache_config();
+    FeStructureCacheConfig fe_cache_cfg = load_fe_structure_cache_config();
+#ifdef XHDFE_STATA_BUILD_CPU
+    if (ram && (mobility_cfg.mode != "off" || abs_cache_cfg.mode != "off" || fe_cache_cfg.mode != "off" ||
+                abs_cache_cfg.path_given || fe_cache_cfg.path_given || mobility_cfg.path_given ||
+                !has_fes || has_slopes || weights || wants_iv || has_instruments || options_.retain_fixed_effects ||
+                options_.save_groupvar || detail::ordinary_audit_enabled() || detail::n1_capture_active))
+        throw std::runtime_error("rcpu: use ordinary unweighted OLS without files, audit or saved effects");
+#endif /* XHDFE_STATA_BUILD_CPU */
+    if (ConstantEffectFit::running) mobility_cfg.mode = abs_cache_cfg.mode = fe_cache_cfg.mode = "off";
+#ifdef XHDFE_TIER_PRECODE
+    if (precode && (mobility_cfg.mode != "off" || fe_cache_cfg.mode != "off")) {
+        precode->discard();
+        precode = nullptr;
+    }
+#endif
+#ifdef XHDFE_TIER_BUFFERS
+    if (borrow_cluster && !precode) cluster_view.materialize("cache_or_profile");
+#endif
     // Resolve before singleton preprocessing: that phase can itself create an
     // OpenMP team on large inputs.  This makes explicit nested requests fail
     // before any work and makes auto mode use one worker inside an already
@@ -13840,22 +17489,35 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
     // Levels per fixed effect left by the singleton scan, for the automatic
     // selector's representation check (empty when the scan did not run).
     std::vector<int> singleton_scan_levels;
+#ifdef XHDFE_STATA_BUILD_CPU
+    if (ram_geometry) singleton_scan_levels = ram->geometry->levels;
+#endif /* XHDFE_STATA_BUILD_CPU */
+#ifdef HDFE_STATA_RETAINED_FE
+    detail::retained_fe::Offer retained_scan;
+#endif
     detail::ParallelWorkObserver preprocessing_observer;
     int preprocessing_threads_used = 1;
     int preprocessing_parallel_workers_active = 1;
     bool preprocessing_parallel_observed = false;
+#ifndef XHDFE_STATA_BUILD_CPU
     std::vector<int> kept_idx;
+#else /* XHDFE_STATA_BUILD_CPU */
+    std::vector<int> local_kept;
+    auto& kept_idx = ram_geometry ? ram->geometry->kept : local_kept;
+#endif /* XHDFE_STATA_BUILD_CPU */
     std::optional<Eigen::VectorXd> y_work;
     std::optional<Eigen::MatrixXd> X_work;
     std::optional<std::vector<Eigen::VectorXi>> fes_work;
     std::optional<Eigen::VectorXd> weights_work;
     std::optional<std::vector<Eigen::VectorXi>> clusters_work;
-    std::optional<Eigen::MatrixXd> instruments_work;
+    std::optional<InstrumentView> instruments_work;
     std::optional<std::vector<detail::HeterogeneousSlopeTerm>> slopes_work;
     // C1: the slope rank decision of this fit, taken by its first run_fit_once() and kept for a cold restart.
     std::optional<SlopeRankPlan> slope_rank_plan;
 
-    const Eigen::MatrixXd* inst_ptr = has_instruments ? instruments : nullptr;
+    std::optional<InstrumentView> instruments_given;
+    if (has_instruments) instruments_given.emplace(*instruments);
+    const InstrumentView* inst_ptr = instruments_given ? &*instruments_given : nullptr;
 
     FeStructureCache fe_cache;
     bool fe_cache_hit = false;
@@ -13870,14 +17532,22 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         }
     };
 
+    bool former_scope = false;  // set by run_fit after a FullScopeRetreat
     auto run_fit_once = [&](const Eigen::Ref<const Eigen::VectorXd>& y_use,
                        const Eigen::Ref<const Eigen::MatrixXd>& X_use,
                        const std::vector<Eigen::VectorXi>& fes_use,
                        const Eigen::VectorXd* w_ptr,
-                       const std::vector<Eigen::VectorXi>* c_ptr,
-                       const Eigen::MatrixXd* inst_use,
+                       const FitClusters* c_ptr,
+                       const InstrumentView* inst_use,
                        const std::vector<detail::HeterogeneousSlopeTerm>* slopes_use,
                        bool skip_cache_read, bool& provisional_cache_hit) {
+#ifdef HDFE_STATA_RETAINED_FE
+        // A restart never inherits the first run's offer. Bind only the
+        // final column objects, after the filter moved the vector into place.
+        auto retained_fit = std::move(retained_scan);
+        if (retained_fit && (skip_cache_read || former_scope ||
+                !retained_fit->bind(fes, fes_use, static_cast<int>(y_use.size())))) retained_fit.reset();
+#endif
         detail::additive_cell_projection::ScopedPublicAutoRequest additive_request(
             options_.absorption_method==AbsorptionMethod::Auto);
         detail::ScopedN1Capture n1_capture(detail::ordinary_audit_enabled());
@@ -13897,6 +17567,15 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         ScopedParallelRuntime parallel_runtime(
             threads, thread_resolution.capacity);
 
+#ifdef HDFE_STATA_CLUSTER_VIEW
+        if (c_ptr && c_ptr->borrowed()) {
+            c_ptr->set_copy_threads(threads);
+            if (cluster_profile && &fes_use != &fes)
+                std::cerr << "cpu_profile label=cluster_view_filter same="
+                          << (c_ptr->borrowed() == &fes_use[buffers->d]) << " dimension=" << buffers->d
+                          << " cache=" << fe_cache_hit << " rows=" << y_use.size() << '\n';
+        }
+#endif
         HdfeOptions tuned = options_;
         // 2.38.1: the acceptance of a stalled CG stage's iterate stays out of a fit with retained effects, including
         // the projections it runs without them (Astra round 01 on the GPU slope fix, 1dec2026).
@@ -13926,10 +17605,11 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // transformations can turn it into numerical rank. Test the original
         // retained sample, after singleton and positive-weight filtering.
         std::optional<Eigen::MatrixXd> distinct_instruments;
+        std::optional<InstrumentView> distinct_view;
         if (wants_iv && inst_use) {
             distinct_instruments = detail::remove_exact_proportional_instruments(
                 *inst_use, threads, tuned.parallel_observer);
-            if (distinct_instruments) inst_use = &*distinct_instruments;
+            if (distinct_instruments) inst_use = &distinct_view.emplace(*distinct_instruments);
         }
         const std::vector<detail::HeterogeneousSlopeTerm>& input_slope_terms =
             slopes_use ? *slopes_use : empty_slopes;
@@ -13938,7 +17618,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         if (!slope_rank_plan) {
             slope_rank_plan.emplace(plan_slope_ranks(fes_use, input_slope_terms, w_ptr, threads,
                                                      options_.num_threads > 0, parallel_observer_.get(),
-                                                     detail::ordinary_audit_enabled()));
+                                                     detail::ordinary_audit_enabled(), options_.retain_fixed_effects));
         }
         const std::vector<detail::HeterogeneousSlopeTerm>& slope_terms =
             slope_rank_plan->effective ? *slope_rank_plan->effective : input_slope_terms;
@@ -13995,12 +17675,38 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // the columns the FE-collinearity rule below omits when annihilated;
         // its centred variant applies when the model has a constant. The
         // heterogeneous-slope certificate reads both (fe_absorption.cpp).
+        // Slopes alone can absorb the mean of a column as well: in absorb(g#c.z),
+        // with z = 100000 + e, what remains of the lag of z is its difference
+        // from z, as large as the variation of z and 1e-5 of its size. The
+        // variation is the scale there too.
         tuned.fe_collinear_omission_cols = static_cast<int>(X_use.cols());
-        tuned.fe_collinear_centred = options_.fit_intercept || absorbed_constant;
+        tuned.fe_collinear_centred = options_.fit_intercept || absorbed_constant || has_slopes_use;
+        // With no constant in the model, the rounding of the projection, and what it leaves of a column that the
+        // slopes span, are relative to the whole column, its mean included. From eight times the tolerance of the
+        // command down they reach the coefficient, and the column stays omitted.
+        const double projection_limit = 8.0 * std::max(options_.tol, 1.0e-8);
+        tuned.fe_collinear_projection_floor =
+            options_.fit_intercept || absorbed_constant ? 0.0 : projection_limit * projection_limit;
+        // The retry, early routing, E1 and the reduced tier serve this fit whatever
+        // its instruments, groupvar(), weights and number of effects (the reasons
+        // are with the switch); a fit that requests a GPU keeps the previous scope,
+        // and so does one that runs again after a FullScopeRetreat.
+        const bool comparable_full_scope =
+            comparable_full_scope_enabled() && !gpu_backend_env_requested() && !former_scope;
+        // The weights of this fit, if any, do not keep it out of the reduced tier.
+        const bool tier_takes_weights = w_ptr == nullptr ||
+            (comparable_full_scope && detail::reduced_pcg_weights_enabled());
+        // group() without individual() is the regression with one row per group. Its
+        // callers left it the sweeps alone (fit_grouped, and the plugin, which marks
+        // the call); in this scope it takes the route of that regression.
+        const bool collapsed_group = suppress_auto_routing_retry_ || grouped_call_mark_;
+        const bool collapsed_full_scope = collapsed_group && comparable_full_scope &&
+            options_.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+            options_.absorption_method == AbsorptionMethod::Auto;
         tuned.ordinary_krylov_parity_floor =
-            options_.ordinary_krylov_parity_floor && !has_slopes_use;
-        const bool retry_policy_scope = options_.ordinary_auto_routing_retry &&
-            !suppress_auto_routing_retry_ && !has_slopes_use;
+            (options_.ordinary_krylov_parity_floor || collapsed_full_scope) && !has_slopes_use;
+        const bool retry_policy_scope = !has_slopes_use && (collapsed_full_scope ||
+            (options_.ordinary_auto_routing_retry && !suppress_auto_routing_retry_));
         const auto retry_request = retry_policy_scope ? read_env_bool("XHDFE_AUTO_ROUTING_RETRY")
                                                        : std::nullopt;
         tuned.ordinary_auto_routing_retry = retry_policy_scope && retry_request.value_or(true);
@@ -14019,6 +17725,36 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                            early_request ? opt::Environment : opt::Builtin);
             if (!tuned.ordinary_auto_early_routing) opt::off(F::EarlyRouting);
         }
+        const bool full_scope_reaches = comparable_full_scope &&
+            comparable_full_scope_reaches(options_, w_ptr, fes_use.size(), y_use.size(), wants_iv);
+        tuned.weight_spread = weight_spread(w_ptr, options_, fes_use.size() > 1 && !has_slopes_use &&
+                                                                 !gpu_backend_env_requested());
+        tuned.weighted_rows = tuned.weight_spread > detail::kAlikeWeightSpread;
+        // The solve of a sweep that slow_sweep_retry_enabled() replaces.
+        const bool slow_sweeps_replaced = comparable_full_scope && tuned.tol > 0.0 && tuned.tol <= 1.0e-8 &&
+                                          slow_sweep_retry_enabled();
+        // The same fits on a CUDA device. As on the CPU, those of group() without individual() are among them, although
+        // their callers ask for no retry.
+        tuned.cuda_finish = cuda_backend_env_requested() && !former_scope && !has_slopes_use && fes_use.size() > 1 &&
+            options_.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+            options_.absorption_method == AbsorptionMethod::Auto &&
+            options_.convergence_criterion == ConvergenceCriterion::Auto &&
+            tuned.tol > 0.0 && !tuned.use_krylov && !tuned.use_sparse_solver &&
+            // Above the default tolerance, only for the light rows, as on the CPU (HdfeOptions::weighted_rows).
+            (tuned.tol <= 1.0e-8 || weights_apart(w_ptr, detail::kAlikeWeightSpread)) &&
+            (options_.ordinary_auto_routing_retry || collapsed_group) &&
+            // XHDFE_SAVEFE_ACCURATE_PROJECTION=0 asks for the sweep that captures the effects.
+            (!options_.retain_fixed_effects || savefe_accurate_projection_enabled()) &&
+            read_env_bool("XHDFE_AUTO_ROUTING_RETRY").value_or(true) && cuda_finish_enabled();
+        // The certificate of a sweep as the retry's trigger reads it: in a weighted fit
+        // also with its levels counted by rows.
+        auto sweep_rel = [](const detail::AbsorptionResult& solve) {
+            return std::max(solve.abs_residual_rel, solve.weighted_level_rel);
+        };
+        auto slow_sweep = [&](const detail::AbsorptionResult& solve) {
+            return slow_sweeps_replaced && solve.iterations > kSlowSweepIterations &&
+                   !solve.mlsmr_used && !solve.schwarz_used && !solve.gpu_used;
+        };
 
         MobilityHint mobility_hint;
         bool have_mobility_hint = false;
@@ -14273,13 +18009,24 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         bool cuda_auto_forward_probe_candidate = false;
         bool weighted_four_fe_auto_band = false;
         bool weighted_three_fe_iv_auto_band = false;
+        bool cpu_auto_mlsmr_pending = false;
+        std::optional<AutoMlsmrPolicy> four_fe_policy;
         auto select_cpu_auto_mlsmr = [&](const HdfeOptions& selection_options) {
             const AbsorptionMethod fallback = auto_mlsmr_sweep_fallback(
                 fes_use.size(), selection_options.symmetric_sweep);
+            // groupvar() changes neither b nor V. In comparable_full_scope it does
+            // not refuse the selector: the fit takes the route it has without it.
+            std::optional<HdfeOptions> without_groupvar;
+            if (full_scope_reaches && selection_options.save_groupvar) {
+                without_groupvar = selection_options;
+                without_groupvar->save_groupvar = false;
+            }
             const AbsorptionMethod picked = select_auto_mlsmr_method(
-                fes_use, w_ptr, selection_options, static_cast<int>(X_use.cols()),
+                fes_use, w_ptr, without_groupvar ? *without_groupvar : selection_options,
+                static_cast<int>(X_use.cols()),
                 fallback, nullptr, tuned.num_threads, tuned.parallel_observer,
-                singleton_scan_levels.size() == fes_use.size() ? &singleton_scan_levels : nullptr);
+                singleton_scan_levels.size() == fes_use.size() ? &singleton_scan_levels : nullptr,
+                four_fe_policy ? &*four_fe_policy : nullptr);
             return picked == AbsorptionMethod::Mlsmr ? picked : fallback;
         };
         // ---- Auto-MLSMR selection (CPU-only, standard FEs) -----------------------
@@ -14324,7 +18071,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             const bool weighted_auto_projection = default_auto_promote_eff && w_ptr != nullptr &&
                 options_.tolerance_mode == ToleranceMode::ReghdfeComparable &&
                 options_.convergence_criterion == ConvergenceCriterion::Auto &&
-                !has_slopes_use && !suppress_auto_routing_retry_ && !grouped_call_mark_ &&
+                !has_slopes_use && (!collapsed_group || collapsed_full_scope) &&
                 !benchmark_methods && !tuned.symmetric_sweep &&
                 !tuned.use_sparse_solver && !tuned.use_krylov;
             weighted_four_fe_auto_band = weighted_auto_projection &&
@@ -14337,7 +18084,45 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 explicit_auto_mlsmr || default_auto_promote_eff;
             if (use_auto_mlsmr_selector && !has_slopes_use &&
                 !options_.retain_fixed_effects && !gpu_backend_env_requested()) {
-                selected_method = select_cpu_auto_mlsmr(options_);
+                bool nested = false;
+#ifdef HDFE_USE_OPENMP
+                nested = omp_in_parallel() != 0;
+#endif
+                // Recourse resolves the concrete method before the primary or an N1 continuation.
+                const auto can_defer = [&] {
+                    return options_.convergence_criterion == ConvergenceCriterion::Auto &&
+                        tuned.tolerance_mode == ToleranceMode::ReghdfeComparable && tuned.tol > 0.0 &&
+                        tier_takes_weights && input_slope_terms.empty() &&
+                        (comparable_full_scope || (!wants_iv && !has_instruments && !options_.save_groupvar)) &&
+                        !options_.retain_fixed_effects && !options_.refine_stored_residuals &&
+                        !grouped_call_mark_ && !suppress_auto_routing_retry_ &&
+                        !tuned.symmetric_sweep && options_.sweep_order_override.empty() &&
+                        !options_.use_sparse_solver && !options_.use_krylov && !env_krylov.has_value() &&
+                        !tuned.use_sparse_solver && !tuned.use_krylov && tuned.ordinary_krylov_parity_floor &&
+                        mobility_cfg.mode == "off" && abs_cache_cfg.mode == "off" &&
+                        fe_cache_cfg.mode == "off" && !have_mobility_hint && !fe_cache_hit &&
+                        !allow_profile_write && !allow_cache_read && !allow_cache_write && !nested &&
+                        !detail::n1_capture_active && detail::effective_gpu_backend() == detail::GpuBackend::Cpu &&
+                        detail::reduced_pcg_effective(options_) &&
+                        !read_env_bool("XHDFE_AUTO_MLSMR_TRACE").value_or(false) &&
+                        !read_env_bool("XHDFE_DEBUG_SOLVER").value_or(false);
+                };
+                if (default_auto_promote_eff && (fes_use.size() == 2 || fes_use.size() == 3)) {
+                    cpu_auto_mlsmr_pending = can_defer();
+                } else if (default_auto_promote_eff && bounded_four_fe_promote &&
+                           y_use.size() < kAutoMlsmrFullProbeMinRows && !weights && !w_ptr &&
+                           !wants_iv && !has_instruments && !options_.save_groupvar &&
+                           controls && controls->keyed() && !controls->legacy_environment() &&
+                           !controls->find("XHDFE_AUTO_MLSMR_FULL_PROBE") && can_defer()) {
+                    // This Stata fit has a fixed settings snapshot. The full-data probe
+                    // cannot run here, so only the serial sample calculation is deferred.
+                    four_fe_policy.emplace(static_cast<int>(y_use.size()), static_cast<int>(X_use.cols()),
+                                           options_.tolerance_mode);
+                    cpu_auto_mlsmr_pending = true;
+                }
+                selected_method = cpu_auto_mlsmr_pending
+                    ? auto_mlsmr_sweep_fallback(fes_use.size(), options_.symmetric_sweep)
+                    : select_cpu_auto_mlsmr(options_);
                 tuned.from_auto = false;
                 benchmark_methods = false;
             } else if (use_auto_mlsmr_selector) {
@@ -14460,6 +18245,26 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 benchmark_methods = false;
             }
         }
+        // No sweep, whatever the selectors above chose (weight_spread()).
+        const bool weights_far_apart = tuned.weight_spread > detail::kPlainWeightSpread &&
+            (options_.absorption_method == AbsorptionMethod::Auto ||
+             options_.absorption_method == AbsorptionMethod::AutoMlsmr) &&
+            options_.convergence_criterion == ConvergenceCriterion::Auto && !tuned.symmetric_sweep &&
+            tuned.ordinary_krylov_parity_floor && !tuned.use_sparse_solver && !tuned.use_krylov;
+        if (weights_far_apart) {
+            selected_method = AbsorptionMethod::Mlsmr;
+            tuned.from_auto = false;
+            benchmark_methods = false;
+            cpu_auto_mlsmr_pending = false;  // nor after a tier that declines
+        }
+        auto resolve_cpu_auto_mlsmr = [&]() {
+            if (!cpu_auto_mlsmr_pending) return;
+            const auto select_t0 = std::chrono::steady_clock::now();
+            selected_method = select_cpu_auto_mlsmr(options_);
+            tuned.absorption_method = method_used_ = selected_method;
+            cpu_auto_mlsmr_pending = false;
+            cpu_profile_log_elapsed("cpu_auto_mlsmr_recourse", select_t0);
+        };
         if (has_slopes_use &&
             (options_.absorption_method == AbsorptionMethod::Auto ||
              options_.absorption_method == AbsorptionMethod::AutoMlsmr)) {
@@ -14488,12 +18293,20 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         const HdfeOptions cache_key_options = tuned;
 
         detail::AbsorptionResult absorption;
+#ifdef XHDFE_STATA_BUILD_CPU
+        std::optional<rcpu::ProjectionLoan> projection_loan;
+#endif /* XHDFE_STATA_BUILD_CPU */
+#ifdef XHDFE_TIER_FUSED_GRAM
+        detail::TierGram tier_gram;
+        bool gram_attempted = false;
+#endif
         // E1: the fits whose certified capturing primary is followed by the
         // projection of the mode (publish_savefe_projection below): saved
         // effects, public reghdfe-comparable and Auto method, no slopes (their
-        // effects come from the mixed recovery), not the group() re-entry, no
-        // instruments except for the just-identified weighted three-effect
-        // CPU fit, whose plain fit can select MLSMR on the augmented design.
+        // effects come from the mixed recovery), not the group() re-entry. With
+        // instruments, on the CPU (comparable_full_scope); outside that scope only
+        // the just-identified weighted three-effect CPU fit, whose plain fit can
+        // select MLSMR on the augmented design.
         const bool reuse_weighted_cpu_selector =
             (weighted_four_fe_auto_band || weighted_three_fe_iv_auto_band) &&
             !mobility_gpu_backend_selected();
@@ -14501,8 +18314,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             options_.retain_fixed_effects && !fes_use.empty() &&
             options_.tolerance_mode == ToleranceMode::ReghdfeComparable &&
             options_.absorption_method == AbsorptionMethod::Auto &&
-            !has_slopes_use && !suppress_auto_routing_retry_ &&
-            ((!wants_iv && !has_instruments) ||
+            !has_slopes_use && (!suppress_auto_routing_retry_ || collapsed_full_scope) &&
+            ((!wants_iv && !has_instruments) || comparable_full_scope ||
              (weighted_three_fe_iv_auto_band && reuse_weighted_cpu_selector)) &&
             savefe_accurate_projection_enabled();
         if (opt::current && (*opt::current)[F::SavefeProjection].request != 0.0) {
@@ -14523,6 +18336,15 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // Set only while that projection runs: the reduced tier then reads the
         // fit as the same fit without saved effects.
         bool savefe_projection_tier_eligible = false;
+        // Set only while the tier runs before the capturing sweep
+        // (savefe_projection_first_enabled()): the fit is then the one without saved
+        // effects in every respect, and nothing but the tier runs.
+        bool savefe_tier_alone = false;
+        // Set while that projection runs: the certificate of the capturing sweep,
+        // when it is above the retry's trigger (read by weighted fits), or the one
+        // predicted for it when it left early (read by all).
+        double captured_sweep_rel = 0.0;
+        bool captured_sweep_left = false;
         // Point 13 (17nov2026), the tier's trace only: while the capturing sweep
         // of a fit that E1 may follow with a projection runs (owable, set by
         // absorb_with_precision_repair with the trace on), its final line
@@ -14534,6 +18356,33 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // The published absorption is that projection: the residuals and the
         // constant are then those of the fit without saved effects.
         bool savefe_projection_published = false;
+        // The projection that replaced a capturing sweep that did not certify.
+        bool savefe_projection_refined = false;
+        // MLSMR solves for the effects at once: the projection replaced a slow capturing
+        // sweep (slow_sweep_retry_enabled) or one that left early, whose effects the sweeps
+        // that complete them would leave far from the solution, or no sweep ran at all.
+        bool savefe_solve_effects = false;
+        // The published projection is the tier's, which handed over the effects that
+        // formed its residuals.
+        bool savefe_tier_effects = false;
+        // finish_cuda_sweep replaced the sweep. A later step that fails runs the fit again without it.
+        bool cuda_finished = false;
+        bool cuda_sweep_leaves = false;  // the solve that finish_cuda_sweep replaces whatever it reaches past its limit
+        const auto effects_without_capture = [&] {  // these have a previous scope to return to, once
+            return (savefe_solve_effects || savefe_tier_effects) && !former_scope;
+        };
+        // What the tier reported when it ran first and declined: the capturing sweep and the
+        // projection after it report the same, and do not ask it again.
+        struct DeclinedTier {
+            int status;
+            std::string reason;
+            int discarded;
+            ReducedPcgFineDiagnostics fine;
+        };
+        std::optional<DeclinedTier> savefe_tier_declined;
+        // The projection of a capturing sweep that left early failed: the sweep runs again,
+        // to its own stop.
+        bool capture_to_the_end = false;
         const bool standard_auto_precision_repair =
             !fes_use.empty() &&
             (options_.absorption_method == AbsorptionMethod::Auto ||
@@ -14623,6 +18472,17 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             std::optional<detail::ReducedPcgFinalKeep> keep;
             ~TierFinalLine() { if (keep) keep->release(); }
         } cuda_tier_final_line;
+        // A weighted fit on the device is decided twice, before its sweep and at its finish: the trace line of the first
+        // decision waits for the end of the fit, and that of an attempt of the finish, printed before, stands for both.
+        struct WeightedCardLine {
+            const char* reason = nullptr;
+            ~WeightedCardLine() {
+                try {
+                    if (reason) detail::reduced_pcg_final_line(std::string("status=ineligible reason=") + reason);
+                } catch (...) {
+                }
+            }
+        } weighted_card_line;
         bool tier_replaced_by_restart = false;
         // Round 10 (D4): the optimisation-record rows the CUDA tier accepted (in the
         // regressor and in its controller), withdrawn by such a restart; nothing else.
@@ -14631,6 +18491,12 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             const Eigen::Ref<const Eigen::MatrixXd>& design,
             AbsorptionMethod requested_method,
             Eigen::MatrixXd* owned_no_fe_design = nullptr) {
+#ifdef HDFE_STATA_RETAINED_FE
+            // Only a primary tier call, including an effects-producing
+            // tier before the capturing sweep. No later projection or repair.
+            auto retained_primary = std::move(retained_fit);
+            if (options_.retain_fixed_effects && !savefe_tier_alone) retained_primary.reset();
+#endif
             struct RestoreIterationLimit {
                 explicit RestoreIterationLimit(int& limit) noexcept : target(limit), original(limit) {}
                 ~RestoreIterationLimit() { target = original; }
@@ -14677,14 +18543,53 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             bool requested_backend_unavailable = false;
             std::optional<detail::ScopedGpuBackendOverride>
                 unavailable_backend_cpu_fallback;
+            // The designs and tolerances the retry serves. Weighted fits keep the
+            // conditions of cpu_weighted_retry_enabled(). Without the full scope:
+            // at most three effects (four up to 2 M rows without weights), no
+            // instruments, no groupvar() and the default tolerance alone.
+            auto retry_design_scope = [&]() {
+                const bool weights_ok = w_ptr == nullptr ||
+                    (cpu_weighted_retry_enabled() && tuned.comparable_intent &&
+                     options_.convergence_criterion == ConvergenceCriterion::Auto);
+                if (fes_use.empty() || !weights_ok) return false;
+                if (comparable_full_scope) return tuned.tol > 0.0 && tuned.tol <= 1.0e-8;
+                return (fes_use.size() <= 3 ||
+                        (fes_use.size() == 4 && w_ptr == nullptr && y_use.size() <= 2000000)) &&
+                       !wants_iv && !has_instruments && !tuned.save_groupvar && tuned.tol == 1.0e-8;
+            };
+            // The sweep of this fit's primary ends by the rule of
+            // HdfeOptions::weighted_sweep_finish.
+            auto weighted_sweep_finish = [&]() {
+                return w_ptr != nullptr && comparable_full_scope && retry_design_scope() &&
+                       weighted_sweep_finish_enabled() && tuned.weight_spread <= detail::kPlainWeightSpread;
+            };
+            // The MLSMR that takes the place of a sweep (the retry, or after a
+            // primary that early routing left), certified as any candidate. In a
+            // fit that comparable_full_scope brought here an exception (memory,
+            // above all) is a failed attempt: the sweep gave it an answer before.
+            auto replacement_mlsmr = [&](const HdfeOptions& retry_options) {
+                detail::AbsorptionResult out;
+                try {
+                    if (read_env_bool("XHDFE_TEST_AUTO_ROUTING_RETRY_THROW").value_or(false)) {
+                        throw std::bad_alloc();  // tests only
+                    }
+                    out = detail::absorb_fixed_effects_v6(
+                        y_use, design, fes_use, w_ptr, retry_options,
+                        AbsorptionMethod::Mlsmr, slope_terms);
+                    detail::certify_absorption_result(
+                        y_use, design, fes_use, w_ptr, tuned, slope_terms, out);
+                } catch (...) {
+                    if (!full_scope_reaches && !slow_sweeps_replaced) throw;
+                    out = detail::AbsorptionResult{};
+                    out.converged = out.precision_certified = false;
+                }
+                return out;
+            };
             // The half of the retry's eligibility known before the primary
             // solve; finalize_backend_status adds the primary's outcome.
-            // Early routing applies only where it holds.
-            auto retry_statically_eligible = [&]() {
-                const bool in_band =
-                    !fes_use.empty() &&
-                    (fes_use.size() <= 3 ||
-                     (fes_use.size() == 4 && y_use.size() <= 2000000));
+            // Early routing applies only where it holds (without the full scope,
+            // to unweighted fits alone).
+            auto retry_eligible_but_capture = [&]() {
                 bool nested = false;
 #ifdef HDFE_USE_OPENMP
                 nested = omp_in_parallel() != 0;
@@ -14693,12 +18598,14 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                        options_.absorption_method == AbsorptionMethod::Auto &&
                        (requested_method == AbsorptionMethod::GaussSeidel ||
                         requested_method == AbsorptionMethod::SymmetricGaussSeidel) &&
-                       in_band && !wants_iv && !has_instruments &&
+                       retry_design_scope() && (comparable_full_scope || w_ptr == nullptr) &&
                        !cuda_backend_env_requested() &&
                        tuned.tolerance_mode == ToleranceMode::ReghdfeComparable &&
-                       tuned.tol == 1.0e-8 && w_ptr == nullptr && slope_terms.empty() &&
-                       !tuned.retain_fixed_effects && !tuned.save_groupvar &&
+                       slope_terms.empty() &&
                        !tuned.use_sparse_solver && !tuned.use_krylov && !nested;
+            };
+            auto retry_statically_eligible = [&]() {
+                return retry_eligible_but_capture() && !tuned.retain_fixed_effects;
             };
             // Package G (G2, 15dec2026): what the primary CPU absorption accepts in the
             // optimisation log (the gate's Jacobi-PCG probe, for example). The cold MLSMR
@@ -14749,10 +18656,6 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 } else if (candidate.schwarz_used) {
                     actual_primary_method = AbsorptionMethod::Schwarz;
                 }
-                const bool in_default_promotion_band =
-                    !fes_use.empty() &&
-                    (fes_use.size() <= 3 ||
-                     (fes_use.size() == 4 && y_use.size() <= 2000000));
                 bool nested_parallel = false;
 #ifdef HDFE_USE_OPENMP
                 nested_parallel = omp_in_parallel() != 0;
@@ -14764,7 +18667,10 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 candidate.auto_routing_retry_primary_iterations =
                     candidate.iterations;
                 candidate.auto_routing_retry_primary_abs_residual_rel =
-                    candidate.abs_residual_rel;
+                    sweep_rel(candidate);
+                // Light rows left unsolved (HdfeOptions::weighted_rows) are the retry's at any tolerance.
+                const bool light_rows_left = !candidate.weighted_rows_met && comparable_full_scope &&
+                    cpu_weighted_retry_enabled() && options_.convergence_criterion == ConvergenceCriterion::Auto;
                 const bool eligible =
                     tuned.ordinary_auto_routing_retry &&
                     options_.absorption_method == AbsorptionMethod::Auto &&
@@ -14772,22 +18678,13 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     (actual_primary_method == AbsorptionMethod::GaussSeidel ||
                      actual_primary_method ==
                          AbsorptionMethod::SymmetricGaussSeidel) &&
-                    in_default_promotion_band && !wants_iv && !has_instruments &&
+                    (retry_design_scope() || light_rows_left) &&
                     !cuda_backend_env_requested() && !candidate.gpu_used &&
                     !candidate.gpu_attempted && candidate.gpu_status_code == 0 &&
                     candidate.converged && candidate.precision_certified &&
                     tuned.tolerance_mode == ToleranceMode::ReghdfeComparable &&
-                    tuned.tol == 1.0e-8 &&
-                    // P8 (CPU-W): weighted fits too, within the bounds of
-                    // cpu_weighted_retry_enabled (k <= 3, public Comparable,
-                    // Auto method and criterion).
-                    (w_ptr == nullptr ||
-                     (cpu_weighted_retry_enabled() && tuned.comparable_intent &&
-                      options_.convergence_criterion == ConvergenceCriterion::Auto &&
-                      fes_use.size() <= 3)) &&
                     slope_terms.empty() && !tuned.retain_fixed_effects &&
-                    !tuned.save_groupvar && !tuned.use_sparse_solver &&
-                    !tuned.use_krylov && !nested_parallel;
+                    !tuned.use_sparse_solver && !tuned.use_krylov && !nested_parallel;
                 candidate.auto_routing_retry_eligible = eligible;
                 if (eligible) {
                     candidate.auto_routing_retry_status = 1;
@@ -14834,14 +18731,13 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 const bool retry_accounting = w_ptr != nullptr && cpu_retry_accounting_enabled();
                 const int retry_budget =
                     std::max(0, tuned.max_iter - std::max(0, candidate.iterations));
-                if (retry_accounting && eligible && retry_budget <= 0 &&
-                    candidate.abs_residual_rel > kOrdinaryAutoRoutingRetryTrigger) {
+                const bool replaces = eligible &&
+                    (sweep_rel(candidate) > kOrdinaryAutoRoutingRetryTrigger || slow_sweep(candidate));
+                if (retry_accounting && replaces && retry_budget <= 0) {
                     // Nothing left for the retry: the primary stands (status 3).
                     candidate.auto_routing_retry_status = 3;
                 }
-                if (eligible && candidate.abs_residual_rel >
-                                    kOrdinaryAutoRoutingRetryTrigger &&
-                    (!retry_accounting || retry_budget > 0)) {
+                if (replaces && (!retry_accounting || retry_budget > 0)) {
                     if (primary_attempt) primary_attempt->settle();  // the retry's own acceptances stay out
                     // Round 21 (Astra): what the retry accepts (its preconditioner, for example) is
                     // withdrawn in turn when it fails and the primary stands (status 3).
@@ -14851,12 +18747,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     retry_options.absorption_method = AbsorptionMethod::Mlsmr;
                     retry_options.from_auto = false;
                     if (retry_accounting) retry_options.max_iter = retry_budget;
-                    detail::AbsorptionResult retry =
-                        detail::absorb_fixed_effects_v6(
-                            y_use, design, fes_use, w_ptr, retry_options,
-                            AbsorptionMethod::Mlsmr, slope_terms);
-                    detail::certify_absorption_result(
-                        y_use, design, fes_use, w_ptr, tuned, slope_terms, retry);
+                    retry_options.mlsmr_star_nodes = weighted_sweep_finish();
+                    detail::AbsorptionResult retry = replacement_mlsmr(retry_options);
                     const double retry_seconds = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - retry_started).count();
                     const bool force_failure = read_env_bool(
@@ -14876,7 +18768,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         out.auto_routing_retry_primary_iterations =
                             candidate.iterations;
                         out.auto_routing_retry_primary_abs_residual_rel =
-                            candidate.abs_residual_rel;
+                            sweep_rel(candidate);
                         out.auto_routing_retry_iterations = retry.iterations;
                         out.auto_routing_retry_abs_residual_rel =
                             retry.abs_residual_rel;
@@ -15069,7 +18961,12 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             // it is the same fit without saved effects and is eligible like it;
             // the refinement of an uncertified primary stays out. A declined
             // attempt changes nothing that the chain below reads.
-            if (detail::reduced_pcg_effective(options_) && !primary_ready) {
+            if (savefe_tier_declined) {
+                reduced_pcg_status_ = savefe_tier_declined->status;
+                reduced_pcg_reason_ = savefe_tier_declined->reason;
+                reduced_pcg_discarded_iterations_ = savefe_tier_declined->discarded;
+                reduced_pcg_fine_ = savefe_tier_declined->fine;
+            } else if (detail::reduced_pcg_effective(options_) && !primary_ready) {
                 bool cuda_reduced = false;
                 // A CUDA fit whose request a profile or a cache keeps out of the
                 // CUDA tier runs the existing CUDA route and names the first that
@@ -15097,11 +18994,13 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 // saved effects, a cache or a mobility profile in effect (the modes the CUDA tier reads above):
                 // absorb_reduced_pcg's allow_runs, with the reason for the optimisation log.
                 const char* runs_kept_out =
-                    savefe_projection_tier_eligible ? "savefe"
+                    savefe_projection_tier_eligible && !savefe_tier_alone ? "savefe"
                     : (mobility_cfg.mode != "off" || allow_profile_write) ? "mobility_profile"
                     : (abs_cache_cfg.mode != "off" || allow_cache_read || allow_cache_write) ? "absorption_cache"
                     : (fe_cache_cfg.mode != "off" || fe_cache_hit) ? "fe_structure_cache"
                     : nullptr;
+                const bool tier_choices = runs_kept_out == nullptr;  // absorb_reduced_pcg keeps the runs out with weights
+                if (w_ptr != nullptr) runs_kept_out = "weights";
                 bool nested_region = false;
 #ifdef HDFE_USE_OPENMP
                 nested_region = omp_in_parallel() != 0;
@@ -15113,18 +19012,27 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     : !(tuned.tol > 0.0) ? "tol"
                     : (gpu_backend_env_requested() && !cuda_reduced)
                           ? (cuda_reduced_kept_out != nullptr ? cuda_reduced_kept_out : "gpu")
-                    : w_ptr != nullptr ? "weights"
+                    : (!tier_takes_weights || (w_ptr != nullptr && cuda_reduced)) ? "weights"
                     : !slope_terms.empty() ? "slopes"
                     : (options_.retain_fixed_effects && !savefe_projection_tier_eligible) ? "savefe"
-                    : options_.save_groupvar ? "groupvar"
-                    : (wants_iv || has_instruments) ? "iv"
-                    : (fes_use.size() < 2 || fes_use.size() > 5) ? "fe_count"
-                    : suppress_auto_routing_retry_ ? "group"
+                    : (options_.save_groupvar && !comparable_full_scope) ? "groupvar"
+                    : ((wants_iv || has_instruments) && !comparable_full_scope) ? "iv"
+                    : (fes_use.size() < 2 || (fes_use.size() > 5 && !comparable_full_scope)) ? "fe_count"
+                    : suppress_auto_routing_retry_ && !collapsed_full_scope ? "group"
                     : !tuned.ordinary_krylov_parity_floor ? "parity_floor"
                     : (tuned.use_krylov || tuned.use_sparse_solver) ? "forced_solver"
                     : allow_profile_write ? "profile_write"
                     : nested_region ? "nested" : nullptr;
                 opt::gate(F::Reduced, ineligible == nullptr, ineligible ? ineligible : "none");
+#ifdef HDFE_STATA_RETAINED_FE
+                if (ineligible || cuda_reduced || !tier_choices) retained_primary.reset();
+#endif
+#ifdef XHDFE_TIER_PRECODE
+                if (precode && ineligible) precode->discard();
+#endif
+#ifdef XHDFE_TIER_BUFFERS
+                if (c_ptr && ineligible) c_ptr->materialize("tier_ineligible");
+#endif
                 if (opt::current && (*opt::current)[F::CudaReduced].request != 0.0) {
                     if (cuda_reduced && ineligible == nullptr) opt::gate(F::CudaReduced, true);
                     else opt::gate(F::CudaReduced, false, cuda_reduced_kept_out ? cuda_reduced_kept_out :
@@ -15136,8 +19044,11 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     if (reason) opt::gate(F::Runs, false, reason, opt::Baseline);
                 }
 #ifdef HDFE_USE_CUDA
-                bool allow_joint_cuda = false;
-                if (joint_cuda_requested && !joint_cuda_entered) {
+                bool allow_joint_cuda = false, joint_cuda_on_stall = false;
+                if ((joint_cuda_requested || joint_cuda_auto) && !joint_cuda_entered) {
+                    const bool form = joint_cuda_requested
+                        ? detail::reduced_pcg_joint_cuda_on_request(fes_use.size(), design.cols() + 1)
+                        : detail::reduced_pcg_joint_cuda_form(fes_use.size(), design.cols() + 1);
                     const char* reason = options_.retain_fixed_effects || tuned.retain_fixed_effects ? "savefe"
                         : weights != nullptr || w_ptr != nullptr ? "weights"
                         : wants_iv || has_instruments ? "iv"
@@ -15145,21 +19056,29 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         : !input_slope_terms.empty() ? "slopes"
                         : ineligible ? ineligible
                         : !cuda_reduced ? "backend"
-                        : fes_use.size() != 3 || design.cols() < 8 ? "shape"
+                        : !form ? "shape"
                         : nullptr;
                     if (reason) opt::gate(F::JointCuda, false, reason);
+                    else if (joint_cuda_auto) joint_cuda_on_stall = true;
                     else allow_joint_cuda = true;
+                    if (joint_cuda_auto) opt::configure(F::JointCuda, allow_joint_cuda, opt::Automatic);
                 }
+#else
+                if (joint_cuda_requested) opt::gate(F::JointCuda, false, ineligible ? ineligible : "backend");
 #endif
                 if (slope_requested) {
-                    // auto: the single-slope form only, and out of a cache that is merely configured.
+                    // auto: out of a cache that is merely configured.
                     const bool slope_auto_request = slope.request == SlopeSolverRequest::Auto;
+                    const bool single_slope = detail::mixed_network_single_slope(fes_use, slope_terms);
                     // The leading tier vetoes reach "slopes" before the
                     // ordinary parity floor, which slopes explicitly disable.
+                    // Weights are named here: the tier takes them and no longer
+                    // vetoes them first, but this solver knows no weights.
                     const char* reason = (suppress_auto_routing_retry_ || grouped_call_mark_) ? "group"
                         : !has_slopes_use ? "no_slopes"
                         : ineligible == nullptr ? "not_reached"
                         : std::strcmp(ineligible, "slopes") != 0 ? ineligible
+                        : w_ptr != nullptr ? "weights"
                         : (options_.retain_fixed_effects || tuned.retain_fixed_effects) ? "savefe"
                         : options_.save_groupvar ? "groupvar"
                         : (wants_iv || has_instruments) ? "iv"
@@ -15171,14 +19090,13 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         : fe_cache_cfg.mode != "off" ? "fe_structure_cache"
                         : mobility_cfg.mode != "off" ? "mobility_profile"
                         : !detail::mixed_network_shape(fes_use, slope_terms) ? "shape"
-                        // The four-effect form stays with the explicit modes.
-                        : (slope_auto_request && !detail::mixed_network_single_slope(fes_use, slope_terms))
-                              ? "auto_shape"
                         // The single-slope form: diagonal or direct mode, on the CPU.
-                        : !detail::mixed_network_single_slope(fes_use, slope_terms) ? nullptr
-                        : cuda_reduced ? "single_slope_device"
-                        : slope.request == SlopeSolverRequest::Network ? "single_slope_network"
-                        : (slope_auto_request && slope_auto_attempted_in_fit) ? "auto_attempted"
+                        : (single_slope && cuda_reduced) ? "single_slope_device"
+                        : (single_slope && slope.request == SlopeSolverRequest::Network) ? "single_slope_network"
+                        : !slope_auto_request ? nullptr
+                        : slope_auto_attempted_in_fit ? "auto_attempted"
+                        // The four-effect form (since 25dec2026): on the CPU.
+                        : (!single_slope && cuda_reduced) ? "auto_shape"
                         : nullptr;
                     auto network_capture = [&]() {
                         const bool eligible = slope_scores_enabled_ &&
@@ -15203,8 +19121,15 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         slope.reason = "not_triggered";
                         slope_auto.emplace();
                         slope_auto_attempt = detail::SlopeAutoAttempt{
-                            &y_use, &design, &fes_use, &slope_terms, &tuned, c_ptr, capture, &network_scores,
+                            &y_use, &design, &fes_use, &slope_terms, &tuned, legacy_clusters(c_ptr), capture, &network_scores,
                             slope_csr_owner_enabled_, &slope.csr_owner_used, &slope_auto_network};
+                        if (!single_slope) {
+                            // Asked when the trigger fires: the network would absorb such a slope, the sweeps do not.
+                            slope_auto_attempt.nearly_constant_slope = [&] {
+                                return nearly_constant_slope(fes_use, slope_terms, w_ptr, threads, tuned.num_threads_explicit,
+                                                             tuned.parallel_observer);
+                            };
+                        }
                         slope_auto->attempt = &slope_auto_attempt;
                     } else {
                         auto* capture = network_capture();
@@ -15212,7 +19137,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                             auto network = detail::absorb_mixed_network(
                                 y_use, design, fes_use, slope_terms, tuned,
                                 detail::mixed_network_mode(slope.request), cuda_reduced,
-                                c_ptr, capture, slope_csr_owner_enabled_, slope.csr_owner_used);
+                                legacy_clusters(c_ptr), capture, slope_csr_owner_enabled_, slope.csr_owner_used);
                             slope.used = slope.request;
                             slope.status = SlopeSolverStatus::Accepted;
                             slope.reason = "none";
@@ -15247,6 +19172,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     record_reduced_pcg_fine(reduced_pcg_fine_, nullptr);
                     if (savefe_final_line_owable && std::strcmp(ineligible, "savefe") == 0) {
                         savefe_final_line_owed = true;  // point 13: printed once E1 decides
+                    } else if (w_ptr != nullptr && tuned.cuda_finish) {
+                        weighted_card_line.reason = ineligible;
                     } else {
                         detail::reduced_pcg_final_line(std::string("status=ineligible reason=") + ineligible);
                     }
@@ -15255,6 +19182,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     // reported as ReducedPcg with the tier's iterations, a
                     // declined one keeps the chain's method and iterations.
                     detail::ReducedPcgOutcome outcome;
+                    outcome.keep_effects = savefe_tier_alone;
                     std::optional<detail::AbsorptionResult> reduced;
                     // Package E (E5): what an attempt accepts (the bitmap ranks of its codes, its
                     // factor's teams); withdrawn below if the attempt declines.
@@ -15264,7 +19192,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     if (cuda_reduced) {
                         opt::start(F::CudaReduced);
                         outcome.joint_cuda_requested = allow_joint_cuda;
-                        joint_cuda_entered = joint_cuda_entered || allow_joint_cuda;
+                        outcome.joint_cuda_automatic = joint_cuda_auto;
+                        outcome.joint_cuda_on_stall = joint_cuda_on_stall;
+                        joint_cuda_entered = joint_cuda_entered || allow_joint_cuda || joint_cuda_on_stall;
                         if (!cuda_tier_final_line.keep) cuda_tier_final_line.keep.emplace(true);  // D4
                         cuda_tier_phase.emplace();  // round 10
                         reduced = detail::absorb_reduced_pcg_cuda(
@@ -15274,12 +19204,47 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     } else
 #endif
                     {
-                        // S1: the E1 projection of a fit with saved effects never continues with the
+                        // S1: the E1 projection after a capturing sweep never continues with the
                         // joint factor.
                         cpu_tier_phase.emplace();  // package E (E5)
+#ifdef XHDFE_TIER_FUSED_GRAM
+                        const bool tier_gram_shape = !gram_attempted && !wants_iv && !w_ptr && c_ptr && c_ptr->size() == 1 &&
+                            tuned.se_type == StandardErrorType::Cluster && !options_.retain_fixed_effects &&
+                            !has_slopes_use && !grouped_call_mark_ && drop_intercept && abs_cache_cfg.mode == "off" &&
+                            design.cols() == detail::kTierGramSlopes;
+                        if (tier_gram_shape && tuned.num_threads_explicit &&
+                            detail::ols_comparable_scope_active() && collinearity_fixed_enabled()) {
+                            gram_attempted = true;
+                            outcome.fused_gram = &tier_gram;
+#ifdef XHDFE_TIER_RAW_STATS
+                            if (design.outerStride() == design.rows() && raw_input.matches(y_use.data(), design.data(), y_use.size(), design.cols()) &&
+                                raw_plan.matches(threads, "before_tier"))
+                                outcome.raw_stats = &raw_input;
+#endif
+                        } else if (gram_attempted) tier_gram.discard();
+                        if (tier_gram_shape && !tuned.num_threads_explicit && tuned.num_threads > 1 &&
+                            detail::ols_comparable_scope_active() && collinearity_fixed_enabled())
+                            opt::tuning("tier_gram_requires_explicit", 1, opt::Automatic);
+#endif
+#ifdef XHDFE_TIER_PRECODE
+                        const bool use_precode = precode && precode->singleton_used && precode->team == threads &&
+                            precode->matches(fes_use, static_cast<int>(y_use.size())) && outcome.raw_stats && outcome.fused_gram;
+                        const detail::ScopedPrecode tier_precode_scope(detail::precode_tier, use_precode ? precode : nullptr);
+                        if (precode && !use_precode) precode->discard();
+#endif
+#ifdef XHDFE_TIER_BUFFERS
+                        if (c_ptr && !use_precode) c_ptr->materialize("precode_tier_refused");
+#endif
+#ifdef HDFE_STATA_RETAINED_FE
+                        detail::retained_fe::Delivery delivery(retained_primary, &tuned);
+#endif
                         reduced = detail::absorb_reduced_pcg(
                             y_use, design, fes_use, tuned, kOrdinaryAutoRoutingRetryTrigger, &outcome,
-                            !savefe_projection_tier_eligible, runs_kept_out == nullptr);
+                            !savefe_projection_tier_eligible || savefe_tier_alone, tier_choices, w_ptr);
+#ifdef HDFE_STATA_RETAINED_FE
+                        // The tier can convert internal exceptions to a decline.
+                        if (delivery.failed) throw detail::retained_fe::VerificationFailure{};
+#endif
                     }
                     reduced_pcg_status_ = outcome.status;
                     reduced_pcg_reason_ = outcome.reason;
@@ -15294,6 +19259,11 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         outcome.split_transient || outcome.runs_transient ||
                         (outcome.status == 2 && std::strcmp(outcome.reason, "memory") == 0))
                         reduced_pcg_transient_fallback_ = true;
+#ifdef XHDFE_TIER_BUFFERS
+                    if (c_ptr && (!reduced || outcome.fine_retry || outcome.fine_alloc_failed || outcome.joint_transient ||
+                                  outcome.split_transient || outcome.runs_transient || (reduced && reduced->iterations != 1)))
+                        c_ptr->materialize("tier_recourse");
+#endif
                     if (reduced) {
                         joint_cuda_applications = outcome.joint_cuda_applications;
                         opt::accept(F::Reduced, cuda_reduced ? 2 : 1);
@@ -15324,7 +19294,19 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     }
                 }
             }
+#ifdef HDFE_STATA_RETAINED_FE
+            retained_primary.reset();
+#endif
+            if (savefe_tier_alone) {
+                detail::AbsorptionResult declined;
+                declined.converged = declined.precision_certified = false;
+                return declined;
+            }
             if (!primary_ready) {
+                if (cpu_auto_mlsmr_pending) {
+                    resolve_cpu_auto_mlsmr();
+                    requested_method = selected_method;
+                }
                 HdfeOptions primary_options = route_options();
                 primary_options.strict_provenance = strict_primary_provenance;
                 if (route_bounded_precision()) {
@@ -15339,8 +19321,22 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
                 // Early routing on the retry's eligible CPU route: a primary
                 // that leaves early is replaced at once by the retry's MLSMR.
-                primary_options.early_routing =
-                    tuned.ordinary_auto_early_routing && retry_statically_eligible();
+                // A sweep that captures the effects goes on to the floor below which
+                // E1 publishes it without a second solve, and gives way to E1's
+                // projection where that is cheaper (without weights, as soon as it is
+                // predicted to stop above the floor). Any sweep that slow_sweep() would
+                // replace leaves as soon as it is that long.
+                const bool capture_leaves = tuned.retain_fixed_effects && savefe_accurate_projection &&
+                    comparable_full_scope && !capture_to_the_end && savefe_projection_first_enabled() && retry_eligible_but_capture() &&
+                    (w_ptr == nullptr || weighted_sweep_finish());
+                primary_options.weighted_sweep_finish =
+                    retry_eligible_but_capture() && weighted_sweep_finish() &&
+                    (!tuned.retain_fixed_effects || savefe_accurate_projection);
+                primary_options.early_routing = tuned.ordinary_auto_early_routing &&
+                    (retry_statically_eligible() || capture_leaves);
+                primary_options.sweep_limit = tuned.ordinary_auto_early_routing && slow_sweeps_replaced &&
+                    (retry_statically_eligible() || capture_leaves) ? kSlowSweepIterations : 0;
+                primary_options.cuda_sweep_limit = cuda_sweep_leaves ? kSlowSweepIterations : 0;
                 if (tuned.ordinary_auto_early_routing) {
                     opt::gate(F::EarlyRouting, primary_options.early_routing, "retry_scope");
                 }
@@ -15384,15 +19380,24 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
                 primary_attempt.emplace();  // package G (G2): see finalize_backend_status
                 {
+                    const detail::ScopedSlopeSlowRefine slope_slow_scope(!options_.retain_fixed_effects && X_use.cols() > 0);
                     std::optional<detail::ScopedSlopeAutoHandover> slope_auto_scope;
                     if (slope_auto) {
                         // M: the primary absorption's budget, from which the sweeps' phases count P.
                         slope_auto->max_iter = primary_options.max_iter;
                         slope_auto_scope.emplace(&*slope_auto);
                     }
-                    primary = detail::absorb_fixed_effects_v6(
-                        y_use, design, fes_use, w_ptr, primary_options,
-                        requested_method, slope_terms);
+                    if (captured_sweep_rel > 0.0 && primary_options.early_routing &&
+                        (captured_sweep_left || primary_options.weighted_sweep_finish)) {
+                        // The sweeps of the capturing primary, once more: they end
+                        // above the trigger again, so MLSMR runs at once.
+                        primary.early_routing_left = 1;
+                        primary.early_routing_prediction = captured_sweep_rel;
+                    } else {
+                        primary = detail::absorb_fixed_effects_v6(
+                            y_use, design, fes_use, w_ptr, primary_options,
+                            requested_method, slope_terms);
+                    }
                 }
                 if (slope_auto && slope_auto->fired) {
                     slope_auto_attempted_in_fit = true;
@@ -15424,21 +19429,26 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     slope.discarded_iters = slope_auto_attempt.spent;
                 }
                 primary.iterations += mixed_network_spent;
+                if (primary.early_routing_left != 0 && tuned.retain_fixed_effects) {
+                    return primary;  // absorb_with_precision_repair replaces it by E1's projection
+                }
                 if (primary.early_routing_left != 0) {
                     opt::start(F::EarlyRouting);
                     // The retry's MLSMR, exactly as finalize_backend_status
-                    // runs it (cold, full budget), reported as status 4 with
-                    // the primary's iterations and prediction.
+                    // runs it (cold; the full budget, or for a weighted fit what
+                    // the primary left of max_iter: cpu_retry_accounting_enabled),
+                    // reported as status 4 with the primary's iterations and
+                    // prediction.
                     const auto routed_started = std::chrono::steady_clock::now();
+                    const bool routed_accounting = w_ptr != nullptr && cpu_retry_accounting_enabled();
                     HdfeOptions retry_options = tuned;
                     retry_options.absorption_method = AbsorptionMethod::Mlsmr;
                     retry_options.from_auto = false;
-                    detail::AbsorptionResult routed =
-                        detail::absorb_fixed_effects_v6(
-                            y_use, design, fes_use, w_ptr, retry_options,
-                            AbsorptionMethod::Mlsmr, slope_terms);
-                    detail::certify_absorption_result(
-                        y_use, design, fes_use, w_ptr, tuned, slope_terms, routed);
+                    if (routed_accounting) retry_options.max_iter -= std::max(0, primary.iterations);
+                    retry_options.mlsmr_star_nodes = weighted_sweep_finish();
+                    detail::AbsorptionResult routed;
+                    routed.converged = routed.precision_certified = false;
+                    if (retry_options.max_iter > 0) routed = replacement_mlsmr(retry_options);
                     const double routed_seconds = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - routed_started).count();
                     if (read_env_bool("XHDFE_TEST_AUTO_ROUTING_RETRY_FAIL").value_or(false)) {
@@ -15450,7 +19460,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         std::cerr << "xhdfe auto_routing_retry event=left_early"
                                   << " rule="
                                   << (primary.early_routing_left == 1 ? "predictive"
-                                                                      : "structural")
+                                      : primary.early_routing_left == 2 ? "structural" : "slow")
                                   << " iter=" << primary.iterations
                                   << " q=" << primary.early_routing_rate
                                   << " kappa=" << primary.early_routing_kappa
@@ -15471,6 +19481,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         routed.auto_routing_retry_iterations = routed.iterations;
                         routed.auto_routing_retry_abs_residual_rel = routed.abs_residual_rel;
                         routed.auto_routing_retry_elapsed_seconds = routed_seconds;
+                        // As after the retry: the published total of a weighted fit
+                        // counts the primary too.
+                        if (routed_accounting) routed.iterations += std::max(0, primary.iterations);
                         routed.mlsmr_used = true;
                         method_used_ = AbsorptionMethod::Mlsmr;
                         return finalize_backend_status(std::move(routed));
@@ -15479,10 +19492,13 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     // MLSMR failed: the primary again with early routing off,
                     // then today's route unchanged.
                     primary_options.early_routing = false;
+                    primary_options.weighted_sweep_finish = false;
+                    primary_options.sweep_limit = 0;
                     primary = detail::absorb_fixed_effects_v6(
                         y_use, design, fes_use, w_ptr, primary_options,
                         requested_method, slope_terms);
                 }
+                if (primary.cuda_sweep_left) return primary;  // absorb_with_precision_repair solves it by LSMR
                 if (route_bounded_precision() && primary.gpu_attempted &&
                     primary.gpu_status_code == 3 && !primary.converged &&
                     primary.iterations < primary_options.max_iter) {
@@ -15998,11 +20014,17 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     repair_options.tol =
                         std::min(repair_options.tol, 1.0e-10);
                 }
+                repair_options.cuda_sweep_limit = cuda_sweep_leaves ? kSlowSweepIterations : 0;
                 detail::AbsorptionResult repaired =
                     detail::absorb_fixed_effects_v6(
                         y_use, design, fes_use, w_ptr, repair_options,
                         requested_method, slope_terms);
                 repaired.add_prior_cuda_iterations(primary);
+                if (repaired.cuda_sweep_left) {  // as the primary: absorb_with_precision_repair solves it by LSMR
+                    repaired.iterations += primary_iterations;
+                    repaired.gpu_absorption_iterations = repaired.iterations;
+                    return repaired;
+                }
                 certify_public_contract(repaired);
                 repaired.iterations += primary_iterations;
                 repaired.gpu_absorption_iterations = repaired.iterations;
@@ -16222,12 +20244,17 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // an exception other than a fatal error of the CUDA tier, which leaves
         // the fit without estimates) the primary is published as before, and the attempt
         // leaves no trace in method_used_ or the tier diagnostics. The published
-        // iterations count both solves, as in the refinement below.
+        // iterations count both solves, as in the refinement below. With
+        // savefe_tier_alone no primary has run: the tier's projection is published, or
+        // nothing is, and `primary` comes back as it was given.
         auto publish_savefe_projection = [&](
             const Eigen::Ref<const Eigen::MatrixXd>& design,
             AbsorptionMethod requested_method,
             detail::AbsorptionResult primary) -> detail::AbsorptionResult {
             const opt::Contributions projection_contributions;
+#ifdef HDFE_STATA_RETAINED_FE
+            const RetainedProjectionUse retained_projection_use;
+#endif
             opt::start(F::SavefeProjection);
             const AbsorptionMethod method_before = method_used_;
             const int tier_status_before = reduced_pcg_status_;
@@ -16242,8 +20269,16 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             detail::ReducedPcgFinalKeep final_line_keep(savefe_final_line_owed);
             tuned.retain_fixed_effects = false;
             savefe_projection_tier_eligible = true;
+            const bool left = primary.early_routing_left != 0;
+            if (left) {
+                captured_sweep_left = true;
+                captured_sweep_rel = primary.early_routing_prediction;
+            } else if ((sweep_rel(primary) > kOrdinaryAutoRoutingRetryTrigger || slow_sweep(primary)) &&
+                       !primary.mlsmr_used && !primary.schwarz_used && !primary.gpu_used) {
+                captured_sweep_rel = sweep_rel(primary);
+            }
             try {
-                if (reselect_weighted_savefe_projection) {
+                if (reselect_weighted_savefe_projection && !savefe_tier_alone) {
                     // The capturing sweep cannot run MLSMR. The published
                     // projection can use the same selector as a plain fit.
                     HdfeOptions selection_options = options_;
@@ -16253,6 +20288,16 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
                 projection = absorb_with_precision_repair_impl(design, requested_method);
             }
+#ifdef HDFE_STATA_RETAINED_FE
+            catch (const detail::retained_fe::VerificationFailure&) {
+                tuned.retain_fixed_effects = true;
+                tuned.absorption_method = tuned_method_before;
+                savefe_projection_tier_eligible = false;
+                captured_sweep_rel = 0.0;
+                captured_sweep_left = false;
+                throw;
+            }
+#endif
 #ifdef HDFE_USE_CUDA
             catch (const detail::reduced_cuda::Error& error) {
                 // A fatal error of the CUDA tier (the kind the tier rethrows)
@@ -16263,6 +20308,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     tuned.retain_fixed_effects = true;
                     tuned.absorption_method = tuned_method_before;
                     savefe_projection_tier_eligible = false;
+                    captured_sweep_rel = 0.0;
+                    captured_sweep_left = false;
                     throw;
                 }
                 thrown = true;
@@ -16274,12 +20321,18 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             tuned.retain_fixed_effects = true;
             tuned.absorption_method = tuned_method_before;
             savefe_projection_tier_eligible = false;
+            captured_sweep_rel = 0.0;
+            captured_sweep_left = false;
             if (savefe_projection_abandon_test()) thrown = true;  // tests only (round 09, E.2)
             const bool certified =
                 !thrown && projection.converged && projection.precision_certified &&
-                projection.cuda_projection_moments_met;
-            const bool same_levels = projection.fe_levels == primary.fe_levels;
-            const bool published = certified && same_levels;
+                projection.cuda_projection_moments_met && projection.weighted_rows_met;
+            const bool same_levels = savefe_tier_alone || projection.fe_levels == primary.fe_levels;
+            // A slow sweep below the floor gives way to another solver, never to another slow sweep.
+            const bool sweep_again = (left || sweep_rel(primary) <= savefe_projection_floor) &&
+                                     slow_sweep(projection) && reduced_pcg_status_ != 1;
+            const bool published = certified && same_levels && !sweep_again &&
+                                   (!savefe_tier_alone || reduced_pcg_status_ == 1);
             if (read_env_bool("XHDFE_AUTO_ROUTING_RETRY_DIAG").value_or(false)) {
                 std::cerr << "xhdfe savefe_accurate_projection published=" << (published ? 1 : 0)
                           << " skipped=0 floor=" << savefe_projection_floor
@@ -16297,11 +20350,19 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
             if (!published) {
                 projection_contributions.discard("projection_discarded");
-                opt::reject(F::SavefeProjection, thrown ? "exception" :
-                            !certified ? "certificate" : "levels_changed", opt::Map);
+#ifdef HDFE_STATA_RETAINED_FE
+                retained_projection_use.discard();
+#endif
+                opt::reject(F::SavefeProjection, thrown ? "exception" : savefe_tier_alone ? "tier_declined" :
+                            !certified ? "certificate" : !same_levels ? "levels_changed" : "sweep_again", opt::Map);
                 // A transient projection failure must not make the capturing
                 // primary bypass the next attempt through a cache hit.
-                allow_cache_write = false;
+                if (!savefe_tier_alone) {
+                    allow_cache_write = false;
+                } else if (reduced_pcg_status_ == 2) {
+                    savefe_tier_declined = DeclinedTier{reduced_pcg_status_, reduced_pcg_reason_,
+                                                        reduced_pcg_discarded_iterations_, reduced_pcg_fine_};
+                }
                 method_used_ = method_before;
                 reduced_pcg_status_ = tier_status_before;
                 reduced_pcg_reason_ = tier_reason_before;
@@ -16309,13 +20370,17 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 reduced_pcg_fine_ = tier_fine_before;
                 return primary;
             }
-            projection.fe_alpha_y = std::move(primary.fe_alpha_y);
-            projection.fe_alpha_X = std::move(primary.fe_alpha_X);
-            projection.fe_group_ids = std::move(primary.fe_group_ids);
-            projection.fe_weight_sums = std::move(primary.fe_weight_sums);
-            projection.sweep_order_used = std::move(primary.sweep_order_used);
-            projection.iterations += primary.iterations;
-            if (reselect_weighted_savefe_projection) {
+            if (!savefe_tier_alone) {  // the tier alone hands over its own
+                projection.fe_alpha_y = std::move(primary.fe_alpha_y);
+                projection.fe_alpha_X = std::move(primary.fe_alpha_X);
+                projection.fe_group_ids = std::move(primary.fe_group_ids);
+                projection.fe_weight_sums = std::move(primary.fe_weight_sums);
+                projection.sweep_order_used = std::move(primary.sweep_order_used);
+                projection.iterations += primary.iterations;
+                if (projection.auto_routing_retry_status == 0 && primary.auto_routing_retry_status != 0)
+                    projection.keep_retry_report(primary);
+            }
+            if (reselect_weighted_savefe_projection && !savefe_tier_alone) {
                 // As in the plain fit, use the selected method for direct
                 // MLSMR. The outer caller resolves any subsequent repair.
                 method_used_ = requested_method;
@@ -16378,9 +20443,90 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             } owed_final_line{savefe_final_line_owable, savefe_final_line_owed};
             savefe_final_line_owable = tuned.retain_fixed_effects && savefe_accurate_projection &&
                                        detail::reduced_pcg_trace_level() > 0;
+            savefe_projection_refined = false;
+            savefe_solve_effects = savefe_tier_effects = cuda_finished = false;
+            savefe_tier_declined.reset();
             const int prior_joint_cuda_discarded = joint_cuda_discarded;
+            // On a CUDA device, for the fits that the tier's CUDA variant takes.
+            const bool cuda_tier_first = tuned.cuda_finish && w_ptr == nullptr && !wants_iv && !has_instruments &&
+                                         !options_.save_groupvar && fes_use.size() <= 5;
+            if (tuned.retain_fixed_effects && savefe_accurate_projection && (comparable_full_scope || cuda_tier_first) &&
+                tier_takes_weights && detail::reduced_pcg_effective(options_) && savefe_projection_first_enabled()) {
+                // With its runs and its split, which any other solve of this fit leaves out.
+                const ReducedPcgRequest runs_before = tuned.reduced_pcg_runs;
+                const ReducedPcgRequest split_before = tuned.reduced_pcg_split;
+                tuned.reduced_pcg_runs = options_.reduced_pcg_runs;
+                tuned.reduced_pcg_split = detail::reduced_pcg_split_effective(options_)
+                                              ? ReducedPcgRequest::On : ReducedPcgRequest::Off;
+                savefe_tier_alone = true;
+                detail::AbsorptionResult projection =
+                    publish_savefe_projection(design, requested_method, detail::AbsorptionResult{});
+                savefe_tier_alone = false;
+                tuned.reduced_pcg_runs = runs_before;
+                tuned.reduced_pcg_split = split_before;
+                if (savefe_projection_published) {
+                    savefe_tier_effects = !projection.fe_alpha_y.empty();
+                    savefe_solve_effects = !savefe_tier_effects;
+                    return projection;
+                }
+            }
+            if (tuned.retain_fixed_effects && weights_far_apart) {
+                // Nor for the effects: the projection is MLSMR's, and so are the effects, after it.
+                tuned.retain_fixed_effects = false;
+                detail::AbsorptionResult projection;
+                try {
+                    projection = absorb_with_precision_repair_impl(design, requested_method);
+                } catch (...) {
+                    tuned.retain_fixed_effects = true;
+                    throw;
+                }
+                tuned.retain_fixed_effects = true;
+                savefe_projection_refined = savefe_solve_effects =
+                    projection.converged && projection.precision_certified;
+                return projection;
+            }
+            cuda_sweep_leaves = tuned.cuda_finish;
+            std::optional<opt::ReplaceableAttempt> cuda_attempt;  // its acceptances go when LSMR replaces the sweep
+            if (cuda_sweep_leaves) cuda_attempt.emplace();
             detail::AbsorptionResult primary_result =
                 absorb_with_precision_repair_impl(design, requested_method, owned_no_fe_design);
+            if (cuda_attempt) cuda_attempt->settle();
+            cuda_sweep_leaves = false;
+            detail::ReducedPcgOutcome reduced;
+            const auto record_reduced = [&] {
+                if (reduced.status == 0) return;
+                reduced_pcg_status_ = reduced.status;
+                reduced_pcg_reason_ = reduced.reason;
+                reduced_pcg_discarded_iterations_ = reduced.status == 1 ? 0 : reduced.iterations;
+                record_reduced_pcg_fine(reduced_pcg_fine_, &reduced);
+            };
+            const auto finish = [&] {
+                const bool files = mobility_cfg.mode != "off" || allow_profile_write || abs_cache_cfg.mode != "off" ||
+                                   allow_cache_read || allow_cache_write || fe_cache_cfg.mode != "off" || fe_cache_hit;
+                cuda_finished = reduced_pcg_status_ != 1 &&
+                    finish_cuda_sweep(y_use, design, fes_use, w_ptr, tuned, requested_method, primary_result,
+                                      files ? nullptr : &reduced);
+                record_reduced();
+                savefe_tier_effects = cuda_finished && reduced.status == 1 && !primary_result.fe_alpha_y.empty();
+                if (cuda_finished && cuda_attempt) cuda_attempt->replace("auto_retry", opt::Refit);
+                return cuda_finished;
+            };
+            if (primary_result.cuda_sweep_left && !finish()) {
+                // LSMR failed: the same solve, to its own stop.
+                const detail::AbsorptionResult tried = std::move(primary_result);
+                primary_result = absorb_with_precision_repair_impl(design, requested_method, owned_no_fe_design);
+                report_failed_finish(primary_result, tried);
+                record_reduced();
+            }
+            if (primary_result.early_routing_left != 0 && tuned.retain_fixed_effects) {
+                primary_result = publish_savefe_projection(design, requested_method, std::move(primary_result));
+                if (primary_result.early_routing_left == 0) {
+                    savefe_solve_effects = true;
+                    return primary_result;
+                }
+                capture_to_the_end = true;
+                primary_result = absorb_with_precision_repair_impl(design, requested_method, owned_no_fe_design);
+            }
 #if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
             // Test builds only: a second dispatch in the same fit, whose result is published (slope_auto.hpp).
             if (detail::slope_auto_test_hooks().second_dispatch != 0 && owned_no_fe_design == nullptr) {
@@ -16395,7 +20541,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 if (primary_result.cuda_device_iterations >= 0)
                     primary_result.cuda_device_iterations += spent;
             }
-            if (!primary_result.cuda_projection_moments_met) {
+            if (!cuda_finished && !primary_result.cuda_projection_moments_met) {
                 if (detail::repair_cuda_projection(y_use, design, fes_use, w_ptr, tuned, primary_result)) {
                     savefe_projection_published = tuned.retain_fixed_effects;
                 } else {
@@ -16403,26 +20549,39 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
                 return primary_result;
             }
+            // Before E1, which keeps the effects of the sweep: those of this solve are as accurate as it is.
+            if (cuda_finished || finish()) {
+                savefe_projection_published = tuned.retain_fixed_effects;
+                return primary_result;
+            }
             if (primary_result.converged && !primary_result.cg_restart_required &&
                 !primary_result.weighted_gs_moments_met) {
                 if (detail::repair_weighted_gauss_seidel(fes_use, *w_ptr, tuned, primary_result)) {
                     cpu_projection_refined = true;
                     primary_result.reuse_raw_original_norm_sq = true;
+                    HdfeOptions repaired_options = tuned;
+                    repaired_options.weighted_sweep_finish = primary_result.weighted_level_rel > 0.0;
                     detail::certify_absorption_result(
-                        y_use, design, fes_use, w_ptr, tuned, slope_terms, primary_result);
+                        y_use, design, fes_use, w_ptr, repaired_options, slope_terms, primary_result);
                 }
                 if (!primary_result.weighted_gs_moments_met) {
                     primary_result.precision_certified = false;
                 }
             }
+            if (!primary_result.weighted_rows_met) {
+                primary_result.precision_certified = false;
+            }
             if (!tuned.retain_fixed_effects && primary_result.converged && primary_result.precision_certified &&
                 primary_result.strict_cpu_max_abs_mean > tuned.tol) {
-                const int budget = tuned.max_iter - primary_result.iterations;
-                if (budget > 0) {
+                HdfeOptions repair = tuned;
+                repair.absorption_method = primary_result.strict_cpu_projection_method;
+                // group() without individual() comes here without the floor of the internal tolerance (fit_grouped),
+                // which the regression on one row per group, the one it solves, has: what this continuation leaves
+                // above the limit takes a second one, with the floor.
+                for (;; repair.ordinary_krylov_parity_floor = true) {
+                    repair.max_iter = tuned.max_iter - primary_result.iterations;
+                    if (repair.max_iter <= 0) break;
                     cpu_projection_refined = true;
-                    HdfeOptions repair = tuned;
-                    repair.absorption_method = primary_result.strict_cpu_projection_method;
-                    repair.max_iter = budget;
                     detail::ScopedGpuBackendOverride cpu_scope(detail::GpuBackend::Cpu);
                     detail::AbsorptionResult refined = detail::absorb_fixed_effects_mlsmr(
                         primary_result.y_tilde, primary_result.X_tilde, fes_use, w_ptr, repair);
@@ -16433,6 +20592,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     detail::certify_absorption_result(
                         y_use, design, fes_use, w_ptr, tuned, slope_terms, refined);
                     primary_result = std::move(refined);
+                    if (primary_result.strict_cpu_max_abs_mean <= tuned.tol || repair.ordinary_krylov_parity_floor) break;
                 }
                 if (primary_result.strict_cpu_max_abs_mean > tuned.tol) {
                     primary_result.precision_certified = false;
@@ -16441,9 +20601,12 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             if (!tuned.retain_fixed_effects ||
                 (primary_result.converged && primary_result.precision_certified)) {
                 if (tuned.retain_fixed_effects && savefe_accurate_projection) {
-                    if (primary_result.abs_residual_rel > savefe_projection_floor) {
-                        return publish_savefe_projection(design, requested_method,
-                                                         std::move(primary_result));
+                    const bool slow = slow_sweep(primary_result);
+                    if (sweep_rel(primary_result) > savefe_projection_floor || slow) {
+                        detail::AbsorptionResult projected = publish_savefe_projection(
+                            design, requested_method, std::move(primary_result));
+                        savefe_solve_effects = slow && savefe_projection_published;
+                        return projected;
                     }
                     owed_final_line.flush();
                     if (read_env_bool("XHDFE_AUTO_ROUTING_RETRY_DIAG").value_or(false)) {
@@ -16475,11 +20638,14 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                           << " iterations=" << projection.iterations << std::endl;
             }
             if (projection.converged && projection.precision_certified &&
-                projection.cuda_projection_moments_met) {
+                projection.cuda_projection_moments_met && projection.weighted_rows_met) {
                 // No captured alphas: the recovery below takes its map path.
                 projection.fe_alpha_y.clear();
                 projection.fe_alpha_X.clear();
+                savefe_projection_refined = true;
                 projection.iterations += primary_iterations;
+                if (projection.auto_routing_retry_status == 0 && primary_result.auto_routing_retry_status == 3)
+                    projection.keep_retry_report(primary_result);
                 return projection;
             }
             return primary_result;
@@ -16489,6 +20655,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // setup — was unattributed (~12% of small CPU fits).
         cpu_profile_log_elapsed("fit_prep", fit_t0);
         const auto absorption_t0 = std::chrono::steady_clock::now();
+#ifdef XHDFE_STATA_BUILD_CPU
+        if (ram) ram->prepare = rcpu::elapsed(ram->begin);
+#endif /* XHDFE_STATA_BUILD_CPU */
         bool absorption_ready = false;
         // Package C (C2): the method benchmark adopted its first candidate because the
         // CPU gate served it a published projection; its profile then suggests auto.
@@ -16514,11 +20683,10 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 ensure_fe_cache_signature();
                 input_fe_structure = &fe_cache_signature;
             }
-            // Round 11 (B): an IV fit (the tier's "iv") keeps the key of 2.34.2.
             return hash_absorption_signature(
                 y_use, design, fes_use, w_ptr, cache_key_options, generation, input_fe_structure,
                 wants_iv || has_instruments, options_.retain_fixed_effects && !fes_use.empty(),
-                savefe_accurate_projection, require_cpu_refined);
+                savefe_accurate_projection, require_cpu_refined, comparable_full_scope);
         };
         auto ensure_cache_key = [&](const Eigen::Ref<const Eigen::MatrixXd>& design) {
             if (!abs_cache_key_ready) {
@@ -16528,6 +20696,47 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         };
         auto try_load_cache = [&](const Eigen::Ref<const Eigen::MatrixXd>& design,
                                   int design_cols) -> bool {
+#ifdef XHDFE_STATA_BUILD_CPU
+            if (ram && ram->projection_hit) {
+                auto& entry = *ram->projection;
+                if (entry.team != threads) {
+                    ram->miss("team_changed");
+                    return false;
+                }
+                if (!entry.value.converged || !entry.value.precision_certified ||
+                    entry.value.y_tilde.size() != y_use.size() || entry.value.X_tilde.rows() != design.rows() ||
+                    (entry.subsets && entry.rhs.size() != entry.columns()) ||
+                    (ram->positions.empty() && entry.value.X_tilde.cols() != design.cols()))
+                    throw std::runtime_error("rcpu: incomplete projection");
+                if (ram->positions.empty() && entry.prepared) {
+                    projection_loan.emplace(entry.value, absorption);
+                    ram->borrowed = true;
+                } else if (ram->positions.empty()) {
+                    absorption = entry.value;
+                    ram->copied += entry.payload();
+                } else {
+                    if (ram->positions.size() != static_cast<std::size_t>(design.cols()+1) ||
+                        design.cols() != X_use.cols() || !absorbed_constant || w_ptr || has_slopes_use) {
+                        ram->miss("design_changed");
+                        return false;
+                    }
+                    gather_resident_projection(*ram, absorption, tuned);
+                    ram->copied += (absorption.y_tilde.size()+absorption.X_tilde.size())*sizeof(double);
+                    detail::certify_absorption_result(y_use, design, fes_use, w_ptr, tuned, slope_terms, absorption);
+                    if (!absorption.precision_certified || !absorption.weighted_gs_moments_met ||
+                        !absorption.weighted_rows_met || absorption.strict_cpu_max_abs_mean > tuned.tol ||
+                        bounded_auto_gate_failed(absorption)) {
+                        ram->miss("certificate");
+                        absorption = detail::AbsorptionResult{};
+                        return false;
+                    }
+                }
+                method_used_ = entry.method;
+                cpu_projection_refined = entry.refined;
+                reduced_pcg_reason_ = ram->positions.empty() ? "rcpu_projection" : "rcpu_projection_subset";
+                return true;
+            }
+#endif /* XHDFE_STATA_BUILD_CPU */
             if (has_slopes_use || !allow_cache_read || cache_path.empty() ||
                 mobility_gpu_backend_selected()) {
                 if (allow_cache_read && mobility_gpu_backend_selected()) {
@@ -16673,7 +20882,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             detail::certify_absorption_result(
                 y_use, design, fes_use, w_ptr, tuned, slope_terms, absorption);
             if (!absorption.precision_certified ||
-                !absorption.weighted_gs_moments_met ||
+                !absorption.weighted_gs_moments_met || !absorption.weighted_rows_met ||
                 absorption.strict_cpu_max_abs_mean > tuned.tol ||
                 bounded_auto_gate_failed(absorption)) {
                 if (cached.savefe) throw SavefeCacheMiss{};
@@ -16785,7 +20994,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     have_best = true;
                 }
             }
-            return have_best;
+            // A sweep that finish_cuda_sweep() would solve again is not published: the fit then runs as without a profile.
+            return have_best && !(tuned.cuda_finish && !cuda_sweep_stands(best_absorption, w_ptr));
         };
 
         int design_cols = 0;
@@ -16841,7 +21051,11 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         } else {
             if (drop_intercept && inst_use && inst_use->cols() > 0) {
                 design_cols = static_cast<int>(X_use.cols());
-                const Eigen::MatrixXd combined = append_matrix(X_use, inst_use);
+                const bool beside = instruments_follow(X_use, *inst_use);
+                const Eigen::MatrixXd joined =
+                    beside ? Eigen::MatrixXd() : append_matrix(X_use, inst_use, threads, tuned.parallel_observer);
+                const Eigen::Map<const Eigen::MatrixXd> combined(beside ? X_use.data() : joined.data(), X_use.rows(),
+                                                                 X_use.cols() + inst_use->cols());
                 if (!absorption_ready && try_load_cache(combined, design_cols)) {
                     absorption_ready = true;
                     allow_profile_write = false;
@@ -16962,7 +21176,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         ensure_cache_key(design);
                     }
                 } else {
-                    const Eigen::MatrixXd combined = append_matrix(design, inst_use);
+                    const Eigen::MatrixXd combined = append_matrix(design, inst_use, threads, tuned.parallel_observer);
                     if (!absorption_ready && try_load_cache(combined, design_cols)) {
                         absorption_ready = true;
                         allow_profile_write = false;
@@ -17017,6 +21231,12 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         }
 
         cpu_profile_log_elapsed("absorption", absorption_t0);
+#ifdef XHDFE_STATA_BUILD_CPU
+        if (ram) {
+            ram->absorb = rcpu::elapsed(absorption_t0);
+            ram->begin = rcpu::Clock::now();
+        }
+#endif /* XHDFE_STATA_BUILD_CPU */
         // Package B, stage 2a': the sweep-exit step of a fit in scope (trace only).
         if (strict_cuda_scope && strict_accept_trace_on()) {
             std::ostringstream line;
@@ -17050,10 +21270,41 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // self-check against its first in-sweep reading, trace only).
         int strict_cuda_pass = 0;
         std::vector<long double> strict_cuda_first_effect_host;
+#ifdef HDFE_FIT_STATS_BESIDE
+        bool beside_requested = false;
+        const bool allow_beside = detail::ols_comparable_scope_active() && tuned.num_threads > 1 &&
+            !omp_in_parallel() && !wants_iv && !has_instruments && !grouped_call_mark_ &&
+            !suppress_auto_routing_retry_ && !joint_cuda_on_cpu && host_passes() &&
+            fit_stats_beside_enabled(controls, beside_requested);
+#endif
         for (;;) {
         const opt::Contributions inference_contributions;
-        require_accepted_absorption(tuned, absorption, "HDFE absorption");
+        require_accepted_absorption(tuned, absorption, "HDFE absorption", {}, has_slopes_use);
         require_cuda_execution(cuda_execution_required, absorption);
+#ifdef XHDFE_STATA_BUILD_CPU
+        if (ram && ram->preparing) {
+            // End the projection request here. No rank decision on X, OLS,
+            // inference, sample publication or ready estimation state.
+            if (!ram->projection || ram->projection_hit || absorption.gpu_used ||
+                absorption.y_tilde.size() != y_use.size() ||
+                absorption.X_tilde.rows() != X_use.rows() ||
+                absorption.X_tilde.cols() != X_use.cols())
+                throw std::runtime_error("rcpu: invalid preparation");
+            auto& entry = *ram->projection;
+            entry.team = threads;
+            entry.method = method_used_;
+            entry.refined = cpu_projection_refined;
+            absorption.raw_original_columns = nullptr;
+            absorption.n1_fe.reset();
+            entry.value = std::move(absorption);
+            end_parallel_observation();
+            return;
+        }
+#endif /* XHDFE_STATA_BUILD_CPU */
+        // A projection that CUDA left and the CPU made again from the original data (e(gpu_used) = 0, status 9): the fit is
+        // published as the CPU's, and keeps out of the passes after the absorption that fits on CUDA have taken since
+        // 29dec2026. Read in each pass of this loop, which may replace the absorption; the checks above keep their route.
+        const bool cpu_restarted = absorption.cpu_restart_after_cuda();
         const auto stats_t0 = std::chrono::steady_clock::now();
         double sum_weights_for_stats = static_cast<double>(y_use.size());
         // Center TSS when the model contains an explicit or absorbed constant.
@@ -17080,6 +21331,82 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // F1: in reghdfe-comparable fits the two long double sums take the whole team by blocks of rows; the
         // column norms stay one task each, as before.
         const bool chunked_stats = detail::ols_comparable_scope_active() && fit_stats_chunked_enabled();
+        // The two norms of a column serve only the omission rule of the collinearity test below. The certificate has
+        // just formed the first one on these very columns, and the squares of a column's first rows bound the second
+        // from below: a column that they already place far above the threshold is kept without reading it twice.
+        std::vector<uint8_t> clearly_kept(norm_cols, 0);
+        if (detail::fused_passes_enabled() && detail::ols_comparable_scope_active() && with_fe && !cache_hit &&
+            !options_.capture_fe_collinear_ss_ratio && !detail::ordinary_audit_enabled() &&
+            X_use.outerStride() == X_use.rows() && X_use.cols() >= transformed_slope_cols &&
+            absorption.raw_original_columns != nullptr && absorption.raw_original_columns == X_use.data() &&
+            absorption.raw_original_norm_sq.size() > norm_cols) {
+            const Eigen::Index head = std::min<Eigen::Index>(transformed_X.rows(), 4096);
+            for (std::size_t j = 0; j < norm_cols; ++j) {
+                const double raw_ss = static_cast<double>(absorption.raw_original_norm_sq[j + 1]);
+                const double partial_ss = transformed_X.col(static_cast<Eigen::Index>(j)).head(head).squaredNorm();
+                clearly_kept[j] = hdfe::detail::ieee_finite(raw_ss) && hdfe::detail::ieee_finite(partial_ss) && raw_ss > 0.0 &&
+                                  partial_ss > 1024.0 * detail::kFeCollinearTol * raw_ss;
+            }
+        }
+#ifdef XHDFE_TIER_RAW_STATS
+        const bool use_raw_stats = raw_input.accepted && !chunked_stats && !cache_hit && !w_ptr && drop_intercept &&
+            reduced_pcg_status_ == 1 && reduced_pcg_discarded_iterations_ == 0 && absorption.iterations == 1 &&
+            absorption.precision_certified && X_use.outerStride() == y_use.size() &&
+            raw_input.matches(y_use.data(), X_use.data(), y_use.size(), X_use.cols()) && raw_plan.matches(threads, "fit_stats");
+#ifdef XHDFE_TIER_BUFFERS
+        if (c_ptr && c_ptr->borrowed() && (!use_raw_stats || tier_replaced_by_restart || n1_budget.used))
+            c_ptr->materialize("projection_recourse");
+#endif
+        raw_input.accepted = false;
+        if (use_raw_stats && raw_input.audit) {
+            int mismatches = 0;
+            const auto check_mean = [&](const char* kind, int col, double reference, double candidate) {
+                if (!detail::raw_same_word(reference, candidate)) {
+                    ++mismatches;
+                    std::ostringstream line;
+                    line << std::setprecision(17) << "cpu_profile label=tier_raw_mismatch kind=" << kind
+                         << " col=" << col << " reference=" << reference << " candidate=" << candidate << '\n';
+                    std::cerr << line.str();
+                }
+            };
+            check_mean("serial_mean", 0, weighted_mean(y_use, nullptr), raw_input.serial_y_mean);
+            for (int j = 0; j < detail::kRawColumns; ++j) {
+                const double reference = j == 0 ? fixed_chunk_weighted_mean(y_use, nullptr, threads) :
+                    fixed_chunk_weighted_mean(X_use.col(j - 1), nullptr, threads);
+                check_mean("fixed_mean", j, reference, raw_input.mean[j]);
+            }
+            if (mismatches) throw std::runtime_error("Raw mean differs from the original pass");
+            std::ostringstream terms;
+            terms << std::setprecision(17);
+            for (int j = 0; j < detail::kRawColumns; ++j)
+                terms << "tier_raw col=" << j << " mean=" << raw_input.mean[j]
+                      << " norm=" << raw_input.norm[j] << " sum=" << raw_input.sum[j] << '\n';
+            terms << "tier_raw serial_y_mean=" << raw_input.serial_y_mean << '\n';
+            std::cerr << terms.str();
+        }
+#endif
+#if HDFE_POST_ABSORB_ENABLED && defined(XHDFE_X87_PRECISION_CONTROL)
+        std::array<unsigned char, detail::kRawSlopes> clear_retention{};
+        std::array<double, detail::kRawSlopes> retained_partial{};
+        const auto retention_fp = current_fp_controls();
+        const bool retention_audit = detail::post_absorb_audit();
+        const bool retention_scope = detail::post_absorb_enabled() && use_raw_stats && tier_gram.post_absorb_paired &&
+            tier_gram.published && !tier_gram.consumed && tier_gram.groups == 2 && tier_gram.parts &&
+            !options_.capture_fe_collinear_ss_ratio && !detail::ordinary_audit_enabled() && !transformed_has_intercept &&
+            transformed_slope_cols == detail::kRawSlopes && y_use.size() > 0 && y_use.size() <= std::numeric_limits<int>::max() &&
+            tier_gram.rows == y_use.size() && tier_gram.y == absorption.y_tilde.data() && tier_gram.x == transformed_X.data() &&
+            X_use.innerStride() == 1 && transformed_X.innerStride() == 1 && transformed_X.outerStride() == y_use.size() &&
+            detail::post_absorb_nearest(retention_fp.mxcsr & ~0x3fu) &&
+            (retention_fp.x87 & 0x0c3fu) == 0x003fu &&
+            tier_gram.post_absorb_fp == (retention_fp.mxcsr & ~0x3fu);
+        int clear_count = 0;
+        if (retention_scope)
+            for (int j = 0; j < detail::kRawSlopes; ++j) {
+                retained_partial[j] = (*tier_gram.parts)[0].xx[j * (j + 1) / 2 + j];
+                clear_retention[j] = detail::post_absorb_clear_retention(raw_input.norm[j + 1], retained_partial[j], detail::kFeCollinearTol);
+                clear_count += clear_retention[j] != 0;
+            }
+#endif
         if (chunked_stats) {
             opt::start(F::Stats);
             if (model_has_intercept) {
@@ -17095,14 +21422,16 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
             opt::accept(F::Stats, stats_tasks);
         }
-        run_serial_tasks_on_team(
-            (chunked_stats ? 0 : stats_tasks) + 2 * norm_cols,
-            [&](std::size_t task_index) {
-                const std::size_t task = chunked_stats ? task_index + stats_tasks : task_index;
+        const auto stats_task =
+            [&](std::size_t task) {
                 if (task == 0) {
                     if (model_has_intercept) {
                         total_tss = compute_total_sum_of_squares(
-                            y_use, w_ptr, &sum_weights_for_stats);
+                            y_use, w_ptr, &sum_weights_for_stats
+#ifdef XHDFE_TIER_RAW_STATS
+                            , use_raw_stats ? &raw_input.serial_y_mean : nullptr
+#endif
+                            );
                     } else {
                         total_tss = weighted_sum_of_squares(y_use, w_ptr);
                         sum_weights_for_stats =
@@ -17112,17 +21441,82 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     within_tss = weighted_sum_of_squares(absorption.y_tilde, w_ptr);
                 } else {
                     const std::size_t j = (task - stats_tasks) / 2;
+                    if (clearly_kept[j]) return;
+#if HDFE_POST_ABSORB_ENABLED && defined(XHDFE_X87_PRECISION_CONTROL)
+                    if (retention_scope && clear_retention[j] && !retention_audit) return;
+#endif
                     if ((task - stats_tasks) % 2 == 0) {
                         raw_ss_by_col[j] = X_use.col(j).squaredNorm();
                     } else {
                         tilde_ss_by_col[j] = transformed_X.col(j).squaredNorm();
                     }
                 }
-            },
-            tuned.num_threads, *tuned.parallel_observer);
-        if (!with_fe) {
+            };
+        // These outputs survive the guarded interval from the first norm to
+        // the last possible consumer of the deferred tasks.
+        std::vector<int> kept_slope_cols;
+        std::vector<int> omitted_slope_cols;
+        std::vector<int> omitted_fe_slope_cols;
+        std::vector<int> omitted_rank_slope_cols;
+        Eigen::VectorXd fe_collinear_ss_ratio;
+        Eigen::MatrixXd xtx_used;
+        Eigen::VectorXd xty_used;
+        bool have_precomputed = false;
+        bool centring_lost = false;
+        // The normal equations of a one-way clustered fit, formed once by the collinearity pass (below) for the OLS.
+        Eigen::MatrixXd cluster_xtx_used;
+        Eigen::VectorXd cluster_xty_used;
+        bool have_cluster_moments = false;
+        bool extended_cluster_reuse = false;
+        detail::ExtendedGramTeam gram_team;
+        const auto can_extend_gram_reuse = [&] {
+            // On CUDA in ordinary fits only: not in the one that group() collapses.
+            return kExtendedGramReuseSupported && !w_ptr && host_passes() && !cpu_restarted &&
+                   !(cuda_requested && collapsed_group) &&
+                   (cuda_requested || (!absorption.gpu_attempted && !absorption.gpu_used)) &&
+                   detail::ols_parallel_moments_enabled(static_cast<int>(absorption.y_tilde.size()),
+                                                        tuned.num_threads_explicit, w_ptr) &&
+                   detail::ols_comparable_scope_active();
+        };
+        const auto extend_gram_reuse = [&] {
+            return can_extend_gram_reuse() && collinearity_fixed_enabled() && gram_reuse_narrow_enabled(controls);
+        };
+        BesideStats* beside = nullptr;
+#ifdef HDFE_FIT_STATS_BESIDE
+        std::optional<BesideStats> stats;
+        if (allow_beside && !cpu_restarted && !chunked_stats && norm_cols > 0 &&
+            (cuda_requested || (!absorption.gpu_attempted && !absorption.gpu_used))) {
+            const auto fp = current_fp_controls();
+            if (fp.traps_masked()) beside = &stats.emplace(stats_task, stats_tasks, fp, beside_requested);
+        }
+        const auto finish_stats = [&] {
+            if (beside->pending) {
+                beside->pending = false;
+                run_serial_tasks_on_team(stats_tasks, stats_task, tuned.num_threads, *tuned.parallel_observer);
+            }
+            if (!with_fe) within_tss = total_tss;
+        };
+        try {
+#endif
+        const std::size_t skip_stats = chunked_stats || beside ? stats_tasks : 0;
+        run_serial_tasks_on_team(
+            stats_tasks - skip_stats + 2 * norm_cols,
+            [&](std::size_t t) { stats_task(t + skip_stats); },
+            tuned.num_threads, *tuned.parallel_observer, beside ? stats_tasks : 0);
+        if (!with_fe && !beside) {
             within_tss = total_tss;
         }
+#ifdef XHDFE_TIER_RAW_STATS
+        if (use_raw_stats) {
+            if (raw_input.audit) {
+                const double old_tss = compute_total_sum_of_squares(y_use, nullptr);
+                if (!detail::raw_same_word(old_tss, total_tss)) throw std::runtime_error("Raw centred TSS differs");
+            }
+            if (cpu_profile_enabled() || raw_input.audit)
+                std::cerr << "cpu_profile label=tier_raw_tss used=1 mean_checked=" << (raw_input.audit ? 12 : 0)
+                          << " tss_checked=" << (raw_input.audit ? 1 : 0) << " mismatches=0\n";
+        }
+#endif
         cpu_profile_log_elapsed("fit_stats", stats_t0);
         if (!cached_savefe && read_env_bool("XHDFE_DEBUG_SOLVER").value_or(false)) {
             std::cerr << "xhdfe solver: use_krylov=" << (tuned.use_krylov ? 1 : 0)
@@ -17138,12 +21532,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         // Stata/reghdfe-style collinearity with absorbed fixed effects:
         // after partialling-out, regressors with near-zero variation are omitted.
         constexpr double kFeCollinearTol = detail::kFeCollinearTol;
-        const double rank_collinear_tol = std::max(1e-6, tuned.tol * 10.0);
-        std::vector<int> kept_slope_cols;
-        std::vector<int> omitted_slope_cols;
-        std::vector<int> omitted_fe_slope_cols;
-        std::vector<int> omitted_rank_slope_cols;
-        Eigen::VectorXd fe_collinear_ss_ratio;
+        const double rank_collinear_tol = rank_collinear_threshold(tuned);
         if (options_.capture_fe_collinear_ss_ratio) {
             fe_collinear_ss_ratio.resize(transformed_slope_cols);
         }
@@ -17151,7 +21540,33 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         omitted_slope_cols.reserve(static_cast<std::size_t>(std::max(0, transformed_slope_cols)));
         const auto collinearity_t0 = std::chrono::steady_clock::now();
         std::optional<bool> exact_single_level_projection;
+#if HDFE_POST_ABSORB_ENABLED && defined(XHDFE_X87_PRECISION_CONTROL)
+        const auto report_retention = [&](int j, double raw_ss, double tilde_ss, bool retained, bool mismatch) {
+            if (retention_scope && retention_audit)
+                std::fprintf(stderr, "cpu_profile label=post_absorb_collinear col=%d partial=%.17g raw_norm=%.17g eigen_raw=%.17g eigen_tilde=%.17g clear=%d retained=%d mismatch=%d\n",
+                    j, retained_partial[j], raw_input.norm[j + 1], raw_ss, tilde_ss, clear_retention[j] != 0, retained, mismatch);
+        };
+#endif
         for (int j = 0; j < transformed_slope_cols; ++j) {
+            if (clearly_kept[static_cast<std::size_t>(j)]) {
+                kept_slope_cols.push_back(j);
+                continue;
+            }
+#if HDFE_POST_ABSORB_ENABLED && defined(XHDFE_X87_PRECISION_CONTROL)
+            if (retention_scope && clear_retention[j]) {
+                if (retention_audit) {
+                    const double raw_ss = raw_ss_by_col[static_cast<std::size_t>(j)];
+                    const double tilde_ss = tilde_ss_by_col[static_cast<std::size_t>(j)];
+                    const bool finite = detail::ieee_finite(raw_ss) && detail::ieee_finite(tilde_ss);
+                    const bool possibly_collinear = finite && (raw_ss <= 0.0 ? tilde_ss <= kFeCollinearTol
+                        : tilde_ss <= kFeCollinearTol * raw_ss);
+                    report_retention(j, raw_ss, tilde_ss, true, possibly_collinear);
+                    if (possibly_collinear) throw std::runtime_error("Clear retention differs from the original Eigen test");
+                }
+                kept_slope_cols.push_back(j);
+                continue;
+            }
+#endif
             const double raw_ss = raw_ss_by_col[static_cast<std::size_t>(j)];
             const double tilde_ss = tilde_ss_by_col[static_cast<std::size_t>(j)];
             if (options_.capture_fe_collinear_ss_ratio) {
@@ -17165,7 +21580,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             bool collinear =
                 finite && (raw_ss <= 0.0 ? (tilde_ss <= kFeCollinearTol)
                                          : (tilde_ss <= kFeCollinearTol * raw_ss));
-            if (collinear && model_has_intercept && raw_ss > 0.0 && tilde_ss > 0.0) {
+            if (collinear && tuned.fe_collinear_centred && raw_ss > 0.0 && tilde_ss > 0.0) {
                 // A level shift is absorbed by any constant in the model, so
                 // the relevant scale of the column is its variation about the
                 // mean: X = 1e14 + a must not be omitted when a varies within
@@ -17180,7 +21595,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     std::numeric_limits<double>::epsilon() * raw_ss;
                 collinear = !(centered_ss > 0.0) ||
                             tilde_ss <= kFeCollinearTol * centered_ss ||
-                            tilde_ss <= rounding_floor;
+                            tilde_ss <= rounding_floor ||
+                            tilde_ss <= tuned.fe_collinear_projection_floor * raw_ss;
             }
             // C1 (8dec2026): audit mode first applies the centred scale above, as the ordinary branch does,
             // and only a column still collinear goes to the proof.
@@ -17198,6 +21614,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 collinear=require_safe_fe_omission(X_use.col(j),raw_ss,tilde_ss,fes_use,
                     omission_slope_terms,model_has_intercept,j+1,verified);
             }
+#if HDFE_POST_ABSORB_ENABLED && defined(XHDFE_X87_PRECISION_CONTROL)
+            report_retention(j, raw_ss, tilde_ss, !collinear, false);
+#endif
             if (collinear) {
                 omitted_fe_slope_cols.push_back(j);
                 omitted_slope_cols.push_back(j);
@@ -17206,23 +21625,38 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
         }
 
+#if HDFE_POST_ABSORB_ENABLED && defined(XHDFE_X87_PRECISION_CONTROL)
+        if (cpu_profile_enabled() || retention_audit) {
+            const long long words = 2LL * clear_count * y_use.size();
+            std::fprintf(stderr, "cpu_profile label=post_absorb_collinearity used=%d reason=%s cols=%d clear_cols=%d logical_avoided_words=%lld audit=%d audit_words=%lld mismatches=0\n",
+                clear_count > 0, retention_scope ? "none" : detail::post_absorb_enabled() ? "scope" : "disabled",
+                transformed_slope_cols, clear_count, words, retention_audit, retention_audit ? words : 0LL);
+        }
+#endif
         cpu_profile_log_elapsed("collinearity_scales", collinearity_t0);
-        Eigen::MatrixXd xtx_used;
-        Eigen::VectorXd xty_used;
-        bool have_precomputed = false;
-        // The normal equations of a one-way clustered fit, formed once by the collinearity pass (below) for the OLS.
-        Eigen::MatrixXd cluster_xtx_used;
-        Eigen::VectorXd cluster_xty_used;
-        bool have_cluster_moments = false;
+#if HDFE_LOCAL_CLUSTER_SCORES_ENABLED
+        detail::SmallClusterPlan small_cluster;
+#endif
 
         // Detect remaining linear dependencies among kept slopes (including intercept collinearity).
+        const bool check_centring = !with_fe && transformed_has_intercept &&
+                                    !has_slopes_use && !collapsed_group && !wants_iv;
         const bool use_precomputed = (!wants_iv && tuned.se_type != StandardErrorType::Cluster);
         if (use_precomputed) {
             const int k_initial = static_cast<int>(kept_slope_cols.size());
             const int intercept_col = transformed_has_intercept ? (transformed_full_cols - 1) : -1;
+            // Omissions may bring even a wider design into the 9..64 range.
+            // Keep the option read and the actual decision at the final width.
+            // On CUDA the switch is read before anything is prepared, so off keeps the former pass whole.
+            const bool check_team = k_initial > 8 && !transformed_has_intercept && !tuned.num_threads_explicit &&
+                                    (!c_ptr || c_ptr->empty()) &&
+                                    (cuda_requested ? extend_gram_reuse() : can_extend_gram_reuse());
+            if (cuda_requested && check_team && cpu_profile_enabled())
+                std::fprintf(stderr, "cpu_profile label=gram_reuse_team prepared=1 columns=%d\n", k_initial);
             const CrossproductResult cp = compute_crossproducts_selected(
                 absorption.y_tilde, transformed_X, kept_slope_cols, intercept_col, w_ptr,
-                options_.fit_intercept, tuned.num_threads, tuned.parallel_observer);
+                options_.fit_intercept, tuned.num_threads, tuned.parallel_observer, beside,
+                check_team ? &gram_team : nullptr);
 
             std::vector<int> keep_positions;
             keep_positions.reserve(kept_slope_cols.size());
@@ -17240,13 +21674,17 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     gram.noalias() -= (cross * cross.transpose()) / denom;
                 }
                 bool rank_separated = true;
+                std::vector<uint8_t> lost_columns;
                 const Eigen::VectorXd uncentered_diagonal =
                     cp.xtx.diagonal().head(k_initial);
                 std::vector<uint8_t> drop_mask =
                     compute_rank_collinearity_mask_from_gram(
                         gram, kept_slope_cols, rank_collinear_tol,
                         options_.collinear_priority, &rank_separated,
-                        &uncentered_diagonal);
+                        &uncentered_diagonal, check_centring ? &lost_columns : nullptr);
+                if (centring_misled_screening(transformed_X, kept_slope_cols, w_ptr, drop_mask, lost_columns,
+                                              gram, uncentered_diagonal))
+                    rank_separated = false;
                 if (!rank_separated) {
                     drop_mask = precise_rank_mask_with_anchor(
                         transformed_X, kept_slope_cols, w_ptr, options_.fit_intercept,
@@ -17291,18 +21729,51 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
             have_precomputed = true;
         } else if (!kept_slope_cols.empty()) {
-            // A one-way clustered reghdfe-comparable fit with more than eight columns, no intercept column and
-            // explicit threads (so that the OLS forms its normal equations on its parallel branch): the
-            // collinearity pass, in local tables, also forms X'y, and the OLS takes that pass's X'X and X'y
-            // (run_ols_with_moments) instead of forming them again over the same rows.
+            // The one-way clustered gate uses the width before the rank decision. The original
+            // shape still governs the warning, including the kernels of moment_kernels.hpp.
             const int gram_p = static_cast<int>(kept_slope_cols.size());
-            // Unweighted only: with weights the bit proof of 6 December found different bits (weighted one-way
-            // clustered designs), so there the OLS forms its own normal equations as before.
-            const bool gram_reuse = !wants_iv && tuned.se_type == StandardErrorType::Cluster && c_ptr &&
+            // With weights only where the kernels form both: the bit proof of 6 December found that the loops of the two
+            // passes give other bits (weighted one-way clustered designs).
+            const bool gram_kernels = HDFE_MOMENT_KERNELS && gram_p <= kGramKernelColumns && detail::fused_passes_enabled();
+            const bool gram_shape = !wants_iv && tuned.se_type == StandardErrorType::Cluster && c_ptr &&
                                     c_ptr->size() == 1 && !transformed_has_intercept && rank_anchor_col < 0 &&
-                                    w_ptr == nullptr && gram_p > 8 && gram_p <= kLocalGramMax &&
-                                    tuned.num_threads_explicit && detail::ols_comparable_scope_active() &&
+                                    gram_p <= kLocalGramMax;
+            const bool wide_gram_shape = gram_shape && (gram_kernels || (w_ptr == nullptr && gram_p > 8));
+            const bool wide_gram_reuse = wide_gram_shape && tuned.num_threads_explicit && detail::ols_comparable_scope_active() &&
                                     collinearity_fixed_enabled();
+            if (wide_gram_shape && !tuned.num_threads_explicit && tuned.num_threads > 1 &&
+                detail::ols_comparable_scope_active() && collinearity_fixed_enabled())
+                opt::tuning("wide_gram_requires_explicit", 1, opt::Automatic);
+            extended_cluster_reuse = gram_shape && !wide_gram_reuse && extend_gram_reuse();
+#if HDFE_LOCAL_CLUSTER_SCORES_ENABLED
+            const bool small_shape = gram_p == 2 && transformed_slope_cols == 2 && kept_slope_cols[0] == 0 &&
+                kept_slope_cols[1] == 1 && !transformed_has_intercept && rank_anchor_col < 0 && drop_intercept &&
+                options_.fit_intercept && !wants_iv && !has_instruments && !w_ptr && input_slope_terms.empty() &&
+                !options_.retain_fixed_effects && !options_.refine_stored_residuals && !options_.save_groupvar &&
+                !options_.capture_fe_collinear_ss_ratio && !grouped_call_mark_ && !suppress_auto_routing_retry_ &&
+                !cache_hit && !fe_cache_hit && !allow_cache_read && !allow_cache_write && !allow_profile_write &&
+                abs_cache_cfg.mode == "off" && fe_cache_cfg.mode == "off" && mobility_cfg.mode == "off" &&
+                reduced_pcg_status_ == 1 && reduced_pcg_discarded_iterations_ == 0 && absorption.precision_certified &&
+                !n1_budget.used && !tier_replaced_by_restart && !detail::n1_capture_active &&
+                !gpu_backend_env_requested() && detail::effective_gpu_backend() == detail::GpuBackend::Cpu &&
+                !absorption.gpu_attempted && !absorption.gpu_used && fes_use.size() == 2 && absorption.fe_levels.size() == 2 &&
+                absorption.fe_levels[0] >= absorption.fe_levels[1] && tuned.se_type == StandardErrorType::Cluster &&
+                c_ptr && c_ptr->size() == 1 && c_ptr->front().size() == y_use.size() && fes_use[0].size() == y_use.size() &&
+                y_use.size() > 0 && y_use.size() <= std::numeric_limits<int>::max() && transformed_X.outerStride() == y_use.size() &&
+                transformed_X.innerStride() == 1;
+            const bool small_scope = small_shape && tuned.num_threads_explicit && detail::ols_comparable_scope_active() &&
+                !omp_in_parallel() && collinearity_fixed_enabled();
+            if (small_shape && !tuned.num_threads_explicit && tuned.num_threads > 1 && detail::ols_comparable_scope_active() &&
+                !omp_in_parallel() && collinearity_fixed_enabled())
+                opt::tuning("small_cluster_requires_explicit", 1, opt::Automatic);
+            const bool small_gram_reuse = small_scope && small_cluster.prepare(c_ptr->front().data(), fes_use[0].data(),
+                static_cast<int>(y_use.size()), tuned.num_threads, deterministic_moment_chunk_count(y_use.size()));
+            if (small_scope && !small_gram_reuse && cpu_profile_enabled())
+                std::cerr << "cpu_profile label=small_cluster_gram used=0 reason=admission\n";
+            const bool gram_reuse = wide_gram_reuse || small_gram_reuse || extended_cluster_reuse;
+#else
+            const bool gram_reuse = wide_gram_reuse || extended_cluster_reuse;
+#endif
             Eigen::MatrixXd gram_xtx;
             Eigen::VectorXd gram_xty;
             const std::vector<uint8_t> drop_mask = compute_rank_collinearity_mask(
@@ -17311,7 +21782,17 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 w_ptr, rank_collinear_tol, tuned.num_threads,
                 options_.collinear_priority, tuned.parallel_observer, rank_anchor_col,
                 gram_reuse ? &absorption.y_tilde : nullptr, gram_reuse ? &gram_xtx : nullptr,
-                gram_reuse ? &gram_xty : nullptr);
+                gram_reuse ? &gram_xty : nullptr
+#ifdef XHDFE_TIER_FUSED_GRAM
+                , gram_reuse && reduced_pcg_status_ == 1 && absorption.iterations == 1 &&
+                      absorption.precision_certified && !cache_hit && reduced_pcg_discarded_iterations_ == 0
+                      ? &tier_gram : nullptr
+#endif
+#if HDFE_LOCAL_CLUSTER_SCORES_ENABLED
+                , small_gram_reuse ? &small_cluster : nullptr
+#endif
+                , beside, extended_cluster_reuse ? &gram_team : nullptr,
+                check_centring ? &centring_lost : nullptr);
 
             std::vector<int> gram_positions;
             std::vector<int> new_kept;
@@ -17328,7 +21809,12 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     gram_positions.push_back(static_cast<int>(pos));
                 }
             }
-            if (gram_reuse && gram_xtx.rows() == gram_p && gram_xty.size() == gram_p) {
+            if (gram_reuse && (!extended_cluster_reuse || gram_team.threads != 0) &&
+                gram_xtx.rows() == gram_p && gram_xty.size() == gram_p
+#if HDFE_LOCAL_CLUSTER_SCORES_ENABLED
+                && (!small_gram_reuse || (small_cluster.moments_ready && gram_positions.size() == 2))
+#endif
+                ) {
                 const int used = static_cast<int>(gram_positions.size());
                 cluster_xtx_used.resize(used, used);
                 cluster_xty_used.resize(used);
@@ -17341,13 +21827,33 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
                 have_cluster_moments = true;
             }
+#if HDFE_LOCAL_CLUSTER_SCORES_ENABLED
+            if (!have_cluster_moments) small_cluster.moments_ready = small_cluster.ready = false;
+#endif
             kept_slope_cols.swap(new_kept);
             omitted_rank_slope_cols.insert(omitted_rank_slope_cols.end(),
                                            new_omitted.begin(), new_omitted.end());
             omitted_slope_cols.insert(omitted_slope_cols.end(),
                                       new_omitted.begin(), new_omitted.end());
         }
+#ifdef XHDFE_TIER_FUSED_GRAM
+        const bool fused_gram_for_rank = tier_gram.consumed;
+        tier_gram.discard();
+#endif
+#ifdef HDFE_FIT_STATS_BESIDE
+        // Empty designs may bypass both regions. Without FE the one sum
+        // supplies both statistics, also when the region did run.
+        if (beside) finish_stats();
+#endif
         cpu_profile_log_elapsed("collinearity", collinearity_t0);
+#ifdef HDFE_FIT_STATS_BESIDE
+        } catch (...) {
+            // Preserve the original ordering even if norms, omission checks
+            // or product setup failed before any sum could start.
+            if (beside && beside->pending) finish_stats();
+            throw;
+        }
+#endif
 
         // Build the design matrix actually used in OLS/IV:
         // (kept slopes) [+ intercept column if present].
@@ -17402,7 +21908,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             if (passes->want_pair && network_scores_for_pass && network_scores_for_pass->geometry &&
                 design_identity && !transformed_has_intercept &&
                 !wants_iv && !w_ptr && options_.fit_intercept && transformed_X_used.cols() > 0 &&
-                transformed_X_used.cols() == X_use.cols() && network_scores_for_pass->clusters == c_ptr) {
+                transformed_X_used.cols() == X_use.cols() && network_scores_for_pass->clusters == owned_clusters(c_ptr)) {
                 passes->network = network_scores_for_pass.get();
             }
         }
@@ -17413,11 +21919,12 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         Eigen::MatrixXd iv_score_low_storage;
         Eigen::VectorXd iv_intercept_covariance;
         detail::OlsWideCovariance iv_covariance_wide;
-        detail::DkraayInfluences iv_dkraay_influences;
+        detail::DkraayInfluences dkraay_influences;
         const bool centre_ols_response = !with_fe && transformed_has_intercept &&
             !has_slopes_use && !grouped_call_mark_ && !w_ptr && !tuned.weights_are_frequencies &&
             tuned.dkraay_bandwidth < 0 && options_.tolerance_mode == ToleranceMode::ReghdfeComparable;
         const auto ols_t0 = std::chrono::steady_clock::now();
+        const detail::OlsDeviceFitScope ols_device_fit(absorption.gpu_used && !cpu_restarted && !collapsed_group && host_passes());
         if (!wants_iv) {
             if (transformed_X_used.cols() == 0) {
                 // Degenerate case: all regressors were collinear after partialling-out.
@@ -17440,8 +21947,15 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 if (tuned.se_type == StandardErrorType::Cluster) {
                     if (!c_ptr || c_ptr->empty())
                         throw std::runtime_error("Cluster-robust errors requested but no cluster variables were provided");
-                    const auto counts = compute_cluster_counts(*c_ptr);
-                    empty.num_clusters = *std::min_element(counts.begin(), counts.end());
+#ifdef HDFE_STATA_CLUSTER_VIEW
+                    if (c_ptr->borrowed()) {
+                        empty.num_clusters = count_unique_ids(c_ptr->front());
+                    } else
+#endif
+                    {
+                        const auto counts = compute_cluster_counts(*legacy_clusters(c_ptr));
+                        empty.num_clusters = *std::min_element(counts.begin(), counts.end());
+                    }
                     if (c_ptr->size() == 1 && empty.num_clusters > 1 && nobs_effective > 0.0)
                         empty.cov_scale = static_cast<double>(empty.num_clusters) / (empty.num_clusters-1.0) *
                             (nobs_effective-1.0) / nobs_effective;
@@ -17465,21 +21979,45 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     throw std::runtime_error(
                         "Cluster-robust errors requested but no cluster variables were provided");
                 }
-                if (centre_ols_response && c_ptr->size() <= 2) {
+                if (centring_lost && tuned.dkraay_bandwidth >= 0 && c_ptr->size() == 1) {
+                    // The inverse in the original coordinates has lost the regressor's own
+                    // variation: the influences come from the wide factorisation.
+                    ols_result = detail::run_ols_dkraay_wide(
+                        absorption.y_tilde, transformed_X_used, w_ptr, c_ptr->front(),
+                        total_tss, within_tss, nobs_effective, tuned.parallel_observer,
+                        dkraay_influences);
+                } else if (centre_ols_response && c_ptr->size() <= 2) {
                     ols_result = detail::run_ols_cluster_with_response_origin(
-                        absorption.y_tilde, transformed_X_used, *c_ptr, total_tss, within_tss,
+                        absorption.y_tilde, transformed_X_used, *legacy_clusters(c_ptr), total_tss, within_tss,
                         tuned.ssc_g_df, tuned.ssc_g_adj, nobs_effective,
                         tuned.num_threads_explicit, tuned.parallel_observer, passes);
                     log_cluster_passes_ols(passes);
                 } else if (c_ptr->size() == 1) {
+#ifdef HDFE_FIT_CLUSTER_VIEW
+                    if (cluster_profile && c_ptr->borrowed())
+                        std::cerr << "cpu_profile label=cluster_view_ols same="
+                                  << (c_ptr->front().data() == fes_use[buffers->d].data()) << " rows=" << y_use.size() << '\n';
+#endif
                     if (have_cluster_moments && cluster_xtx_used.rows() == transformed_X_used.cols() &&
                         cluster_xty_used.size() == transformed_X_used.cols()) {
+#ifdef XHDFE_TIER_FUSED_GRAM
+                        if (fused_gram_for_rank && cpu_profile_enabled())
+                            std::cerr << "cpu_profile label=tier_gram_ols used=1 columns=" << transformed_X_used.cols() << '\n';
+#endif
+#if HDFE_LOCAL_CLUSTER_SCORES_ENABLED
+                        const bool local_cluster_authorized = fused_gram_for_rank && c_ptr->borrowed() &&
+                            c_ptr->front().data() == fes_use[0].data() && tuned.tolerance_mode == ToleranceMode::ReghdfeComparable;
+#endif
                         ols_result = detail::run_ols_with_moments(absorption.y_tilde, transformed_X_used, w_ptr,
                                                                   &(*c_ptr)[0], tuned.se_type, total_tss,
                                                                   within_tss, nobs_effective, false,
                                                                   tuned.num_threads_explicit,
                                                                   tuned.parallel_observer, cluster_xtx_used,
-                                                                  cluster_xty_used);
+                                                                  cluster_xty_used, extended_cluster_reuse ? &gram_team : nullptr
+#if HDFE_LOCAL_CLUSTER_SCORES_ENABLED
+                                                                  , local_cluster_authorized, small_cluster.moments_ready ? &small_cluster : nullptr
+#endif
+                                                                  );
                     } else {
                         ols_result = detail::run_ols(absorption.y_tilde, transformed_X_used, w_ptr, &(*c_ptr)[0],
                                                      tuned.se_type, total_tss, within_tss, nobs_effective,
@@ -17487,7 +22025,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                                                      tuned.parallel_observer);
                     }
                 } else {
-                    ols_result = detail::run_ols_multiway(absorption.y_tilde, transformed_X_used, w_ptr, c_ptr,
+                    ols_result = detail::run_ols_multiway(absorption.y_tilde, transformed_X_used, w_ptr, legacy_clusters(c_ptr),
                                                          tuned.se_type, total_tss, within_tss,
                                                          tuned.ssc_g_df, tuned.ssc_g_adj, nobs_effective,
                                                          nullptr, tuned.num_threads_explicit,
@@ -17497,14 +22035,15 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             } else if (have_precomputed &&
                        xtx_used.rows() == transformed_X_used.cols() &&
                        xty_used.size() == transformed_X_used.cols()) {
-                // Above eight columns run_ols_fast_from_xtx forms the normal equations again over the same rows;
-                // in unweighted fits with explicit threads, no intercept column and the cross-products in local
-                // tables, the OLS takes these instead (run_ols_fast_from_xtx_moments).
-                const bool gram_reuse = w_ptr == nullptr && transformed_X_used.cols() > 8 &&
-                                        transformed_X_used.cols() <= kLocalGramMax && !transformed_has_intercept &&
-                                        tuned.num_threads_explicit && detail::ols_comparable_scope_active() &&
-                                        collinearity_fixed_enabled();
-                if (gram_reuse) {
+                // Without a cluster the gate uses the final width. Up to eight columns the
+                // fixed-size OLS already takes these products, even on the serial path.
+                const bool gram_shape = w_ptr == nullptr && transformed_X_used.cols() > 8 &&
+                                        transformed_X_used.cols() <= kLocalGramMax && !transformed_has_intercept;
+                const bool gram_reuse = gram_shape && tuned.num_threads_explicit &&
+                                        detail::ols_comparable_scope_active() && collinearity_fixed_enabled();
+                const bool extended_reuse = gram_shape && !tuned.num_threads_explicit &&
+                                            (!c_ptr || c_ptr->empty()) && extend_gram_reuse() && gram_team.threads != 0;
+                if (gram_reuse || extended_reuse) {
                     ols_result = detail::run_ols_fast_from_xtx_moments(absorption.y_tilde, transformed_X_used, w_ptr,
                                                                        tuned.se_type, total_tss, within_tss,
                                                                        xtx_used, xty_used, nobs_effective,
@@ -17512,7 +22051,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                                                                        tuned.num_threads_explicit,
                                                                        tuned.parallel_observer,
                                                                        centre_ols_response &&
-                                                                           (!c_ptr || c_ptr->empty()));
+                                                                           (!c_ptr || c_ptr->empty()), extended_reuse ? &gram_team : nullptr);
                 } else {
                 ols_result = detail::run_ols_fast_from_xtx(absorption.y_tilde, transformed_X_used, w_ptr,
                                                            tuned.se_type, total_tss, within_tss,
@@ -17559,15 +22098,55 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 throw std::runtime_error(
                     "All endogenous regressors are collinear after partialling-out");
             }
-            Eigen::MatrixXd X_endog = select_columns(transformed_X_used, active_endog_cols);
             const int exogenous_cols = static_cast<int>(transformed_X_used.cols()) -
                                        static_cast<int>(active_endog_cols.size());
-            Eigen::MatrixXd instrument_matrix(instrument_slice.rows(),
-                                              exogenous_cols + instrument_slice.cols());
             std::vector<bool> is_endogenous(static_cast<std::size_t>(transformed_X_used.cols()), false);
             for (const int index : active_endog_cols) {
                 is_endogenous[static_cast<std::size_t>(index)] = true;
             }
+            // Fits in the comparable scope read the first stage by columns, on the team, and copy only the design
+            // that the fitted values enter; the others, and the designs it leaves, form the matrices below.
+            const Eigen::Index iv_rows = transformed_X_used.rows();
+            Eigen::MatrixXd& second_stage = iv_score_X_storage;
+            const auto copy_design = [&](bool with_endogenous) {
+                second_stage.resize(iv_rows, transformed_X_used.cols());
+                for (int column = 0; column < transformed_X_used.cols(); ++column) {
+                    if (with_endogenous || !is_endogenous[static_cast<std::size_t>(column)]) {
+                        copy_values_by_blocks(transformed_X_used.data() + column * transformed_X_used.outerStride(),
+                                              second_stage.col(column).data(), iv_rows, threads, tuned.parallel_observer);
+                    }
+                }
+            };
+            bool projected_by_columns = false;
+            if (detail::ols_comparable_scope_active() && detail::fused_passes_enabled() && !transformed_has_intercept &&
+                exogenous_cols + instrument_slice.cols() > 0) {
+                std::vector<const double*> first_stage;
+                for (int column = 0; column < transformed_X_used.cols(); ++column) {
+                    if (!is_endogenous[static_cast<std::size_t>(column)]) {
+                        first_stage.push_back(transformed_X_used.data() + column * transformed_X_used.outerStride());
+                    }
+                }
+                for (Eigen::Index column = 0; column < instrument_slice.cols(); ++column) {
+                    first_stage.push_back(instrument_slice.data() + column * instrument_slice.outerStride());
+                }
+                std::vector<const double*> every = first_stage;
+                std::vector<double*> fitted_columns;
+                copy_design(false);
+                for (const int index : active_endog_cols) {
+                    every.push_back(transformed_X_used.data() + index * transformed_X_used.outerStride());
+                    fitted_columns.push_back(second_stage.col(index).data());
+                }
+                const CrossproductResult moments = crossproducts_of_columns(
+                    absorption.y_tilde, every, static_cast<int>(every.size()), w_ptr, false, threads,
+                    tuned.parallel_observer);
+                projected_by_columns = detail::project_endogenous_columns(
+                    first_stage, exogenous_cols, moments.xtx, iv_rows, fitted_columns, threads, tuned.parallel_observer);
+            }
+            Eigen::MatrixXd projected_low;
+            if (!projected_by_columns) {
+            const Eigen::MatrixXd X_endog = select_columns(transformed_X_used, active_endog_cols);
+            Eigen::MatrixXd instrument_matrix(instrument_slice.rows(),
+                                              exogenous_cols + instrument_slice.cols());
             int cursor = 0;
             for (int column = 0; column < transformed_X_used.cols(); ++column) {
                 if (!is_endogenous[static_cast<std::size_t>(column)]) {
@@ -17582,12 +22161,10 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 throw std::runtime_error(
                     "Instrument matrix is empty after combining exogenous regressors and user-supplied instruments");
             }
-            Eigen::MatrixXd projected_low;
-            Eigen::MatrixXd projected =
+            const Eigen::MatrixXd projected =
                 detail::project_endogenous(instrument_matrix, X_endog,
                                            exogenous_cols, w_ptr, tuned.parallel_observer, &projected_low);
-            iv_score_X_storage = transformed_X_used;
-            Eigen::MatrixXd& second_stage = iv_score_X_storage;
+            copy_design(true);
             if (projected_low.size()) {
                 iv_score_low_storage = Eigen::MatrixXd::Zero(second_stage.rows(), second_stage.cols());
             }
@@ -17596,6 +22173,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 if (projected_low.size()) {
                     iv_score_low_storage.col(active_endog_cols[static_cast<std::size_t>(idx)]) = projected_low.col(idx);
                 }
+            }
             }
             // 2SLS inference must use residuals from the ACTUAL regressors
             // (u = y - X b), not the projected second-stage design; the solve
@@ -17617,14 +22195,20 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         "Cluster-robust errors requested but no cluster variables were provided");
                 }
                 if (c_ptr->size() == 1) {
+#ifdef HDFE_STATA_CLUSTER_VIEW
+                    if (cluster_profile && c_ptr->borrowed())
+                        std::cerr << "cpu_profile label=cluster_view_ols same="
+                                  << (c_ptr->front().data() == fes_use[buffers->d].data())
+                                  << " rows=" << y_use.size() << " iv=1\n";
+#endif
                     ols_result = detail::run_ols_with_score_low(absorption.y_tilde, second_stage, w_ptr, &(*c_ptr)[0],
                                                  tuned.se_type, total_tss, within_tss, nobs_effective,
                                                  false, &iv_actual_X,
                                                  tuned.num_threads_explicit,
                                                  tuned.parallel_observer, score_low, means_ptr, intercept_ptr,
-                                                 tuned.dkraay_bandwidth >= 0 ? &iv_dkraay_influences : nullptr);
+                                                 tuned.dkraay_bandwidth >= 0 ? &dkraay_influences : nullptr);
                 } else {
-                    ols_result = detail::run_ols_multiway_with_score_low(absorption.y_tilde, second_stage, w_ptr, c_ptr,
+                    ols_result = detail::run_ols_multiway_with_score_low(absorption.y_tilde, second_stage, w_ptr, legacy_clusters(c_ptr),
                                                          tuned.se_type, total_tss, within_tss,
                                                          tuned.ssc_g_df, tuned.ssc_g_adj, nobs_effective,
                                                          &iv_actual_X, tuned.num_threads_explicit,
@@ -17650,7 +22234,50 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
 
         const auto post_t0 = std::chrono::steady_clock::now();
         auto post_phase_t0 = std::chrono::steady_clock::now();
+#ifdef XHDFE_TIER_BUFFERS
+        const bool tier_defer = c_ptr && c_ptr->borrowed() && use_raw_stats && !n1_budget.used &&
+            !tier_replaced_by_restart && !absorption.gpu_used && !w_ptr && !wants_iv && !has_slopes_use &&
+            !options_.retain_fixed_effects && !options_.refine_stored_residuals && !options_.save_groupvar &&
+            !cached_savefe && !cache_hit && !allow_cache_write && !detail::n1_capture_active &&
+            !detail::ordinary_audit_enabled() && absorption.precision_certified && absorption.iterations == 1 &&
+            ols_result.residuals.size() == y_use.size();
+        // C1 (credit overhead, 20dec2026): the same move outside the tier. Until it, results_.residuals is read
+        // only by the cached-savefe, retained-effect, refinement and cache-write branches this scope excludes;
+        // the P7 trace and the CUDA strict check read ols_result when deferred. Below
+        // kAssignByBlocksMinElements the copy it replaces is a plain assignment, outside every observed region.
+        const bool owned_defer = !tier_defer && has_fes &&
+            options_.tolerance_mode == ToleranceMode::ReghdfeComparable && !cuda_requested &&
+            !absorption.gpu_used && !grouped_call_mark_ && !suppress_auto_routing_retry_ && !w_ptr &&
+            !wants_iv && !has_instruments && !has_slopes_use && !options_.retain_fixed_effects &&
+            !options_.refine_stored_residuals && !options_.save_groupvar && !cached_savefe && !cache_hit &&
+            !allow_cache_write && !n1_budget.used && !tier_replaced_by_restart && !detail::n1_capture_active &&
+            !detail::ordinary_audit_enabled() && absorption.precision_certified &&
+            ols_result.residuals.size() == y_use.size() && y_use.size() < kAssignByBlocksMinElements;
+        const bool defer_residuals = tier_defer || owned_defer;
+        common_postprocessing(results_, *parallel_observer_, y_use, X_use, w_ptr, absorption.fe_levels,
+                              ols_result, defer_residuals);
+#elif defined(__linux__)
+        // The owned OLS vector remains live through inference. The branches
+        // that read or replace the published vector are excluded below.
+        bool move_requested = false;
+        const bool defer_residuals = residuals_move_enabled(controls, move_requested) && has_fes &&
+            options_.tolerance_mode == ToleranceMode::ReghdfeComparable && !joint_cuda_on_cpu &&
+            host_passes() && !cpu_restarted &&
+            (cuda_requested || (!absorption.gpu_attempted && !absorption.gpu_used)) &&
+            !grouped_call_mark_ && !suppress_auto_routing_retry_ && !w_ptr &&
+            !wants_iv && !has_instruments && !has_slopes_use && !options_.retain_fixed_effects &&
+            !options_.refine_stored_residuals && !options_.save_groupvar && !cached_savefe && !cache_hit &&
+            !allow_cache_read && !allow_cache_write && !skip_cache_read && !fe_cache_hit &&
+            abs_cache_cfg.mode == "off" && fe_cache_cfg.mode == "off" &&
+            !n1_budget.used && !tier_replaced_by_restart && !detail::n1_capture_active &&
+            !detail::ordinary_audit_enabled() && absorption.precision_certified &&
+            ols_result.residuals.size() == y_use.size() &&
+            residual_copy_covered(y_use.size(), *parallel_observer_);
+        common_postprocessing(results_, *parallel_observer_, y_use, X_use, w_ptr, absorption.fe_levels,
+                              ols_result, defer_residuals);
+#else
         apply_common_postprocessing(y_use, X_use, w_ptr, absorption.fe_levels, ols_result);
+#endif
         // Explicit intercept, or one spanned by absorbed levels (also under
         // noconstant); false only for noconstant fits without absorbed levels.
         results_.model_has_constant = model_has_intercept;
@@ -17809,23 +22436,55 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             results_.covariance = std::move(cov_full);
         }
 
+        Eigen::VectorXd fit_column_means;  // of X_use, by column
         if (drop_intercept) {
             post_phase_t0 = std::chrono::steady_clock::now();
             const int slope_cols = static_cast<int>(results_.coefficients.size());
             double denom = 0.0;
+#ifdef HDFE_F5_INTERCEPT_MEANS
+            const auto batch = intercept_means::try_batch(y_use, X_use, w_ptr, slope_cols,
+                                                          tuned, absorption, cuda_requested || joint_cuda_requested,
+                                                          cuda_requested && !cpu_restarted && !collapsed_group &&
+                                                              host_passes());
+            if (batch) denom = batch->sum_w;
+#endif
+#ifdef XHDFE_TIER_RAW_STATS
+            const bool raw_intercept = use_raw_stats && raw_plan.matches(threads, "intercept");
+            if (raw_intercept) denom = static_cast<double>(y_use.size());
+#endif
             const double y_mean =
+#ifdef HDFE_F5_INTERCEPT_MEANS
+                batch ? batch->values[0] :
+#endif
+#ifdef XHDFE_TIER_RAW_STATS
+                raw_intercept ? raw_input.mean[0] :
+#endif
                 fixed_chunk_weighted_mean(y_use, w_ptr, tuned.num_threads, &denom,
                                           tuned.parallel_observer);
             Eigen::VectorXd x_means = Eigen::VectorXd::Zero(slope_cols);
+#ifdef HDFE_F5_INTERCEPT_MEANS
+            if (batch) x_means = batch->values.tail(slope_cols);
+            else
+#endif
             if (slope_cols > 0 && denom > 0.0) {
                 for (int j = 0; j < slope_cols; ++j) {
                     x_means(j) =
+#ifdef XHDFE_TIER_RAW_STATS
+                        raw_intercept ? raw_input.mean[j + 1] :
+#endif
                         fixed_chunk_weighted_mean(X_use.col(j), w_ptr,
                                                   tuned.num_threads, nullptr,
                                                   tuned.parallel_observer);
                 }
             }
+#ifdef XHDFE_TIER_RAW_STATS
+            if (raw_intercept && cpu_profile_enabled())
+                std::cerr << "cpu_profile label=tier_raw_intercept means=" << slope_cols + 1 << '\n';
+#endif
             const double intercept = y_mean - x_means.dot(results_.coefficients);
+            if (denom > 0.0 && detail::fused_passes_enabled()) {
+                fit_column_means = x_means;  // the constant's covariance reads the same means
+            }
             const int out_cols = slope_cols + 1;
             results_.coefficients.conservativeResize(out_cols);
             results_.coefficients(out_cols - 1) = intercept;
@@ -17850,7 +22509,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
 
         const char* fe_recovery_method = "map";
         int recovery_route = 0;
+        bool settle_effects = savefe_tier_effects || cuda_finished;  // solved by another route than the sweeps
         bool used_mixed_savefe = false;
+        int recovery_limit = options_.max_iter;
         const double n1_reference_intercept = options_.fit_intercept && results_.coefficients.size()
             ? results_.coefficients[results_.coefficients.size() - 1] : 0.0;
         Eigen::VectorXd n1_partial;
@@ -17892,8 +22553,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
                 Eigen::VectorXd fe_total = Eigen::VectorXd::Zero(y_use.size());
                 for (const auto& effect : results_.fe_effects) fe_total.noalias() += effect;
-                const int ops = 2 * static_cast<int>(publication.beta.size()) +
-                    static_cast<int>(results_.fe_effects.size()) + 8;
+                const long double ops = 2.L * publication.beta.size() +
+                    results_.fe_effects.size() + 8;
                 const bool with_intercept = options_.fit_intercept;
                 const bool recentered = with_intercept && !savefe_projection_published;
                 const double shift = publication.intercept - n1_reference_intercept;
@@ -17938,22 +22599,143 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 if (!absorption.sweep_order_used.empty()) {
                     fe_opts.sweep_order_override = absorption.sweep_order_used;
                 }
+                std::vector<const detail::HeterogeneousSlopeTerm*> by_dim(fes_use.size(), nullptr);
+                for (const auto& slope : input_slope_terms) by_dim[slope.fe_index] = &slope;
+                std::vector<const detail::HeterogeneousSlopeTerm*> effective_by_dim(fes_use.size(), nullptr);
+                for (const auto& slope : slope_terms) effective_by_dim[slope.fe_index] = &slope;
+                const long double ops = 2.L * results_.coefficients.size() +
+                    fes_use.size() + 8;
+                // The published residual only has the accuracy requested of
+                // the absorber. This limit applies to reconstruction alone.
+                const double tolerance = std::max(options_.fe_tolerance, options_.tol);
+                if (!detail::ieee_finite(options_.fe_tolerance) ||
+                    !detail::ieee_finite(options_.tol) || tolerance < 0.0)
+                    throw std::runtime_error("savefe: invalid reconstruction tolerance; no estimates returned");
+#if defined(HDFE_USE_OPENMP) && defined(__x86_64__) && defined(XHDFE_X87_PRECISION_CONTROL)
+                struct RowEvidence {
+                    detail::N1ReconstructionEvidence fitted, exported;
+                };
+                std::vector<RowEvidence> evidence_rows;
+                const int n = static_cast<int>(y_use.size());
+                const int batch_size = std::min(n, 65536);
+                const int batch_chunks = detail::deterministic_parallel_chunk_count(batch_size);
+                const int team = std::min(tuned.num_threads, batch_chunks);
+                const FpControls controls = current_fp_controls();
+                if (team > 1 && tuned.parallel_observer && !omp_in_parallel() && controls.traps_masked() &&
+                    (tuned.num_threads_explicit || n >= kAssignByBlocksMinElements))
+                    evidence_rows.resize(batch_size);
+#endif
+                auto finalise = [&](MixedSavefeRecoveryResult& candidate) {
+                    return_shifted_slope_intercepts(*slope_rank_plan, slope_terms, candidate);
+                    center_mixed_savefe_effects(candidate.contributions, candidate.save_effects,
+                                                candidate.save_alpha_slot_by_dim, w_ptr,
+                                                options_.fit_intercept);
+                    // Retain the C normalisation and summation order for an
+                    // absorbed constant. A separately estimated one stays fixed.
+                    double intercept = n1_reference_intercept;
+                    if (drop_intercept) {
+                        Eigen::VectorXd total = Eigen::VectorXd::Zero(y_use.size());
+                        for (const auto& effect : candidate.contributions) total.noalias() += effect;
+                        Eigen::VectorXd linear = Eigen::VectorXd::Zero(y_use.size());
+                        if (slope_cols > 0) linear.noalias() = X_use * results_.coefficients.head(slope_cols);
+                        linear.noalias() += total;
+                        intercept = weighted_mean(y_use - linear, w_ptr);
+                    }
+                    const double shift = intercept - n1_reference_intercept;
+                    const auto add_row = [&](int i, detail::N1ReconstructionEvidence& fitted,
+                                             detail::N1ReconstructionEvidence& exported) noexcept {
+                        std::size_t slot = 0;
+                        double total = 0.0, saved_total = 0.0;
+                        detail::N1SlopeRoundoff fitted_terms, exported_terms;
+                        for (std::size_t dim = 0; dim < by_dim.size(); ++dim) {
+                            const double effect = candidate.contributions[dim][i];
+                            total += effect;
+                            const auto* slope = by_dim[dim];
+                            double contribution = 0.0;
+                            if (!slope || slope->include_intercept) {
+                                contribution = candidate.save_effects[slot++][i];
+                                exported_terms.add_intercept(contribution);
+                            }
+                            if (slope) {
+                                const double beta = candidate.save_effects[slot++][i];
+                                contribution += beta * slope->values[i];
+                                exported_terms.add_slope(beta, slope->values[i]);
+                                const long double product = fitted_terms.add_slope(
+                                    beta, effective_by_dim[dim]->values[i]);
+                                // The fitted intercept uses the effective variable, before
+                                // the rank-plan shift was undone in the exported intercept.
+                                if (slope->include_intercept)
+                                    fitted_terms.add_intercept(static_cast<long double>(effect) - product);
+                            } else {
+                                fitted_terms.add_intercept(effect);
+                            }
+                            saved_total += contribution;
+                        }
+                        const double canonical_partial = partial[i] - (drop_intercept ? n1_reference_intercept : 0.0);
+                        const double w = w_ptr ? (*w_ptr)[i] : 1.0;
+                        fitted.add(canonical_partial, total + shift, results_.residuals[i],
+                                   ols_result.residuals[i], w, ops, &fitted_terms);
+                        exported.add(canonical_partial, saved_total + shift, results_.residuals[i],
+                                     ols_result.residuals[i], w, ops, &exported_terms);
+                    };
+                    detail::N1ReconstructionEvidence fitted, exported;
+#if defined(HDFE_USE_OPENMP) && defined(__x86_64__) && defined(XHDFE_X87_PRECISION_CONTROL)
+                    if (!evidence_rows.empty()) {
+                        // Form one row at a time, never a partial sum. The caller
+                        // adds the six long-double terms in the original row order.
+                        tuned.parallel_observer->begin_region(team);
+#pragma omp parallel num_threads(team)
+                        {
+                            const ScopedFpControls scope(controls);
+                            for (int first = 0; first < n;) {
+                                const int count = std::min(batch_size, n - first);
+                                const int chunks = std::min(batch_chunks, count);
+#pragma omp for schedule(static)
+                                for (int b = 0; b < chunks; ++b) {
+                                    tuned.parallel_observer->observe_work();
+                                    const int begin = detail::deterministic_parallel_chunk_begin(count, b, chunks);
+                                    const int end = detail::deterministic_parallel_chunk_end(count, b, chunks);
+                                    for (int j = begin; j < end; ++j) {
+                                        auto& row = evidence_rows[j];
+                                        row = {};
+                                        add_row(first + j, row.fitted, row.exported);
+                                    }
+                                }
+#pragma omp master
+                                {
+                                    for (int j = 0; j < count; ++j) {
+                                        fitted.append(evidence_rows[j].fitted);
+                                        exported.append(evidence_rows[j].exported);
+                                    }
+                                }
+#pragma omp barrier
+                                first += count;
+                            }
+                        }
+                        tuned.parallel_observer->end_region();
+                    } else
+#endif
+                    {
+                        for (int i = 0; i < y_use.size(); ++i) add_row(i, fitted, exported);
+                    }
+                    fitted.require(tolerance);
+                    exported.require(tolerance);
+                    n1_reconstruction = fitted;
+                    if (options_.fit_intercept) results_.coefficients[slope_cols] = intercept;
+                };
                 MixedSavefeRecoveryResult recovered;
                 {
                     SavefeTimer timer("savefe_recover_mixed_map");
-                    recovered = recover_mixed_savefe_effects(partial, fes_use, slope_terms,
-                                                             w_ptr, fe_opts);
+                    recovered = recover_mixed_savefe_effects(partial, ols_result.residuals,
+                        fes_use, slope_terms, w_ptr, fe_opts,
+                        slope_rank_plan->savefe_excluded, absorption, finalise);
                 }
-                // C1: the saved intercept of a shifted group in the parametrization of z.
-                return_shifted_slope_intercepts(*slope_rank_plan, slope_terms, recovered);
-                center_mixed_savefe_effects(recovered.contributions, recovered.save_effects,
-                                            recovered.save_alpha_slot_by_dim, w_ptr,
-                                            options_.fit_intercept);
                 results_.fe_effects = std::move(recovered.contributions);
                 results_.fe_save_effects = std::move(recovered.save_effects);
                 results_.fe_recovery_iterations = recovered.iterations;
                 results_.fe_recovery_max_delta = recovered.max_delta;
                 results_.fe_recovery_converged = recovered.converged;
+                recovery_limit = recovered.limit;
                 fe_recovery_method = "map_mixed";
                 used_mixed_savefe = true;
                 if (profile_savefe) {
@@ -17965,7 +22747,29 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 absorption.fe_group_ids.size() == fes_use.size();
             bool used_cached = false;
             bool have_cached = false;
+            // The effects of the comparable fits of the automatic route. The sweeps
+            // come first; on a weakly connected graph they need thousands of
+            // iterations, and stop while still far from the effects. MLSMR therefore
+            // takes over from where they are after kSlowSweepIterations, or, with
+            // slow_sweep_retry_enabled() off, starts again after twice the iterations
+            // of the absorption, only in the fits of comparable_full_scope. It solves
+            // for the effects at once, captured or not, in three cases:
+            // - with instruments the residuals were formed from the effects before
+            //   that scope, so that y = xb + effects + residuals held at any FE
+            //   tolerance; those of its projection need accurate effects for that;
+            // - the capturing sweep did not certify on this graph;
+            // - no capturing sweep ran to its own stop below the floor in few
+            //   iterations (savefe_solve_effects), in this scope or not.
+            const bool slow_recovery_replaced = slow_sweeps_replaced &&
+                options_.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+                options_.absorption_method == AbsorptionMethod::Auto;
+            const bool mlsmr_recovery = (full_scope_reaches || slow_recovery_replaced || savefe_solve_effects) &&
+                !absorption.gpu_used && fes_use.size() > 1;
+            const bool solve_effects = savefe_solve_effects || (full_scope_reaches &&
+                ((savefe_projection_published && wants_iv) || savefe_projection_refined));
             int partial_fe_scale_exponent = 0;
+            // The tier's effects of a weighted fit do not add up to y - xb - residuals.
+            bool tier_effects_short = false;
             Eigen::VectorXd cached_residual;
             const bool can_try_hybrid =
                 options_.fe_recovery_method == FeRecoveryMethod::Hybrid &&
@@ -17994,6 +22798,16 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 opt::start(F::Recovery);
                 const std::size_t dims = fes_use.size();
                 const int nobs = static_cast<int>(partial.size());
+                // The capturing sweep of such a fit absorbed [X, Z]; the
+                // recovery reads the coefficients of X. A weighted sweep that
+                // went on to the floor (weighted_sweep_finish) has no projection
+                // after it, and its effects are as accurate as its residuals.
+                const Eigen::Index captured_instruments =
+                    wants_iv && inst_use &&
+                            (cuda_finished || (full_scope_reaches &&
+                             (savefe_projection_published ||
+                              (w_ptr != nullptr && weighted_sweep_finish_enabled()))))
+                        ? inst_use->cols() : 0;
                 bool sizes_ok = true;
                 for (std::size_t dim = 0; dim < dims; ++dim) {
                     if (static_cast<int>(absorption.fe_group_ids[dim].size()) != nobs) {
@@ -18002,7 +22816,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     }
                     const auto& ay = absorption.fe_alpha_y[dim];
                     const auto& aX = absorption.fe_alpha_X[dim];
-                    if (aX.rows() != ay.size() || aX.cols() != slope_cols) {
+                    if (aX.rows() != ay.size() || aX.cols() != slope_cols + captured_instruments) {
                         sizes_ok = false;
                         break;
                     }
@@ -18019,7 +22833,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                             const auto& ay = absorption.fe_alpha_y[dim];
                             const auto& aX = absorption.fe_alpha_X[dim];
                             Eigen::VectorXd alpha_d = ay;
-                            if (slope_cols > 0) {
+                            if (captured_instruments > 0) {
+                                alpha_d.noalias() -= aX.leftCols(slope_cols) * beta;
+                            } else if (slope_cols > 0) {
                                 alpha_d.noalias() -= aX * beta;
                             }
                             Eigen::VectorXd fe_vec(nobs);
@@ -18038,7 +22854,12 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         residual.noalias() -= fe_vec;
                     }
                     cached_residual = residual;
-                    have_cached = true;
+                    // With weights far apart, the solution of the reduced system can carry a constant 1e9 times the
+                    // outcome that cancels among the effects, and they lose digits to it; the residuals do not. MLSMR
+                    // then solves for the effects (24dec2026: they were up to 4e-9 of the range of y away).
+                    tier_effects_short = savefe_tier_effects && w_ptr != nullptr &&
+                        (residual - ols_result.residuals).cwiseAbs().maxCoeff() > 1.0e-12 * partial.cwiseAbs().maxCoeff();
+                    have_cached = !tier_effects_short;
                     double max_delta = 0.0;
                     HdfeOptions fe_check_opts = tuned;
                     if (!absorption.sweep_order_used.empty()) {
@@ -18107,7 +22928,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                             }
                         }
                     }
-                    if (fe_tol <= 0.0 || max_delta <= fe_tol) {
+                    if ((!solve_effects || savefe_tier_effects) && !tier_effects_short &&
+                        (fe_tol <= 0.0 || max_delta <= fe_tol)) {
                         results_.fe_recovery_iterations = 0;
                         results_.fe_recovery_max_delta = max_delta;
                         results_.fe_recovery_converged = true;
@@ -18144,10 +22966,21 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     // max-update target remains solver_fe_tolerance * 2^scale.
                     fe_opts.fe_tolerance = solver_fe_tolerance;
                 }
-                detail::FeRecoveryResult recovered;
-                {
+                int sweeps_allowed = tuned.max_iter;
+                if (full_scope_reaches || effects_without_capture()) {
+                    sweeps_allowed = static_cast<int>(std::min<long long>(
+                        tuned.max_iter, std::max(1000LL, 2LL * absorption.iterations)));
+                }
+                if (mlsmr_recovery) {
+                    if (!have_cached) {
+                        partial_fe_scale_exponent = detail::fe_recovery_scale_exponent(partial);
+                    }
+                    fe_opts.mlsmr_star_nodes = w_ptr != nullptr && weighted_sweep_finish_enabled();
+                }
+                auto recover_by_sweeps = [&](int limit) {
                     SavefeTimer timer("savefe_recover_map");
-                    recovered = have_group_ids
+                    fe_opts.max_iter = limit;
+                    return have_group_ids
                         ? detail::recover_fixed_effects_group_ids(
                               fe_partial, absorption.fe_group_ids, absorption.fe_levels, w_ptr,
                               fe_opts,
@@ -18159,6 +22992,53 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                                           : std::numeric_limits<int>::max())
                         : detail::recover_fixed_effects(fe_partial, fes_use, w_ptr, fe_opts,
                                                         solver_fe_tolerance);
+                };
+                // The effects that the tier handed over need at most a few sweeps.
+                // Without them, one sweep at least: it settles how the mean of each
+                // connected component divides among the effects, which MLSMR then keeps.
+                int first_sweeps = sweeps_allowed;
+                if (mlsmr_recovery && (tier_effects_short || (solve_effects && !savefe_tier_effects))) {
+                    first_sweeps = have_cached ? 0 : 1;
+                } else if (mlsmr_recovery && slow_recovery_replaced) {
+                    first_sweeps = std::min(sweeps_allowed, kSlowSweepIterations);
+                }
+                detail::FeRecoveryResult recovered;
+                recovered.converged = false;
+                if (first_sweeps > 0) {
+                    try {
+                        recovered = recover_by_sweeps(first_sweeps);
+                    } catch (const std::runtime_error&) {
+                        if (!cuda_finished) throw;
+                        throw FullScopeRetreat{};
+                    }
+                }
+                bool by_mlsmr = false;
+                const bool goes_on = slow_recovery_replaced || savefe_solve_effects;
+                if (mlsmr_recovery && !recovered.converged) {
+                    detail::FeRecoveryResult solved;
+                    {
+                        SavefeTimer timer("savefe_recover_mlsmr");
+                        fe_opts.max_iter = sweeps_allowed;
+                        Eigen::VectorXd left = fe_partial;
+                        for (const auto& contribution : recovered.contributions) {
+                            if (goes_on) left -= contribution;
+                        }
+                        solved = recover_fixed_effects_mlsmr(
+                            left, ols_result.residuals, fes_use, w_ptr, fe_opts,
+                            solver_fe_tolerance, partial_fe_scale_exponent, goes_on ? 3 : 1);
+                    }
+                    solved.iterations += recovered.iterations;
+                    by_mlsmr = solved.converged;
+                    if (by_mlsmr) {
+                        for (std::size_t dim = 0; dim < recovered.contributions.size(); ++dim) {
+                            if (goes_on) solved.contributions[dim] += recovered.contributions[dim];
+                        }
+                        settle_effects = goes_on;
+                        recovered = std::move(solved);
+                    } else if (first_sweeps < sweeps_allowed) {
+                        recovered = recover_by_sweeps(sweeps_allowed);
+                        recovered.iterations += solved.iterations;
+                    }
                 }
                 if (have_cached &&
                     recovered.contributions.size() == results_.fe_effects.size()) {
@@ -18169,22 +23049,33 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 } else {
                     results_.fe_effects = recovered.contributions;
                 }
+                if (by_mlsmr) recovery_route = 4;
                 results_.fe_recovery_iterations = recovered.iterations;
                 results_.fe_recovery_max_delta = recovered.max_delta;
                 results_.fe_recovery_converged = recovered.converged;
-                fe_recovery_method = "map";
+                fe_recovery_method = by_mlsmr ? "mlsmr" : "map";
                 if (profile_savefe) {
-                    savefe_profile_log("event=fe_recovery_fallback method=map");
+                    savefe_profile_log(std::string("event=fe_recovery_fallback method=") +
+                                       fe_recovery_method);
                 }
             }
             }
-            if (capture_fe_reconstruction) n1_partial = std::move(partial);
+            if (capture_fe_reconstruction && !used_mixed_savefe) n1_partial = std::move(partial);
         }
 
+        const bool full_scope_projection = !cached_savefe && (effects_without_capture() || cuda_finished ||
+            (full_scope_reaches && (savefe_projection_published || savefe_projection_refined)));
+        if (options_.retain_fixed_effects && full_scope_projection && full_scope_recovery_fail_test()) {
+            results_.fe_recovery_converged = false;
+        }
         if (options_.retain_fixed_effects && !results_.fe_recovery_converged) {
+            if ((full_scope_reaches || effects_without_capture() || cuda_finished) && !cached_savefe &&
+                !used_mixed_savefe) {
+                throw FullScopeRetreat{};
+            }
             std::ostringstream message;
             message << "Fixed-effect recovery did not converge; iterations="
-                    << results_.fe_recovery_iterations << "/" << options_.max_iter
+                    << results_.fe_recovery_iterations << "/" << recovery_limit
                     << "; final max change=" << std::scientific << results_.fe_recovery_max_delta
                     << "; requested FE tolerance=" << options_.fe_tolerance
                     << ". No estimates or fixed effects returned. Check scaling and the iteration limit.";
@@ -18192,6 +23083,12 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         }
         if (!cached_savefe && !used_mixed_savefe && !results_.fe_effects.empty()) {
             const std::size_t dims = results_.fe_effects.size();
+            if (settle_effects) {
+                SavefeTimer timer("savefe_settle");
+                settle_effects_as_sweeps(fes_use, absorption, w_ptr,
+                    resolve_fe_normalize_style(options_.stats_style) == FeNormalizeStyle::Component,
+                    results_.fe_effects);
+            }
             if (dims == 1) {
                 if (options_.fit_intercept) {
                     const double mean = weighted_mean(results_.fe_effects[0], w_ptr);
@@ -18258,7 +23155,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
         }
 
-        if (!cached_savefe && savefe_projection_published && !results_.fe_effects.empty()) {
+        if (!used_mixed_savefe && !cached_savefe && savefe_projection_published && !results_.fe_effects.empty()) {
             // E1: the residuals and the constant stay those of the published
             // projection, that is of the same fit without saved effects; the
             // identity y = Xb + constant + effects + residual then holds to the
@@ -18272,11 +23169,11 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 for (int i = 0; i < y_use.size(); ++i) {
                     n1_reconstruction.add(n1_partial[i] - gauge, fe_total[i], results_.residuals[i],
                         ols_result.residuals[i], w_ptr ? (*w_ptr)[i] : 1.0,
-                        2 * static_cast<int>(results_.coefficients.size()) +
-                        static_cast<int>(results_.fe_effects.size()) + 8);
+                        2.L * results_.coefficients.size() +
+                        results_.fe_effects.size() + 8);
                 }
             }
-        } else if (!cached_savefe && !results_.fe_effects.empty()) {
+        } else if (!used_mixed_savefe && !cached_savefe && !results_.fe_effects.empty()) {
             Eigen::VectorXd fe_total = Eigen::VectorXd::Zero(static_cast<int>(y_use.size()));
             for (const auto& fe_vec : results_.fe_effects) {
                 fe_total.noalias() += fe_vec;
@@ -18302,8 +23199,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         const double canonical_fe = fe_total[i] + (intercept - n1_reference_intercept);
                         n1_reconstruction.add(canonical_partial, canonical_fe, results_.residuals[i],
                             ols_result.residuals[i], w_ptr ? (*w_ptr)[i] : 1.0,
-                            2 * static_cast<int>(results_.coefficients.size()) +
-                            static_cast<int>(results_.fe_effects.size()) + 8);
+                            2.L * results_.coefficients.size() +
+                            results_.fe_effects.size() + 8);
                     }
                 }
             } else {
@@ -18315,8 +23212,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     if (capture_fe_reconstruction) {
                         n1_reconstruction.add(n1_partial[i], fe_total[i], results_.residuals[i],
                             ols_result.residuals[i], w_ptr ? (*w_ptr)[i] : 1.0,
-                            2 * static_cast<int>(results_.coefficients.size()) +
-                            static_cast<int>(results_.fe_effects.size()) + 8);
+                            2.L * results_.coefficients.size() +
+                            results_.fe_effects.size() + 8);
                     }
                 }
             }
@@ -18368,7 +23265,11 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                          p7_seq, options_.refine_stored_residuals ? 1 : 0,
                          stored_residuals_fit_state ? 1 : 0, has_fes ? 1 : 0,
                          options_.retain_fixed_effects ? 1 : 0,
+#if defined(XHDFE_TIER_BUFFERS) || defined(__linux__)
+                         static_cast<long long>(defer_residuals ? ols_result.residuals.size() : results_.residuals.size()),
+#else
                          static_cast<long long>(results_.residuals.size()),
+#endif
                          static_cast<long long>(y_use.size()));
         }
         if (needs_refined_residuals) {
@@ -18571,6 +23472,11 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
             if (options_.dof_adjust_clusters && tuned.se_type == StandardErrorType::Cluster && c_ptr &&
                 !c_ptr->empty()) {
+#ifdef HDFE_FIT_CLUSTER_VIEW
+                if (cluster_profile && c_ptr->borrowed())
+                    std::cerr << "cpu_profile label=cluster_view_dof same="
+                              << (c_ptr->front().data() == fes_use[buffers->d].data()) << '\n';
+#endif
                 for (const auto& cl : *c_ptr) {
                     for (std::size_t d = 0; d < dof_dims; ++d) {
                         // Only level intercepts are eligible for the cluster-nesting DoF credit.
@@ -18578,7 +23484,11 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                             continue;
                         }
                         if (fe_nested_within_cluster(fes_use[d], cl, tuned.num_threads,
-                                                     tuned.parallel_observer)) {
+                                                     tuned.parallel_observer
+#ifdef HDFE_STATA_CLUSTER_VIEW
+                                                     , c_ptr->borrowed() != nullptr
+#endif
+                                                     )) {
                             nested_flags[d] = 1;
                         }
                     }
@@ -18608,6 +23518,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 dof.inexact.assign(dof_dims, 0);
 
                 std::optional<std::size_t> connected_second;
+                bool tried_extended_prefix = false;
                 // The unweighted singleton scan and the freshly accepted
                 // reduced solve both counted the levels of these same rows.
                 // Reuse that evidence only for a pair that needs its mobility
@@ -18625,44 +23536,94 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
                 if (reuse_prefix_scope && prefix_request.value_or(true)) {
                     opt::start(F::Dof);
-                    connected_second = connected_nonnested_pair(fes_use, dof.levels, nested_flags);
+                    connected_second = connected_nonnested_pair(fes_use, dof.levels, nested_flags, [&] {
+                        // Only the extension needs these checks. The scan counts positive
+                        // supports after pruning. Its mask selects fes_work, or the input
+                        // itself when nothing was dropped (including verified pre-coding).
+                        // The fresh CPU reduction counted these same vectors in input order.
+                        if (collapsed_group || !options_.drop_singletons || !input_slope_terms.empty() ||
+                            allow_cache_read || allow_cache_write ||
+                            abs_cache_cfg.mode != "off" || fe_cache_cfg.mode != "off" ||
+                            options_.tolerance_mode != ToleranceMode::ReghdfeComparable ||
+                            cuda_requested || absorption.gpu_attempted || absorption.gpu_used ||
+                            tier_replaced_by_restart || n1_budget.used || !absorption.precision_certified ||
+                            detail::effective_gpu_backend() != detail::GpuBackend::Cpu) return false;
+                        const Eigen::Index n = y_use.size();
+                        if (n != nobs_full - singletons_dropped_rows || n != fes_use[0].size()) return false;
+                        if (singletons_dropped_rows > 0) {
+                            if (!fes_work || &fes_use != &*fes_work ||
+                                kept_idx.size() != static_cast<std::size_t>(n)) return false;
+                        } else if (&fes_use != &fes) return false;
+
+                        // A skipped assign_by_blocks must not reduce the observed team or
+                        // worker count. Require that much real work already observed.
+                        if (n >= kAssignByBlocksMinElements && tuned.num_threads > 1) {
+                            const auto team = std::min<Eigen::Index>(
+                                tuned.num_threads, 1 + (n - 1) / kAssignByBlocksBlock);
+                            if (tuned.parallel_observer->max_team_size() < team ||
+                                tuned.parallel_observer->active_workers() < team) return false;
+                        }
+                        tried_extended_prefix = true;
+                        return true;
+                    });
                 } else if (reuse_prefix_scope) opt::off(F::Dof);
                 else opt::gate(F::Dof, false, "design_or_counts");
                 if (connected_second) {
                     opt::accept(F::Dof);
+                    if (tried_extended_prefix && opt::current && (*opt::current)[F::Dof].rejected == 0)
+                        opt::state(F::Dof, opt::None, "connected_extended");
                     dof.redundant[*connected_second] = 1;
                 } else {
                     if (reuse_prefix_scope && prefix_request.value_or(true))
                         opt::reject(F::Dof, "unproved_connectivity", opt::Baseline);
-                    std::vector<Eigen::VectorXi> fes_nonnested;
-                    std::vector<int> levels_nonnested;
-                    std::vector<int> map_nonnested;
-                    std::vector<uint8_t> slopes_nonnested;
-                    fes_nonnested.reserve(dof_dims);
-                    levels_nonnested.reserve(dof_dims);
-                    map_nonnested.reserve(dof_dims);
-                    slopes_nonnested.reserve(dof_dims);
+                    // C2 (credit overhead, 20dec2026): a single level intercept outside the clusters keeps
+                    // the redundancy 0 assigned above; dof_single_intercept_lookup() does the rest of the
+                    // general path below without copying its codes. Below kAssignByBlocksMinElements that
+                    // copy is a plain assignment, outside every observed region.
+                    std::size_t single_dim = dof_dims;
+                    std::size_t remaining_dims = 0;
                     for (std::size_t d = 0; d < dof_dims; ++d) {
-                        if (slope_only_flags[d] || nested_flags[d]) {
-                            continue;
+                        if (!slope_only_flags[d] && !nested_flags[d]) {
+                            single_dim = d;
+                            ++remaining_dims;
                         }
-                        fes_nonnested.emplace_back();
-                        assign_by_blocks(fes_nonnested.back(), fes_use[d], tuned.num_threads,
-                                         *tuned.parallel_observer);
-                        levels_nonnested.push_back(dof.levels[d]);
-                        map_nonnested.push_back(static_cast<int>(d));
-                        slopes_nonnested.push_back(slope_only_flags[d]);
                     }
-                    if (!fes_nonnested.empty()) {
-                        const FeDofInfo dof_nonnested =
-                            compute_fe_dof_for_intercept_dims(
-                                fes_nonnested, levels_nonnested, mobility_method,
-                                slopes_nonnested, nullptr, tuned.num_threads,
-                                nullptr, nullptr, tuned.num_threads_explicit);
-                        for (std::size_t pos = 0; pos < map_nonnested.size(); ++pos) {
-                            const int orig = map_nonnested[pos];
-                            dof.redundant[static_cast<std::size_t>(orig)] =
-                                dof_nonnested.redundant[pos];
+                    if (remaining_dims == 1 && fes_use[single_dim].size() < kAssignByBlocksMinElements &&
+                        options_.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+                        !cuda_requested && !absorption.gpu_used && !grouped_call_mark_) {
+                        dof_single_intercept_lookup(fes_use[single_dim], dof.levels[single_dim],
+                                                    tuned.num_threads, tuned.num_threads_explicit);
+                    } else {
+                        std::vector<Eigen::VectorXi> fes_nonnested;
+                        std::vector<int> levels_nonnested;
+                        std::vector<int> map_nonnested;
+                        std::vector<uint8_t> slopes_nonnested;
+                        fes_nonnested.reserve(dof_dims);
+                        levels_nonnested.reserve(dof_dims);
+                        map_nonnested.reserve(dof_dims);
+                        slopes_nonnested.reserve(dof_dims);
+                        for (std::size_t d = 0; d < dof_dims; ++d) {
+                            if (slope_only_flags[d] || nested_flags[d]) {
+                                continue;
+                            }
+                            fes_nonnested.emplace_back();
+                            assign_by_blocks(fes_nonnested.back(), fes_use[d], tuned.num_threads,
+                                             *tuned.parallel_observer);
+                            levels_nonnested.push_back(dof.levels[d]);
+                            map_nonnested.push_back(static_cast<int>(d));
+                            slopes_nonnested.push_back(slope_only_flags[d]);
+                        }
+                        if (!fes_nonnested.empty()) {
+                            const FeDofInfo dof_nonnested =
+                                compute_fe_dof_for_intercept_dims(
+                                    fes_nonnested, levels_nonnested, mobility_method,
+                                    slopes_nonnested, nullptr, tuned.num_threads,
+                                    nullptr, nullptr, tuned.num_threads_explicit);
+                            for (std::size_t pos = 0; pos < map_nonnested.size(); ++pos) {
+                                const int orig = map_nonnested[pos];
+                                dof.redundant[static_cast<std::size_t>(orig)] =
+                                    dof_nonnested.redundant[pos];
+                            }
                         }
                     }
                 }
@@ -18904,7 +23865,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 // published the carrier for this list (mask_counts[mask - 1]; the
                 // dimension d at mask 2^d); otherwise today's passes.
                 const std::size_t masks = (static_cast<std::size_t>(1) << c_ptr->size()) - 1;
-                const bool from_passes = passes && passes->ready && passes->source == c_ptr &&
+                const bool from_passes = passes && passes->ready && passes->source == owned_clusters(c_ptr) &&
                                          passes->mask_counts.size() == masks;
                 if (from_passes) {
                     std::vector<int> counts(c_ptr->size());
@@ -18914,8 +23875,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     results_.cluster_counts = std::move(counts);
                     results_.cluster_combo_counts = passes->mask_counts;
                 } else {
-                    results_.cluster_counts = compute_cluster_counts(*c_ptr);
-                    results_.cluster_combo_counts = compute_cluster_combo_counts(*c_ptr);
+                    results_.cluster_counts = compute_cluster_counts(*legacy_clusters(c_ptr));
+                    results_.cluster_combo_counts = compute_cluster_combo_counts(*legacy_clusters(c_ptr));
                 }
                 if (cpu_profile_enabled()) {
                     std::cerr << "cpu_profile label=cluster_passes site=counts counts="
@@ -19008,6 +23969,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         bool intercept_cov_updated = false;
         bool entered_multiway_intercept_fallback = false;
         bool deferred_network_intercept = false;
+        double constant_at_means = -1.0;  // the variance of the constant there, when a reconstruction gives it
         if (drop_intercept && options_.fit_intercept && !saturated_model) {
             post_phase_t0 = std::chrono::steady_clock::now();
             const bool have_wide_intercept = iv_intercept_covariance.size()==
@@ -19053,6 +24015,11 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 if (tuned.se_type == StandardErrorType::Cluster && c_ptr &&
                     c_ptr->size() == 1 && !wants_iv && tuned.dkraay_bandwidth < 0 &&
                     tuned.tolerance_mode != ToleranceMode::XhdfeFast) {
+#ifdef HDFE_FIT_CLUSTER_VIEW
+                    if (cluster_profile && c_ptr->borrowed())
+                        std::cerr << "cpu_profile label=cluster_view_nested same="
+                                  << (c_ptr->front().data() == fes_use[buffers->d].data()) << '\n';
+#endif
                     const bool nesting_scanned = options_.dof_adjust_clusters &&
                         results_.fe_nested.size() == fes_use.size();
                     for (std::size_t d = 0; d < fes_use.size() && !cluster_residual_sums_zero; ++d) {
@@ -19075,16 +24042,30 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     passes && passes->ready && passes->network && !w_ptr && c_ptr &&
                     c_ptr->size() == 2 &&
                     kept_slope_cols.size() + 1 == static_cast<size_t>(results_.covariance.cols()) &&
-                    passes->network->matches(score_X_tilde_used, ols_result.residuals, *c_ptr,
+                    passes->network->matches(score_X_tilde_used, ols_result.residuals, *legacy_clusters(c_ptr),
                                              tuned.ssc_g_df, tuned.ssc_g_adj);
                 if (!deferred_network_intercept) {
                     intercept_cov_updated = update_intercept_covariance(
                         results_, X_use, score_X_tilde_used, ols_result.residuals, w_ptr,
-                        kept_slope_cols, ols_result, tuned.se_type, c_ptr, tuned.ssc_g_df,
+                        kept_slope_cols, ols_result, tuned.se_type, owned_clusters(c_ptr), tuned.ssc_g_df,
                         tuned.ssc_g_adj, results_.sigma2, robust_scale, cluster_ratio,
                         tuned.weights_are_frequencies, cluster_residual_sums_zero,
                         passes && passes->ready ? passes : nullptr,
-                        &entered_multiway_intercept_fallback);
+                        &entered_multiway_intercept_fallback
+#ifdef XHDFE_TIER_RAW_STATS
+                        , use_raw_stats && raw_plan.matches(threads, "intercept_cov") ? &raw_input : nullptr
+#endif
+#ifdef HDFE_FIT_CLUSTER_VIEW
+                        , c_ptr ? c_ptr->borrowed() : nullptr
+#endif
+                        , fit_column_means.size() > 0 ? &fit_column_means : nullptr
+                        );
+#ifdef HDFE_STATA_CLUSTER_VIEW
+                    if (cluster_profile && c_ptr && c_ptr->borrowed())
+                        std::cerr << "cpu_profile label=cluster_view_constant same="
+                                  << (c_ptr->front().data() == fes_use[buffers->d].data())
+                                  << " updated=" << intercept_cov_updated << '\n';
+#endif
                 }
             }
             cpu_profile_log_elapsed("post_intercept_cov", post_phase_t0);
@@ -19147,11 +24128,12 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     if (network_scores_for_pass) network_scores_for_pass->consumed = false;
                     Eigen::MatrixXd cov_aug = scores_copy
                         ? detail::multiway_cluster_sandwich(
-                              bread, scores, ols_result.residuals, w_ptr, *c_ptr,
+                              bread, scores, ols_result.residuals, w_ptr, *legacy_clusters(c_ptr),
                               tuned.ssc_g_df, tuned.ssc_g_adj, passes && passes->ready ? passes : nullptr)
                         : detail::multiway_cluster_sandwich_with_constant(
-                              bread, score_X_tilde_used, ols_result.residuals, w_ptr, *c_ptr,
+                              bread, score_X_tilde_used, ols_result.residuals, w_ptr, *legacy_clusters(c_ptr),
                               tuned.ssc_g_df, tuned.ssc_g_adj, passes && passes->ready ? passes : nullptr);
+                    const double centred_constant = cov_aug(slope_cols_aug, slope_cols_aug);
                     Eigen::MatrixXd transport = Eigen::MatrixXd::Identity(active_cov_cols, active_cov_cols);
                     transport.block(slope_cols_aug, 0, 1, slope_cols_aug) = -means_x;
                     cov_aug = (transport * cov_aug * transport.transpose()).eval();
@@ -19179,6 +24161,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         results_.std_errors =
                             results_.covariance.diagonal().cwiseMax(0.0).cwiseSqrt();
                         intercept_cov_updated = true;
+                        constant_at_means = std::abs(centred_constant * rescale);
                         covariance_uses_network_scores =
                             network_scores_for_pass && network_scores_for_pass->consumed;
                     }
@@ -19188,7 +24171,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         if (deferred_network_intercept && !intercept_cov_updated) {
             intercept_cov_updated = update_intercept_covariance(
                 results_, X_use, score_X_tilde_used, ols_result.residuals, w_ptr,
-                kept_slope_cols, ols_result, tuned.se_type, c_ptr, tuned.ssc_g_df,
+                kept_slope_cols, ols_result, tuned.se_type, owned_clusters(c_ptr), tuned.ssc_g_df,
                 tuned.ssc_g_adj, results_.sigma2, robust_scale, cluster_ratio,
                 tuned.weights_are_frequencies, false, passes, &entered_multiway_intercept_fallback);
         }
@@ -19236,10 +24219,69 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 return true;
             };
 
+            // The rule on the whole matrix sees the retained columns only. The row of zeros of an
+            // omitted one would give it an eigenvalue next to zero, which the repair divides by.
+            std::vector<int> retained = kept_slope_cols;
+            if (options_.fit_intercept && cov_cols > 0) retained.push_back(cov_cols - 1);
+            const int kept_slopes = static_cast<int>(kept_slope_cols.size());
+            const Eigen::MatrixXd retained_cov = results_.covariance(retained, retained);
+            const Eigen::VectorXd retained_scale = psd_scale(retained);
+            auto means = [&](const std::vector<int>& columns) {
+                Eigen::VectorXd values(columns.size());
+                for (std::size_t j = 0; j < columns.size(); ++j)
+                    values[static_cast<Eigen::Index>(j)] = weighted_mean(X_use.col(columns[j]), w_ptr);
+                return values;
+            };
+
+            // Without absorbed effects the constant is a column of the regression, and the
+            // covariance is formed in the original coordinates. When the rule below would correct
+            // it, the one to publish is that of the same model with a constant effect: formed on
+            // centred data, and under the same rule. If that fit gives none, or is not of the same
+            // sample, columns and degrees of freedom, the rule acts here.
+            const bool explicit_constant = transformed_has_intercept && !with_fe && !has_slopes_use &&
+                                           !saturated_model && results_.num_clusters > 1 &&
+                                           hdfe::detail::ieee_all_finite(results_.covariance);
+            bool from_constant_effect = false;
+            Eigen::MatrixXd whole = retained_cov;
+            Eigen::MatrixXd block = retained_cov.topLeftCorner(kept_slopes, kept_slopes);
+            if (explicit_constant && (fix_psd_scaled(whole, retained_scale) ||
+                    (kept_slopes > 0 && fix_psd_scaled(block, retained_scale.head(kept_slopes))))) {
+                HdfeOptions options = options_;
+                options.absorption_method = AbsorptionMethod::Auto;
+                options.retain_fixed_effects = options.refine_stored_residuals = options.save_groupvar = false;
+                options.parallel_observer = nullptr;
+                const detail::ScopedGpuBackendOverride on_cpu(detail::GpuBackend::Cpu);
+                const opt::Scope unlogged(nullptr);
+                const ConstantEffectFit uncached;
+                HdfeRegressorV11 same_model(options);
+                try {
+                    same_model.fit(y, X, {Eigen::VectorXi::Zero(y.size())}, weights, legacy_clusters(clusters),
+                                   instruments, endogenous_idx);
+                    const HdfeResults& r = same_model.results();
+                    std::vector<int> kept;
+                    for (int column = 0; column < slope_cols; ++column)
+                        if (r.omitted_reason.at(static_cast<std::size_t>(column)) == 0) kept.push_back(column);
+                    from_constant_effect = r.converged && r.precision_certified && kept == kept_slope_cols &&
+                        r.nobs == results_.nobs && r.nobs_effective == results_.nobs_effective &&
+                        r.df_resid == results_.df_resid && r.df_resid_unadj == results_.df_resid_unadj &&
+                        r.num_clusters == results_.num_clusters &&
+                        r.covariance.rows() == cov_cols && hdfe::detail::ieee_all_finite(r.covariance);
+                    if (from_constant_effect) {
+                        results_.covariance = r.covariance;
+                        results_.std_errors = r.covariance.diagonal().cwiseMax(0.0).cwiseSqrt();
+                        results_.vcv_psd_fixed = r.vcv_psd_fixed;
+                    }
+                } catch (const std::exception&) {
+                    // It was refused: the rule acts on the covariance of this fit.
+                }
+            }
+
             const bool full_psd_ready = options_.fit_intercept && cov_cols > 0 &&
-                                        intercept_cov_updated &&
+                                        (intercept_cov_updated || explicit_constant) &&
                                         hdfe::detail::ieee_all_finite(results_.covariance);
-            if (full_psd_ready) {
+            if (from_constant_effect) {
+                // Already under the rule.
+            } else if (full_psd_ready) {
                 // Equal counts for every non-empty cluster intersection prove
                 // identical partitions up to relabelling. In IV, their CGM
                 // sandwich is a single PSD sandwich: clipping roundoff in an
@@ -19282,8 +24324,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                                                  detail::OlsWide(cluster_ratio);
                         }
                     }
-                    const WideMatrix original_slopes =
-                        cov_full.topLeftCorner(slope_cols, slope_cols);
+                    const WideMatrix original = cov_full;
+                    const WideMatrix original_slopes = original.topLeftCorner(slope_cols, slope_cols);
                     WideMatrix cov_block = original_slopes;
                     const bool full_fixed = !preserve_iv_intercept &&
                         detail::fix_wide_covariance_psd(cov_full, psd_scale);
@@ -19292,7 +24334,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     if (full_fixed || slopes_fixed) {
                         cov_full.topLeftCorner(slope_cols, slope_cols) = cov_block;
                         if (!preserve_iv_intercept)
-                            repair_intercept_covariance_wide(cov_full, original_slopes, psd_scale);
+                            repair_intercept_covariance_wide(cov_full, original_slopes, psd_scale,
+                                constant_variance_at_means(WideMatrix(original(retained, retained)),
+                                                           means(kept_slope_cols)));
                         results_.vcv_psd_fixed = true;
                     }
                     results_.covariance = cov_full.cast<double>();
@@ -19300,20 +24344,22 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                         throw std::runtime_error("Multiway covariance exceeded its numerical range; no estimates returned");
                     results_.std_errors = results_.covariance.diagonal().cwiseMax(0.0).cwiseSqrt();
                 } else {
-                    Eigen::MatrixXd cov_full = results_.covariance;
+                    Eigen::MatrixXd cov_full = retained_cov;
                     Eigen::MatrixXd cov_block =
-                        cov_full.topLeftCorner(slope_cols, slope_cols);
+                        cov_full.topLeftCorner(kept_slopes, kept_slopes);
                     const bool full_fixed = !preserve_iv_intercept &&
-                        fix_psd_scaled(cov_full, psd_scale);
-                    const bool slopes_fixed = slope_cols > 0 &&
-                        fix_psd_scaled(cov_block, psd_scale.head(slope_cols));
+                        fix_psd_scaled(cov_full, retained_scale);
+                    const bool slopes_fixed = kept_slopes > 0 &&
+                        fix_psd_scaled(cov_block, retained_scale.head(kept_slopes));
                     if (full_fixed || slopes_fixed) {
-                        cov_full.topLeftCorner(slope_cols, slope_cols) = cov_block;
+                        cov_full.topLeftCorner(kept_slopes, kept_slopes) = cov_block;
                         if (!preserve_iv_intercept)
                             repair_intercept_covariance(cov_full,
-                                results_.covariance.topLeftCorner(slope_cols, slope_cols), psd_scale);
-                        results_.covariance = cov_full;
-                        results_.std_errors = cov_full.diagonal().cwiseMax(0.0).cwiseSqrt();
+                                retained_cov.topLeftCorner(kept_slopes, kept_slopes), retained_scale,
+                                constant_at_means >= 0.0 ? constant_at_means
+                                    : constant_variance_at_means(retained_cov, means(kept_slope_cols)));
+                        results_.covariance(retained, retained) = cov_full;
+                        results_.std_errors = results_.covariance.diagonal().cwiseMax(0.0).cwiseSqrt();
                         results_.vcv_psd_fixed = true;
                     }
                 }
@@ -19332,9 +24378,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         post_phase_t0 = std::chrono::steady_clock::now();
         if (tuned.dkraay_bandwidth >= 0) {
             detail::apply_dkraay_covariance(results_, ols_result, score_X_tilde_used,
-                X_use, w_ptr, c_ptr, kept_slope_cols, drop_intercept, tuned,
+                X_use, w_ptr, legacy_clusters(c_ptr), kept_slope_cols, drop_intercept, tuned,
                 wants_iv && iv_score_low_storage.size() ? &iv_score_low_storage : nullptr,
-                wants_iv ? &iv_dkraay_influences : nullptr);
+                (wants_iv || centring_lost) ? &dkraay_influences : nullptr);
         }
         // Full-width covariance rebuilds must preserve the public omitted-column
         // convention: zero covariance, but unavailable standard errors and inference.
@@ -19381,13 +24427,20 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                                              n1_budget.used,
                                              options_.tolerance_mode == ToleranceMode::ReghdfeComparable);
             if (detail::n1_capture_active && !results_.fe_effects.empty())
-                n1_reconstruction.require(tuned.fe_tolerance > 0.0 ? tuned.fe_tolerance : tuned.tol);
+                n1_reconstruction.require(used_mixed_savefe
+                    ? std::max(options_.fe_tolerance, options_.tol)
+                    : (tuned.fe_tolerance > 0.0 ? tuned.fe_tolerance : tuned.tol));
             if (check_strict_cuda_residual) {
                 // Measure the exact residual published by the fit, including
                 // the reconstruction when the fixed effects are retained.
                 const auto check_t0 = std::chrono::steady_clock::now();
                 const detail::GroupMeanReading reading = detail::max_abs_group_mean(
+#if defined(XHDFE_TIER_BUFFERS) || defined(__linux__)
+                    defer_residuals ? ols_result.residuals : results_.residuals,
+                    fes_use, tuned.num_threads, w_ptr);
+#else
                     results_.residuals, fes_use, tuned.num_threads, w_ptr);
+#endif
                 const double check_seconds = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - check_t0).count();
                 const bool accepted = reading.finite &&
@@ -19429,12 +24482,26 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 }
             }
         } catch (const detail::N1Failure& failure) {
+#ifdef HDFE_FIT_CLUSTER_VIEW
+            if (c_ptr) c_ptr->materialize("n1_retry");
+#endif
             inference_contributions.discard("fit_postcondition");
+#ifdef XHDFE_STATA_BUILD_CPU
+            if (ram && ram->projection_hit && ram->projection && ram->projection->subsets)
+                throw rcpu::RetryFit{};
+#endif /* XHDFE_STATA_BUILD_CPU */
             if (cached_savefe) throw SavefeCacheMiss{};
+            // The refinement below repeats the published method with capture,
+            // which the projection of the saved effects does not have.
+            if (effects_without_capture() || cuda_finished ||
+                (full_scope_reaches && (savefe_projection_published || savefe_projection_refined))) {
+                throw FullScopeRetreat{};
+            }
             int remaining = 0;
             try {
                 remaining = n1_budget.remaining(absorption.iterations, failure);
             } catch (const detail::N1Failure& exhausted) {
+                if (full_scope_reaches) throw FullScopeRetreat{};
                 if (!strict_cuda_scope && !strict_residual_failed) throw;
                 // Package B: a second failure of any check, or no budget left,
                 // ends a fit in scope with the mode's non-convergence error.
@@ -19567,6 +24634,9 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             const bool tier_projection = reduced_pcg_status_ == 1 && !tier_replaced_by_restart;
             const int prior_tier_iterations = tier_projection ? absorption.iterations : 0;
             bool restarted_from_input = false;
+            // A whole-fit postcondition can still require the original concrete
+            // absorber after the reduced tier certified its own projection.
+            resolve_cpu_auto_mlsmr();
             opt::start(F::N1);
             absorption = refine_n1_absorption(y_use, original_design, fes_use, w_ptr,
                 check_options, method_used_, slope_terms, nullptr, absorption, remaining,
@@ -19610,7 +24680,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 if (w_ptr && !tuned.weights_are_frequencies && sum_weights_for_stats>0.0 &&
                     std::abs(sum_weights_for_stats-results_.nobs)>1e-12*std::max(1.0,double(results_.nobs)))
                     rss_scale=results_.nobs/sum_weights_for_stats;
-                detail::run_ordinary_post_ols_audit(audit,y_use,audit_design,fes_use,w_ptr,c_ptr,tuned,
+                detail::run_ordinary_post_ols_audit(audit,y_use,audit_design,fes_use,w_ptr,legacy_clusters(c_ptr),tuned,
                     absorption,transformed_X_used,kept_slope_cols,ols_result,results_,
                     drop_intercept,transformed_has_intercept,sigma2_df,robust_scale,cluster_ratio,
                     rss_scale,inference_unavailable,wants_iv,false);
@@ -19636,12 +24706,17 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         }
         // The published transform is final after the last N1 check.
         record_absorption_backend(absorption);
+        if (cpu_auto_mlsmr_pending) {
+            opt::state(F::AutoFullProbe, opt::NotEvaluated, "reduced_pcg_accepted");
+            if (cpu_profile_enabled())
+                std::cerr << "auto_mlsmr_deferred status=reduced_pcg_accepted\n";
+        }
         if (opt::current) {
             if (joint_cuda_applications > 0 && absorption.gpu_used && absorption.precision_certified &&
                 reduced_pcg_status_ == 1) {
                 opt::accept(F::JointCuda, joint_cuda_applications);
                 opt::setting_used(joint_cuda_key);
-            } else if (joint_cuda_requested && (*opt::current)[F::JointCuda].eligible < 0) {
+            } else if ((joint_cuda_requested || joint_cuda_auto) && (*opt::current)[F::JointCuda].eligible < 0) {
                 opt::gate(F::JointCuda, false, cache_hit ? "absorption_cache" :
                     options_.retain_fixed_effects ? "savefe" : "tier_scope");
             }
@@ -19845,9 +24920,61 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                                     abs_cache_cfg.mode == "write" || abs_cache_cfg.path_given, false);
             }
         }
+#ifdef XHDFE_TIER_BUFFERS
+        if (defer_residuals) {
+            // C1: a move outside the tier reads the plugin's audit switch itself; the tier keeps its own.
+            const bool move_audit = buffer_audit || (owned_defer && residual_move_audit_requested());
+            const auto* previous = ols_result.residuals.data();
+            const auto before = move_audit ? detail::residual_digest(ols_result.residuals) : 0;
+            results_.residuals = std::move(ols_result.residuals);
+            if (cpu_profile_enabled() || move_audit) {
+                const auto after = move_audit ? detail::residual_digest(results_.residuals) : 0;
+                const bool same = results_.residuals.data() == previous;
+                std::cerr << "cpu_profile label=residual_move same=" << same << " rows=" << results_.residuals.size()
+                          << " bytes_avoided=" << results_.residuals.size() * sizeof(double) << " before=" << before
+                          << " after=" << after << " audit=" << move_audit << (owned_defer ? " scope=owned" : "")
+                          << '\n';
+                if (move_audit && (!same || before != after || results_.residuals.size() != y_use.size()))
+                    throw std::runtime_error("Deferred residual publication differs");
+            }
+        }
+#elif defined(__linux__)
+        if (defer_residuals) {
+            results_.residuals = std::move(ols_result.residuals);
+            if (move_requested) opt::setting_used(kResidualsMove);
+            if (cpu_profile_enabled())
+                std::fprintf(stderr, "cpu_profile label=residuals_move rows=%lld\n",
+                             static_cast<long long>(results_.residuals.size()));
+        }
+#endif
+#ifdef HDFE_FIT_CLUSTER_VIEW
+        if (cluster_profile && c_ptr && c_ptr->borrowed())
+            std::cerr << "cpu_profile label=cluster_view_final same="
+                      << (c_ptr->front().data() == fes_use[buffers->d].data()) << '\n';
+#endif
         cpu_profile_log_elapsed("post_inference", post_phase_t0);
         cpu_profile_log_elapsed("postprocess", post_t0);
         cpu_profile_log_elapsed("fit_inner_total", fit_t0);
+#ifdef XHDFE_STATA_BUILD_CPU
+        if (ram) {
+            ram->inference = rcpu::elapsed(ram->begin);
+            if (ram->projection_hit) {
+                if (n1_budget.used && !ram->projection->refined)
+                    throw std::runtime_error("rcpu: projection required a new solve");
+                results_.num_iterations = 0;
+            } else if (ram->projection) {
+                if (!absorption.precision_certified || !absorption.converged || absorption.gpu_used)
+                    throw std::runtime_error("rcpu: cannot retain an uncertified CPU projection");
+                auto& entry = *ram->projection;
+                entry.team = threads;
+                entry.method = method_used_;
+                entry.refined = cpu_projection_refined || n1_budget.used;
+                absorption.raw_original_columns = nullptr;
+                absorption.n1_fe.reset();
+                entry.value = std::move(absorption);
+            }
+        }
+#endif /* XHDFE_STATA_BUILD_CPU */
         end_parallel_observation();
         break;
         }
@@ -19857,8 +24984,8 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                        const Eigen::Ref<const Eigen::MatrixXd>& X_use,
                        const std::vector<Eigen::VectorXi>& fes_use,
                        const Eigen::VectorXd* w_ptr,
-                       const std::vector<Eigen::VectorXi>* c_ptr,
-                       const Eigen::MatrixXd* inst_use,
+                       const FitClusters* c_ptr,
+                       const InstrumentView* inst_use,
                        const std::vector<detail::HeterogeneousSlopeTerm>* slopes_use) {
         // One snapshot per fit, including a cold restart after a provisional hit.
         const auto slope_request = slope_solver_diagnostics_.request;
@@ -19866,26 +24993,58 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         const bool slope_scores = slope_scores_enabled_;
         const bool slope_csr_owner = slope_csr_owner_enabled_;
         bool provisional_cache_hit = false;
-        const opt::Contributions cache_contributions;
-        try {
-            run_fit_once(y_use, X_use, fes_use, w_ptr, c_ptr, inst_use, slopes_use,
-                         false, provisional_cache_hit);
-            return;
-        } catch (const SavefeCacheMiss&) {
-        } catch (const std::bad_alloc&) {
-            if (!provisional_cache_hit) throw;
+        // At most two restarts: without the cache after a provisional hit, and
+        // under the previous scope after a FullScopeRetreat.
+        bool skip_cache_read = false;
+        for (;;) {
+            const opt::Contributions contributions;
+            bool scope_restart = false;
+#ifdef XHDFE_STATA_BUILD_CPU
+            bool resident_restart = false;
+#endif /* XHDFE_STATA_BUILD_CPU */
+            try {
+                run_fit_once(y_use, X_use, fes_use, w_ptr, c_ptr, inst_use, slopes_use,
+                             skip_cache_read, provisional_cache_hit);
+                return;
+            } catch (const FullScopeRetreat&) {
+                scope_restart = former_scope = true;
+#ifdef XHDFE_STATA_BUILD_CPU
+            } catch (const rcpu::RetryFit&) {
+                ram->miss("fit_postcondition");
+                resident_restart = true;
+#endif /* XHDFE_STATA_BUILD_CPU */
+            } catch (const SavefeCacheMiss&) {
+                if (skip_cache_read) throw;
+            } catch (const std::bad_alloc&) {
+                if (skip_cache_read || !provisional_cache_hit) throw;
+            }
+#ifdef HDFE_FIT_CLUSTER_VIEW
+            if (c_ptr) c_ptr->materialize(scope_restart ? "scope_restart" : "cache_restart");
+#endif
+#ifdef XHDFE_STATA_BUILD_CPU
+            if (ram && ram->projection_hit && ram->projection && ram->projection->subsets)
+                ram->miss("scope_restart");
+#endif /* XHDFE_STATA_BUILD_CPU */
+            if (scope_restart) {
+                detail::reduced_pcg_restart_final_line();
+                contributions.discard("fe_recovery");
+#ifdef XHDFE_STATA_BUILD_CPU
+            } else if (resident_restart) {
+                contributions.discard("fit_postcondition");
+#endif /* XHDFE_STATA_BUILD_CPU */
+            } else {
+                skip_cache_read = true;
+                contributions.discard("cache_discarded");
+                opt::reject(F::Cache, "publication", opt::Refit);
+            }
+            clear_consumable_state();
+            // Keep configuration, while discarding the provisional fit's outcomes.
+            slope_solver_diagnostics_.request = slope_request;
+            slope_solver_diagnostics_.source = slope_source;
+            slope_solver_diagnostics_.reset_outcome();
+            slope_scores_enabled_ = slope_scores;
+            slope_csr_owner_enabled_ = slope_csr_owner;
         }
-        cache_contributions.discard("cache_discarded");
-        opt::reject(F::Cache, "publication", opt::Refit);
-        clear_consumable_state();
-        // Keep configuration, while discarding the provisional fit's outcomes.
-        slope_solver_diagnostics_.request = slope_request;
-        slope_solver_diagnostics_.source = slope_source;
-        slope_solver_diagnostics_.reset_outcome();
-        slope_scores_enabled_ = slope_scores;
-        slope_csr_owner_enabled_ = slope_csr_owner;
-        run_fit_once(y_use, X_use, fes_use, w_ptr, c_ptr, inst_use, slopes_use,
-                     true, provisional_cache_hit);
     };
 
     if (!has_slopes && fe_cache_cfg.mode != "off" && has_fes) {
@@ -19923,11 +25082,23 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
     // and its gate reads them raw: with codes of the record the same fit could take
     // another route. Package E (volta 2): the record holds only the filter (v3), and
     // everything else is computed again from the data.
+#ifndef XHDFE_STATA_BUILD_CPU
     if (fe_cache_hit) {
         if (options_.drop_singletons && fe_cache.nobs < nobs_full) {
+#else /* XHDFE_STATA_BUILD_CPU */
+    if (fe_cache_hit || ram_geometry) {
+        const int retained = ram_geometry ? (kept_idx.empty() ? nobs_full : static_cast<int>(kept_idx.size()))
+                                          : fe_cache.nobs;
+        if (options_.drop_singletons && retained < nobs_full) {
+#endif /* XHDFE_STATA_BUILD_CPU */
             const auto filter_t0 = std::chrono::steady_clock::now();
+#ifndef XHDFE_STATA_BUILD_CPU
             kept_idx = std::move(fe_cache.kept_idx);
             singletons_dropped_rows = nobs_full - fe_cache.nobs;
+#else /* XHDFE_STATA_BUILD_CPU */
+            if (!ram_geometry) kept_idx = std::move(fe_cache.kept_idx);
+            singletons_dropped_rows = nobs_full - retained;
+#endif /* XHDFE_STATA_BUILD_CPU */
             {
                 // Package E (E2): the cold path's team for every copy (exact copies, in the order
                 // of kept_idx); XHDFE_FE_CACHE_FILTER_TEAM=0 keeps the serial copies of the main.
@@ -19938,17 +25109,30 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 ScopedParallelRuntime filter_runtime(
                     team.threads, preprocessing_thread_resolution.capacity);
                 y_work = filter_vector(y, kept_idx, copies);
-                X_work = filter_rows(X, kept_idx, copies);
+                X_work = filter_beside(X, inst_ptr, kept_idx, copies);
+                if (inst_ptr) instruments_work.emplace(X_work->rightCols(inst_ptr->cols()));
                 // The cold path's filter of each effect (package E, volta 2: the record
                 // holds no buffers to reuse).
+#ifndef XHDFE_STATA_BUILD_CPU
                 std::vector<Eigen::VectorXi> fes_tmp;
                 fes_tmp.reserve(fes.size());
                 for (const auto& fe : fes) {
                     fes_tmp.push_back(filter_vector(fe, kept_idx, team));
+#else /* XHDFE_STATA_BUILD_CPU */
+                if (!ram_geometry) {
+                    std::vector<Eigen::VectorXi> fes_tmp;
+                    fes_tmp.reserve(fes.size());
+                    for (const auto& fe : fes) {
+                        fes_tmp.push_back(filter_vector(fe, kept_idx, team));
+                    }
+                    fes_work = std::move(fes_tmp);
+#endif /* XHDFE_STATA_BUILD_CPU */
                 }
+#ifndef XHDFE_STATA_BUILD_CPU
                 fes_work = std::move(fes_tmp);
+#endif /* ! XHDFE_STATA_BUILD_CPU */
                 if (weights) weights_work = filter_vector(*weights, kept_idx, copies);
-                if (clusters && !clusters->empty()) {
+                if (owned_clusters(clusters) && !clusters->empty()) {
                     std::vector<Eigen::VectorXi> clusters_tmp;
                     clusters_tmp.reserve(clusters->size());
                     for (const auto& c : *clusters) {
@@ -19956,12 +25140,26 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                     }
                     clusters_work = std::move(clusters_tmp);
                 }
-                if (inst_ptr) instruments_work = filter_rows(*inst_ptr, kept_idx, copies);
             }
             const Eigen::VectorXd* w_ptr = weights ? &(*weights_work) : nullptr;
+#ifdef XHDFE_STATA_BUILD_CPU
+            const auto& kept_fes = ram_geometry ? ram->geometry->filtered : *fes_work;
+#endif /* XHDFE_STATA_BUILD_CPU */
+#ifdef HDFE_FIT_CLUSTER_VIEW
+            // Only bind after the final move. The cache supplies indices,
+            // never a pointer to an effect of an earlier fit.
+            const FitClusters filtered_clusters(clusters_work ? &*clusters_work : nullptr,
+#ifndef XHDFE_STATA_BUILD_CPU
+                clusters && clusters->borrowed() ? &(*fes_work)[buffers->d] : nullptr, cluster_profile);
+#else /* XHDFE_STATA_BUILD_CPU */
+                clusters && clusters->borrowed() ? &kept_fes[buffers->d] : nullptr, cluster_profile);
+#endif /* XHDFE_STATA_BUILD_CPU */
+            const FitClusters* c_ptr = (clusters && !clusters->empty()) ? &filtered_clusters : clusters;
+#else
             const std::vector<Eigen::VectorXi>* c_ptr =
                 (clusters && !clusters->empty()) ? &(*clusters_work) : clusters;
-            const Eigen::MatrixXd* inst_use = inst_ptr ? &(*instruments_work) : inst_ptr;
+#endif
+            const InstrumentView* inst_use = inst_ptr ? &(*instruments_work) : inst_ptr;
             const std::vector<detail::HeterogeneousSlopeTerm>* slopes_use = slopes_in;
             if (has_slopes) {
                 slopes_work = filter_slope_terms(*slopes_in, kept_idx);
@@ -19969,7 +25167,11 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             }
             cpu_profile_log_elapsed("singleton_filter_cache", filter_t0);
 
-            run_fit(*y_work, *X_work, *fes_work, w_ptr, c_ptr, inst_use, slopes_use);
+#ifndef XHDFE_STATA_BUILD_CPU
+            run_fit(*y_work, X_work->leftCols(X.cols()), *fes_work, w_ptr, c_ptr, inst_use, slopes_use);
+#else /* XHDFE_STATA_BUILD_CPU */
+            run_fit(*y_work, X_work->leftCols(X.cols()), kept_fes, w_ptr, c_ptr, inst_use, slopes_use);
+#endif /* XHDFE_STATA_BUILD_CPU */
 
             if (options_.weights_are_frequencies && weights_work) {
                 std::int64_t kept_weight = 0;
@@ -19988,6 +25190,7 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
     } else if (options_.drop_singletons && has_fes) {
         const auto singleton_t0 = std::chrono::steady_clock::now();
         std::vector<uint8_t> keep;
+        SingletonWaveMask wave_mask;
         if (options_.weights_are_frequencies && weights) {
             keep = compute_keep_mask_drop_singletons_fweights(
                 fes, *weights, &singletons_dropped_rows,
@@ -19998,13 +25201,63 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
                 &integer_frequency_weights,
                 &preprocessing_observer);
         } else {
-            keep = compute_keep_mask_drop_singletons(fes,
-                                                     &singletons_dropped_rows,
-                                                     preprocessing_thread_resolution.effective,
-                                                     preprocessing_thread_resolution.capacity,
-                                                     options_.num_threads > 0,
-                                                     &preprocessing_observer,
-                                                     &singleton_scan_levels);
+#ifdef XHDFE_TIER_PRECODE
+            if (precode && precode->matches(fes, nobs_full)) {
+                singleton_scan_levels.assign(precode->levels.begin(), precode->levels.end());
+                precode->singleton_used = true;
+                if (cpu_profile_enabled() || precode->audit)
+                    std::cerr << "cpu_profile label=precode_singletons used=1 rows=" << nobs_full << '\n';
+            } else
+#endif
+            {
+                // This gate is independent of the later tier decision.
+                // A weighted CPU override cannot qualify a device request.
+                const bool private_ranks =
+                    options_.absorption_method == AbsorptionMethod::Auto &&
+                    options_.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+                    !grouped_call_mark_ && !suppress_auto_routing_retry_ &&
+                    !options_.weights_are_frequencies && !cuda_requested && !joint_cuda_requested &&
+                    detail::effective_gpu_backend() == detail::GpuBackend::Cpu &&
+                    mobility_cfg.mode == "off" && abs_cache_cfg.mode == "off" &&
+                    fe_cache_cfg.mode == "off" &&
+#ifdef XHDFE_TIER_PRECODE
+                    no_precode_request &&
+#endif
+                    !fe_cache_hit;
+                const bool allow_fused_counts = controls &&
+                    options_.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+                    !grouped_call_mark_ && !options_.weights_are_frequencies && !joint_cuda_on_cpu &&
+#ifdef XHDFE_TIER_PRECODE
+                    no_precode_request &&
+#endif
+                    host_passes();
+#ifdef HDFE_STATA_RETAINED_FE
+                // The exact tier decision (including weights, IV and the
+                // full scope for more than five effects) still belongs to
+                // run_fit_once. Do not query or change any solver choices.
+                const bool offer_codes = private_ranks && allow_fused_counts && !has_slopes &&
+                    fes.size() >= 2 && !options_.weighted_cpu_route &&
+                    options_.convergence_criterion == ConvergenceCriterion::Auto &&
+                    options_.tol > 0.0 && options_.ordinary_krylov_parity_floor &&
+                    !options_.use_sparse_solver && !options_.use_krylov &&
+                    detail::reduced_pcg_effective(options_);
+#endif
+                keep = compute_keep_mask_drop_singletons(fes, &singletons_dropped_rows,
+                                                         preprocessing_thread_resolution.effective,
+                                                         preprocessing_thread_resolution.capacity,
+                                                         options_.num_threads > 0,
+                                                         &preprocessing_observer,
+                                                         &singleton_scan_levels, private_ranks
+#ifdef XHDFE_TIER_PRECODE
+                                                         , nullptr
+#endif
+                                                         , facts, allow_fused_counts,
+                                                         allow_fused_counts ? &wave_mask : nullptr
+#ifdef HDFE_STATA_RETAINED_FE
+                                                         , offer_codes ? &retained_scan : nullptr
+#endif
+                                                         );
+            }
             singletons_dropped_effective = static_cast<double>(singletons_dropped_rows);
         }
         preprocessing_threads_used =
@@ -20015,53 +25268,136 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             preprocessing_threads_used > 1 ||
             preprocessing_parallel_workers_active > 1;
         cpu_profile_log_elapsed("singleton_scan", singleton_t0);
+#ifdef XHDFE_TIER_PRECODE
+        if (precode && precode->singleton_used) {
+            if (precode->audit) {
+                const auto proof_start = std::chrono::steady_clock::now();
+                int dropped = -1;
+                std::vector<int> reference_levels;
+                auto reference_keep = compute_keep_mask_drop_singletons(fes, &dropped,
+                    preprocessing_thread_resolution.effective, preprocessing_thread_resolution.capacity,
+                    options_.num_threads > 0, nullptr, &reference_levels, false, precode);
+                if (dropped || reference_levels != singleton_scan_levels || reference_keep.size() != static_cast<std::size_t>(nobs_full) ||
+                    std::any_of(reference_keep.begin(), reference_keep.end(), [](uint8_t keep) { return !keep; }))
+                    throw std::runtime_error("Precode singleton verdict differs from the original");
+                std::cerr << "cpu_profile label=precode_singleton_verify compared=1 dropped=" << dropped
+                          << " ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - proof_start).count() << '\n';
+            }
+            precode->release_counts();
+        }
+#endif
 
         if (singletons_dropped_rows > 0) {
             const auto filter_t0 = std::chrono::steady_clock::now();
+#ifdef XHDFE_TIER_BUFFERS
+            if (clusters) clusters->materialize("filtered_sample");
+#endif
             {
                 const RowFilterTeam team{preprocessing_thread_resolution.effective,
                                          options_.num_threads > 0};
                 ScopedParallelRuntime filter_runtime(
                     team.threads, preprocessing_thread_resolution.capacity);
-                kept_idx = build_keep_indices(keep, team);
-                y_work = filter_vector(y, kept_idx, team);
-                X_work = filter_rows(X, kept_idx, team);
-
-                std::vector<Eigen::VectorXi> fes_tmp;
-                fes_tmp.reserve(fes.size());
-                for (const auto& fe : fes) {
-                    fes_tmp.push_back(filter_vector(fe, kept_idx, team));
-                }
-                fes_work = std::move(fes_tmp);
-
-                if (weights) {
-                    weights_work = filter_vector(*weights, kept_idx, team);
-                }
-                if (clusters && !clusters->empty()) {
-                    std::vector<Eigen::VectorXi> clusters_tmp;
-                    clusters_tmp.reserve(clusters->size());
-                    for (const auto& c : *clusters) {
-                        clusters_tmp.push_back(filter_vector(c, kept_idx, team));
+#if defined(XHDFE_STATA_BUILD_CPU) && defined(HDFE_USE_OPENMP) && defined(_OPENMP)
+                namespace runs = singleton_filter_runs;
+                runs::Profile report;
+                const bool eligible = controls && controls->keyed() && singletons_dropped_rows < nobs_full &&
+                    !grouped_call_mark_ && !suppress_auto_routing_retry_ && !joint_cuda_on_cpu &&
+                    options_.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+                    abs_cache_cfg.mode == "off" && fe_cache_cfg.mode == "off" && mobility_cfg.mode == "off" &&
+#ifdef XHDFE_TIER_PRECODE
+                    no_precode_request &&
+#endif
+#ifdef HDFE_FIT_CLUSTER_VIEW
+                    (!clusters || !clusters->borrowed() || (buffers && buffers->matches(this, fes, nobs_full))) &&
+#endif
+                    host_passes();
+                bool requested = false, copied = false;
+                const bool selected = eligible && singleton_stata_switch(runs::key, requested);
+                if (selected) {
+                    runs::Output out;
+                    bool ready = false;
+                    try {
+                        ready = runs::filter(wave_mask.size() ? wave_mask.data() : keep.data(),
+                            wave_mask.size() ? wave_mask.size() : keep.size(), nobs_full,
+                            nobs_full - singletons_dropped_rows, team, y, X, inst_ptr, fes,
+                            weights, owned_clusters(clusters), *slopes_in, out, report);
+                    } catch (const std::bad_alloc&) {
+                        report.fallback = "allocation";
+                    } catch (const std::length_error&) {
+                        report.fallback = "allocation";
                     }
-                    clusters_work = std::move(clusters_tmp);
-                }
-                if (inst_ptr) {
-                    instruments_work = filter_rows(*inst_ptr, kept_idx, team);
-                }
-                if (has_slopes) {
-                    slopes_work = filter_slope_terms(*slopes_in, kept_idx, team);
+                    if (ready) {
+                        kept_idx = std::move(out.indices);
+                        if (out.y.size()) {
+                            y_work.emplace(std::move(out.y));
+                            X_work.emplace(std::move(out.X));
+                            if (inst_ptr) instruments_work.emplace(X_work->rightCols(inst_ptr->cols()));
+                            // The borrowed cluster and retained FE tables bind below,
+                            // after the final move of the original identifiers.
+                            fes_work.emplace(std::move(out.fes));
+                            if (weights) weights_work.emplace(std::move(out.weights));
+                            if (!out.clusters.empty()) clusters_work.emplace(std::move(out.clusters));
+                            if (has_slopes) slopes_work.emplace(std::move(out.slopes));
+                            copied = true;
+                            if (requested) opt::setting_used(runs::key);
+                        }
+                    }
+                } else if (requested) report.fallback = "off";
+                if (cpu_profile_enabled())
+                    std::fprintf(stderr, "cpu_profile label=filter_runs selected=%d used=%d fallback=%s"
+                                 " requested_threads=%d blocks=%d runs=%d count_team=%d count_workers=%d"
+                                 " index_team=%d index_workers=%d team=%d workers=%d\n",
+                                 selected, copied, report.fallback, team.threads, report.blocks, report.runs,
+                                 report.count_team, report.count_workers, report.index_team, report.index_workers,
+                                 report.team, report.workers);
+                if (!copied)
+#endif
+                {
+                    if (kept_idx.empty())
+                        kept_idx = wave_mask.size() ? build_keep_indices(wave_mask, team) : build_keep_indices(keep, team);
+                    y_work = filter_vector(y, kept_idx, team);
+                    X_work = filter_beside(X, inst_ptr, kept_idx, team);
+                    if (inst_ptr) instruments_work.emplace(X_work->rightCols(inst_ptr->cols()));
+
+                    std::vector<Eigen::VectorXi> fes_tmp;
+                    fes_tmp.reserve(fes.size());
+                    for (const auto& fe : fes) {
+                        fes_tmp.push_back(filter_vector(fe, kept_idx, team));
+                    }
+                    fes_work = std::move(fes_tmp);
+
+                    if (weights) {
+                        weights_work = filter_vector(*weights, kept_idx, team);
+                    }
+                    if (owned_clusters(clusters) && !clusters->empty()) {
+                        std::vector<Eigen::VectorXi> clusters_tmp;
+                        clusters_tmp.reserve(clusters->size());
+                        for (const auto& c : *clusters) {
+                            clusters_tmp.push_back(filter_vector(c, kept_idx, team));
+                        }
+                        clusters_work = std::move(clusters_tmp);
+                    }
+                    if (has_slopes) {
+                        slopes_work = filter_slope_terms(*slopes_in, kept_idx, team);
+                    }
                 }
             }
             const Eigen::VectorXd* w_ptr = weights ? &(*weights_work) : nullptr;
+#ifdef HDFE_FIT_CLUSTER_VIEW
+            const FitClusters filtered_clusters(clusters_work ? &*clusters_work : nullptr,
+                clusters && clusters->borrowed() ? &(*fes_work)[buffers->d] : nullptr, cluster_profile);
+            const FitClusters* c_ptr = (clusters && !clusters->empty()) ? &filtered_clusters : clusters;
+#else
             const std::vector<Eigen::VectorXi>* c_ptr =
                 (clusters && !clusters->empty()) ? &(*clusters_work) : clusters;
-            const Eigen::MatrixXd* inst_use =
+#endif
+            const InstrumentView* inst_use =
                 inst_ptr ? &(*instruments_work) : inst_ptr;
             const std::vector<detail::HeterogeneousSlopeTerm>* slopes_use =
                 has_slopes ? &(*slopes_work) : slopes_in;
             cpu_profile_log_elapsed("singleton_filter", filter_t0);
 
-            run_fit(*y_work, *X_work, *fes_work, w_ptr, c_ptr, inst_use, slopes_use);
+            run_fit(*y_work, X_work->leftCols(X.cols()), *fes_work, w_ptr, c_ptr, inst_use, slopes_use);
         } else {
             run_fit(y, X, fes, weights, clusters, inst_ptr, slopes_in);
         }
@@ -20088,6 +25424,18 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
             std::max(parallel_workers_active_,
                      preprocessing_parallel_workers_active);
     }
+#ifdef XHDFE_STATA_BUILD_CPU
+    if (ram && ram->preparing) {
+        ram->geometry->kept = std::move(local_kept);
+        ram->geometry->levels = std::move(singleton_scan_levels);
+        if (fes_work) ram->geometry->filtered = std::move(*fes_work);
+        ram->project_threads = threads_used_;
+        ram->project_workers = parallel_workers_active_;
+        ram->project_method = static_cast<int>(absorption_method_used());
+        reduced_pcg_fit_scope.complete();
+        return;
+    }
+#endif /* XHDFE_STATA_BUILD_CPU */
     const bool allow_fe_cache_write =
         fe_cache_cfg.mode == "write" ||
         (fe_cache_cfg.mode == "auto" && fe_cache_cfg.allow_auto_write);
@@ -20127,6 +25475,13 @@ void HdfeRegressorV11::fit(const Eigen::Ref<const Eigen::VectorXd>& y,
         }
     }
     cpu_profile_log_elapsed("sample_index", sample_index_t0);
+#ifdef XHDFE_STATA_BUILD_CPU
+    if (ram && ram->geometry && !ram_geometry) {
+        ram->geometry->kept = std::move(local_kept);
+        ram->geometry->levels = std::move(singleton_scan_levels);
+        if (fes_work) ram->geometry->filtered = std::move(*fes_work);
+    }
+#endif /* XHDFE_STATA_BUILD_CPU */
     cpu_profile_log_elapsed("fit_total", fit_outer_t0);
 
     // Package C: the routed call's only difference from the CPU call (an absorption
@@ -20148,21 +25503,31 @@ void HdfeRegressorV11::apply_importance_weights(
         // regress treats iweights as analytic weights with robust/cluster VCE.
         // Only classical inference uses unnormalized sums and weighted N/df.
         if (options_.se_type != StandardErrorType::Homoskedastic) return;
+#if LDBL_MANT_DIG == DBL_MANT_DIG
+        // Keep the low part until the same double conversion before floor.
+        detail::OlsWide full_sum, kept_sum;
+#else
         long double full_sum = 0.0L, kept_sum = 0.0L;
-        for (int row = 0; row < weights.size(); ++row) {
+#endif
+        for (Eigen::Index row = 0; row < weights.size(); ++row) {
             if (!hdfe::detail::ieee_finite(weights(row)) || weights(row) <= 0.0) {
                 throw std::runtime_error("iweights must be finite and positive; no estimates returned");
             }
-            full_sum += static_cast<long double>(weights(row));
+            full_sum += weights(row);
         }
         for (int row : results_.sample_index) {
             if (row < 0 || row >= weights.size()) {
                 throw std::runtime_error("iweight sample index is outside the supplied weights; no estimates returned");
             }
-            kept_sum += static_cast<long double>(weights(row));
+            kept_sum += weights(row);
         }
+#if LDBL_MANT_DIG == DBL_MANT_DIG
+        const double full_weight = full_sum.value();
+        const double kept_weight = kept_sum.value();
+#else
         const double full_weight = static_cast<double>(full_sum);
         const double kept_weight = static_cast<double>(kept_sum);
+#endif
         if (!hdfe::detail::ieee_finite(full_weight) || !hdfe::detail::ieee_finite(kept_weight)) {
             throw std::runtime_error("iweight totals exceed the finite result range; no estimates returned");
         }
@@ -20178,7 +25543,7 @@ void HdfeRegressorV11::apply_importance_weights(
             if (!hdfe::detail::ieee_finite(variance_scale)) {
                 throw std::runtime_error("iweight covariance scaling overflowed; no estimates returned");
             }
-            for (int j = 0; j < results_.covariance.size(); ++j) {
+            for (Eigen::Index j = 0; j < results_.covariance.size(); ++j) {
                 const double value = results_.covariance.data()[j];
                 if (hdfe::detail::ieee_finite(value) &&
                     !hdfe::detail::ieee_finite(value * variance_scale)) {
@@ -20195,11 +25560,13 @@ void HdfeRegressorV11::apply_importance_weights(
         const double scale = kept_weight / results_.nobs;
         results_.rss *= scale;
         results_.tss *= scale;
+        results_.tss_centred *= scale;
         results_.tss_within *= scale;
         results_.sigma2 = new_df > 0.0 ? results_.rss / new_df
             : std::numeric_limits<double>::quiet_NaN();
         results_.df_resid_unadj = new_df;
-        if (options_.se_type != StandardErrorType::Cluster) results_.df_resid = reported_df;
+        results_.df_resid = options_.ssc_t_df > 0.0 && old_df > 0.0 && new_df > 0.0
+            ? options_.ssc_t_df : reported_df;
         results_.nobs_effective = kept_n;
         results_.nobs_full_effective = full_n;
         recompute_inference(results_.coefficients, results_.std_errors, results_.tvalues,
@@ -20225,6 +25592,7 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
     const std::vector<Eigen::VectorXi>* clusters,
     const std::vector<detail::HeterogeneousSlopeTerm>* slopes) {
     AttemptTransaction attempt(*this);
+    check_fit_dimensions(y.size(), X.cols(), fes.size());
     const bool cuda_execution_required = require_cuda_compatible_method(options_, fes.size());
     if (y.size() == 0) {
         throw std::runtime_error("Outcome vector must be non-empty");
@@ -20431,8 +25799,17 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
         // 2.38.1: the acceptance of a stalled CG stage's iterate stays out of a fit with retained effects, including
         // the projections it runs without them (Astra round 01 on the GPU slope fix, 1dec2026).
         if (options_.retain_fixed_effects) tuned.cuda_slope_cg_accept = ReducedPcgRequest::Off;
-        tuned.reduced_pcg_split = ReducedPcgRequest::Off;  // partial_out does not enter the CPU tier
-        tuned.reduced_pcg_runs = ReducedPcgRequest::Off;   // the same
+        // The calls on the route of the automatic fit; no other enters the reduced system.
+        const bool automatic_call = partial_out_finish_enabled() && y_use.size() > 0 && fes_use.size() > 1 &&
+            (slopes_use == nullptr || slopes_use->empty()) &&
+            (options_.absorption_method == AbsorptionMethod::Auto || options_.partial_out_allow_mlsmr_repair) &&
+            options_.convergence_criterion == ConvergenceCriterion::Auto &&
+            options_.tolerance_mode == ToleranceMode::ReghdfeComparable && options_.tol > 0.0 &&
+            options_.ordinary_krylov_parity_floor && !options_.symmetric_sweep && !options_.use_sparse_solver &&
+            !options_.use_krylov && !options_.retain_fixed_effects;
+        tuned.reduced_pcg_split = automatic_call && detail::reduced_pcg_split_effective(options_)
+                                      ? ReducedPcgRequest::On : ReducedPcgRequest::Off;
+        if (!automatic_call) tuned.reduced_pcg_runs = ReducedPcgRequest::Off;
         tuned.num_threads_explicit = options_.num_threads > 0;
         tuned.parallel_observer = parallel_observer_.get();
         tuned.num_threads = threads;
@@ -20446,8 +25823,7 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
             slope_rank_plan.effective ? *slope_rank_plan.effective : input_slope_terms;
         tuned.ordinary_krylov_parity_floor =
             options_.ordinary_krylov_parity_floor && slope_terms.empty();
-        // partial_out/xfepout is explicitly outside the bounded Auto retry
-        // product contract.
+        // The retry is fit()'s; the sweeps here end by finish_cpu_sweep() or finish_cuda_sweep().
         tuned.ordinary_auto_routing_retry = false;
         tuned.ordinary_auto_early_routing = false;
         const bool has_slopes_use = !slope_terms.empty();
@@ -20470,16 +25846,120 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
             !tuned.retain_fixed_effects && !tuned.save_groupvar &&
             tuned.tolerance_mode == ToleranceMode::ReghdfeComparable &&
             !mobility_gpu_backend_selected();
+        tuned.weight_spread = weight_spread(w_ptr, options_, fes_use.size() > 1 && !has_slopes_use &&
+                                                                 !gpu_backend_env_requested());
+        tuned.weighted_rows = tuned.weight_spread > detail::kAlikeWeightSpread;
+        // As in fit(): MLSMR serves what the sweeps of the automatic method leave of the light rows, and from
+        // the start where the weights are far apart.
+        const bool light_rows_repair = tuned.weighted_rows && tuned.ordinary_krylov_parity_floor &&
+            (options_.absorption_method == AbsorptionMethod::Auto || options_.partial_out_allow_mlsmr_repair) &&
+            !tuned.symmetric_sweep &&
+            options_.convergence_criterion == ConvergenceCriterion::Auto &&
+            !tuned.use_sparse_solver && !tuned.use_krylov && !tuned.retain_fixed_effects;
+        // Above the default tolerance, only for the light rows, which on the CPU are those of light_rows_repair.
+        tuned.cuda_finish = automatic_call && cuda_backend_env_requested() && cuda_finish_enabled() &&
+            (tuned.tol <= 1.0e-8 || weights_apart(w_ptr, detail::kAlikeWeightSpread));
+        const bool cpu_finish = automatic_call && !gpu_backend_env_requested() && tuned.tol <= 1.0e-8;
         AbsorptionMethod partial_out_primary_method = AbsorptionMethod::Auto;
+        bool allow_profile_write = false;
+        // A mobility profile can ask for one of these solvers.
+        auto automatic_route = [&]() { return automatic_call && !tuned.use_krylov && !tuned.use_sparse_solver; };
+        // The reduced system, under the conditions of its entry in fit(). Empty when it does not take the call or
+        // declines it; the sweeps then run as they would without it.
+        auto solve_reduced = [&]() -> std::optional<detail::AbsorptionResult> {
+            const bool cuda = cuda_backend_env_requested();
+            const bool wide = !cuda && comparable_full_scope_enabled();
+            const bool files = mobility_cfg.mode != "off" || abs_cache_cfg.mode != "off" || fe_cache_cfg.mode != "off";
+            bool nested = false;
+#ifdef HDFE_USE_OPENMP
+            nested = omp_in_parallel() != 0;
+#endif
+            if (!automatic_route() || !detail::reduced_pcg_effective(options_) || nested || allow_profile_write ||
+                (gpu_backend_env_requested() && !cuda) ||
+                (w_ptr != nullptr && !detail::reduced_pcg_weights_enabled()) ||
+                (!wide && (w_ptr != nullptr || options_.save_groupvar || fes_use.size() > 5))) return std::nullopt;
+            detail::ReducedPcgFitScope final_line(true);
+            detail::ReducedPcgOutcome outcome;
+            std::optional<detail::AbsorptionResult> reduced;
+            if (cuda) {
+#ifdef HDFE_USE_CUDA
+                if (files || !detail::reduced_pcg_cuda_effective(options_)) return std::nullopt;
+                reduced = detail::absorb_reduced_pcg_cuda(
+                    y_use, X_use, fes_use, tuned, kOrdinaryAutoRoutingRetryTrigger, &outcome);
+#else
+                return std::nullopt;
+#endif
+            } else {
+                reduced = detail::absorb_reduced_pcg(
+                    y_use, X_use, fes_use, tuned, kOrdinaryAutoRoutingRetryTrigger, &outcome, true, !files, w_ptr);
+            }
+            reduced_pcg_status_ = outcome.status;
+            reduced_pcg_reason_ = outcome.reason;
+            reduced_pcg_discarded_iterations_ = reduced ? 0 : outcome.iterations;
+            record_reduced_pcg_fine(reduced_pcg_fine_, &outcome);
+            // As in fit(): an attempt that a fresh call might not repeat leaves no cache entry.
+            if (outcome.fine_retry || outcome.fine_alloc_failed || outcome.joint_transient || outcome.split_transient ||
+                outcome.runs_transient || (outcome.status == 2 && std::strcmp(outcome.reason, "memory") == 0))
+                reduced_pcg_transient_fallback_ = true;
+            return reduced;
+        };
 
-        auto solve_absorption = [&]() {
+        auto solve_absorption = [&]() -> detail::AbsorptionResult {
             partial_out_primary_method = choose_method_used(fes_use.size(), threads, tuned);
+            if (std::optional<detail::AbsorptionResult> reduced = solve_reduced()) {
+                method_used_ = partial_out_primary_method;  // absorption_method_used() names the reduced system
+                return std::move(*reduced);
+            }
+            HdfeOptions primary_options = tuned;
+            primary_options.sweep_limit =
+                cpu_finish && automatic_route() && slow_sweep_retry_enabled() ? kSlowSweepIterations : 0;
+            primary_options.cuda_sweep_limit = tuned.cuda_finish ? kSlowSweepIterations : 0;
+            AbsorptionMethod primary_request = AbsorptionMethod::Auto;
+            if (light_rows_repair && tuned.weight_spread > detail::kPlainWeightSpread) {
+                primary_options.absorption_method = primary_request = partial_out_primary_method =
+                    AbsorptionMethod::Mlsmr;
+            }
             detail::AbsorptionResult solved =
                 detail::absorb_fixed_effects_v6(
-                    y_use, X_use, fes_use, w_ptr, tuned,
-                    AbsorptionMethod::Auto, slope_terms);
+                    y_use, X_use, fes_use, w_ptr, primary_options,
+                    primary_request, slope_terms);
+            const auto finish = [&]() {
+                const AbsorptionMethod swept = solved.dispatched_sweep != AbsorptionMethod::Auto
+                    ? solved.dispatched_sweep : partial_out_primary_method;
+                if (!tuned.cuda_finish)
+                    return cpu_finish && automatic_route() &&
+                           finish_cpu_sweep(y_use, X_use, fes_use, w_ptr, tuned, swept, solved);
+                detail::ReducedPcgOutcome reduced;
+                const bool files = mobility_cfg.mode != "off" || abs_cache_cfg.mode != "off" || fe_cache_cfg.mode != "off";
+                const bool replaced = finish_cuda_sweep(y_use, X_use, fes_use, w_ptr, tuned, swept, solved,
+                                                        files || !automatic_route() ? nullptr : &reduced);
+                if (reduced.status != 0) {
+                    reduced_pcg_status_ = reduced.status;
+                    reduced_pcg_reason_ = reduced.reason;
+                    reduced_pcg_discarded_iterations_ = reduced.status == 1 ? 0 : reduced.iterations;
+                    record_reduced_pcg_fine(reduced_pcg_fine_, &reduced);
+                }
+                return replaced;
+            };
+            const bool left = solved.cuda_sweep_left || solved.early_routing_left != 0;
+            const bool finished = left && finish();
+            if (left && !finished) {
+                // The other solver failed: the same sweep, to its own stop.
+                const detail::AbsorptionResult tried = std::move(solved);
+                primary_options.sweep_limit = primary_options.cuda_sweep_limit = 0;
+                solved = detail::absorb_fixed_effects_v6(
+                    y_use, X_use, fes_use, w_ptr, primary_options, primary_request, slope_terms);
+                report_failed_finish(solved, tried);
+            }
+            if (finished || (!left && solved.cuda_projection_moments_met && finish())) {
+                // As above, for a sweep on the device that the reduced system replaced.
+                method_used_ = tuned.cuda_finish && reduced_pcg_status_ == 1 ? partial_out_primary_method : krylov_method_used(solved);
+                return solved;
+            }
             if (!solved.cuda_projection_moments_met) {
-                if (options_.partial_out_allow_mlsmr_repair &&
+                // As in fit(), whatever the weights; without the finish, in the calls that were repaired before it.
+                if ((tuned.cuda_finish || (w_ptr != nullptr && options_.partial_out_allow_mlsmr_repair &&
+                                           !options_.weights_are_frequencies)) &&
                     detail::repair_cuda_projection(y_use, X_use, fes_use, w_ptr, tuned, solved)) {
                     method_used_ = krylov_method_used(solved);
                     return solved;
@@ -20514,11 +25994,14 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                     y_use, X_use, fes_use, nullptr, tuned, slope_terms, refined, nullptr, true);
                 solved = std::move(refined);
             }
-            if (allow_weighted_repair && !tuned.use_sparse_solver && !tuned.use_krylov &&
+            const bool light_rows_left = light_rows_repair && !solved.weighted_rows_met;
+            if ((allow_weighted_repair || light_rows_left) && !tuned.use_sparse_solver && !tuned.use_krylov &&
                 partial_out_primary_method != AbsorptionMethod::Mlsmr && !solved.mlsmr_used &&
-                solved.converged && !solved.precision_certified &&
+                solved.auto_routing_retry_status != 3 &&  // the finish has just tried it
+                solved.converged && (!solved.precision_certified || light_rows_left) &&
                 hdfe::detail::ieee_finite(solved.abs_residual_rel) &&
-                solved.abs_residual_rel > necessary_limit && solved.iterations < tuned.max_iter) {
+                (solved.abs_residual_rel > necessary_limit || light_rows_left) &&
+                solved.iterations < tuned.max_iter) {
                 HdfeOptions repair = tuned;
                 repair.absorption_method = AbsorptionMethod::Mlsmr;
                 repair.max_iter -= solved.iterations;
@@ -20618,7 +26101,7 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                 }
             }
 
-            bool allow_profile_write =
+            allow_profile_write =
                 mobility_cfg.mode == "write" ||
                 (mobility_cfg.mode == "auto" &&
                  mobility_cfg.allow_auto_write && !mobility_profile_match);
@@ -20673,7 +26156,10 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
             }
             AbsorptionCacheKey cache_key;
             bool cache_key_ready = false;
-            const HdfeOptions cache_key_options = tuned;
+            HdfeOptions cache_key_options = tuned;
+            // An entry of the automatic route serves that route alone, under the key words of the automatic fit.
+            const bool route_key = automatic_route();
+            if (route_key) cache_key_options.absorption_method = AbsorptionMethod::Auto;
             auto make_cache_key = [&](bool require_cpu_refined) {
                 // Structure hits expose canonical group IDs. Hash the same
                 // representation on a cold call with arbitrary labels.
@@ -20691,10 +26177,12 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                 }
                 return hash_absorption_signature(
                     y_use, X_use, canonical_fes, w_ptr, cache_key_options,
-                    allow_weighted_repair ? kWeightedPartialOutRepairCacheGeneration
-                                          : kAbsorptionSolveContractGeneration,
+                    route_key ? kPartialOutRouteCacheGeneration ^ static_cast<std::uint64_t>(tuned.absorption_method)
+                    : allow_weighted_repair ? kWeightedPartialOutRepairCacheGeneration
+                                            : kAbsorptionSolveContractGeneration,
                     nullptr, /*instrumented=*/false, /*capture=*/false,
-                    /*e1_enabled=*/false, require_cpu_refined);
+                    /*e1_enabled=*/false, require_cpu_refined,
+                    /*full_scope=*/route_key && comparable_full_scope_enabled() && !gpu_backend_env_requested());
             };
             auto ensure_cache_key = [&]() {
                 if (!cache_key_ready) {
@@ -20820,14 +26308,18 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                 if (allow_cache_write && !cache_path.empty() &&
                     absorption.converged && absorption.precision_certified &&
                     absorption.cuda_projection_moments_met &&
-                    absorption.weighted_gs_moments_met &&
-                    absorption.strict_cpu_max_abs_mean <= options_.tol) {
+                    absorption.weighted_gs_moments_met && absorption.weighted_rows_met &&
+                    absorption.strict_cpu_max_abs_mean <= options_.tol && !reduced_pcg_transient_fallback_ &&
+                    absorption.auto_routing_retry_status != 3) {
                     ensure_cache_key();
+                    // As in fit(), an entry of the reduced system keeps its public name.
+                    const AbsorptionMethod stored_method =
+                        reduced_pcg_status_ == 1 ? AbsorptionMethod::ReducedPcg : method_used_;
                     const bool cache_written = write_absorption_cache(
                         cache_path, cache_key, absorption.y_tilde,
                         absorption.X_tilde, absorption.fe_levels,
                         absorption.sweep_order_used,
-                        static_cast<int>(X_use.cols()), method_used_,
+                        static_cast<int>(X_use.cols()), stored_method,
                         absorption.iterations, absorption.converged,
                         absorption.krylov_internal_tolerance,
                         absorption.krylov_max_final_backward_error,
@@ -20835,14 +26327,14 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                         absorption.krylov_max_condition_times_backward_error,
                         absorption, false, false, nullptr, nullptr,
                         absorption_cache_provenance(
-                            absorption.schwarz_projection, method_used_,
+                            absorption.schwarz_projection, stored_method,
                             tuned.symmetric_sweep && fes_use.size() > 1
                                 ? AbsorptionMethod::SymmetricGaussSeidel
                                 : AbsorptionMethod::GaussSeidel) |
                         absorption_cache_krylov_provenance(  // package C, as published below
                             absorption.mlsmr_used ? krylov_method_used(absorption)
                                                   : AbsorptionMethod::Auto,
-                            method_used_));
+                            stored_method));
                     note_optional_write(OptionalFile::AbsorptionCache,  // package G (G4)
                                         abs_cache_cfg.mode == "write" || abs_cache_cfg.path_given, cache_written);
                 }
@@ -20851,7 +26343,7 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                 if (allow_profile_write && absorption.converged &&
                     absorption.precision_certified &&
                     absorption.cuda_projection_moments_met &&
-                    absorption.weighted_gs_moments_met &&
+                    absorption.weighted_gs_moments_met && absorption.weighted_rows_met &&
                     absorption.strict_cpu_max_abs_mean <= options_.tol) {
                     MobilityProfile written = compute_mobility_profile(
                         fes_use, nobs_full, singletons_dropped_rows,
@@ -20885,6 +26377,9 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
                                                                 : AbsorptionMethod::Auto;
         }
 
+        // Also for a cache entry, which does not carry the mark.
+        absorption.mlsmr_used = absorption.mlsmr_used || method_used_ == AbsorptionMethod::Lsmr ||
+                                method_used_ == AbsorptionMethod::Mlsmr;
         // Populate a minimal results_ object for Stata/Python consumers that expect e(df_a),
         // singleton counts, and convergence diagnostics.
         if (read_env_bool("XHDFE_DEBUG_SOLVER").value_or(false)) {
@@ -21344,7 +26839,7 @@ detail::AbsorptionResult HdfeRegressorV11::partial_out(
     } else {
         absorption = run_partial(y, X, fes, weights, clusters, slopes_in);
     }
-    require_accepted_absorption(options_, absorption, "HDFE partial-out");
+    require_accepted_absorption(options_, absorption, "HDFE partial-out", {}, slopes_in && !slopes_in->empty());
     // results_.nobs: the rows run_partial() received (0 when every row was pruned; no backend then runs).
     require_cuda_execution(cuda_execution_required && results_.nobs > 0, absorption);
     if (preprocessing_parallel_observed) {
@@ -21426,6 +26921,7 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
                                   const Eigen::VectorXd* weights,
                                   const std::vector<Eigen::VectorXi>* clusters) {
     AttemptTransaction attempt(*this);
+    check_fit_dimensions(y.size(), X.cols(), fes.size());
     slope_solver_diagnostics_.reset_outcome("group");
     detail::ReducedPcgFitScope reduced_pcg_fit_scope(detail::reduced_pcg_effective(options_));
     detail::OlsComparableScope ols_comparable_scope(options_.tolerance_mode == ToleranceMode::ReghdfeComparable);
@@ -21669,6 +27165,9 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
     }
     tuned.absorption_method = method_used_;
 
+    const bool profile_grouped = cpu_profile_enabled();
+    const auto absorption_start = profile_grouped ? std::chrono::steady_clock::now()
+                                                  : std::chrono::steady_clock::time_point{};
     detail::AbsorptionResult absorption =
         detail::absorb_fixed_effects_group_individual(
             y_work, design, standard_fes_work, gi_work, w_ptr, tuned,
@@ -21697,6 +27196,7 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
             allow_profile_write = true;
         }
     }
+    if (profile_grouped) cpu_profile_log_elapsed("absorption", absorption_start);
     if (absorption.mlsmr_used) {
         method_used_ = AbsorptionMethod::Lsmr;
         tuned.absorption_method = method_used_;
@@ -21746,14 +27246,20 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
 
     double sum_weights_for_stats = static_cast<double>(y_work.size());
     double total_tss = 0.0;
+    // The total about the mean when the regressors, and not the effects, contain the constant. It is reported apart: no
+    // other statistic of the fit reads it.
+    double centred_tss = std::numeric_limits<double>::quiet_NaN();
     if (constant_in_model) {
         total_tss = compute_total_sum_of_squares(y_work, w_ptr, &sum_weights_for_stats);
+        if (!constant_in_span) centred_tss = total_tss;
     } else {
         // No constant anywhere in the model: uncentered total sum of squares,
         // as the ordinary path reports noconstant fits without absorbed levels.
         total_tss = weighted_sum_of_squares(y_work, w_ptr);
         sum_weights_for_stats =
             w_ptr ? w_ptr->sum() : static_cast<double>(y_work.size());
+        if (factor_indicators_contain_constant(X_work, options_.factor_indicators))
+            centred_tss = compute_total_sum_of_squares(y_work, w_ptr);
     }
     const double within_tss = weighted_sum_of_squares(absorption.y_tilde, w_ptr);
 
@@ -21766,7 +27272,7 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
 
     // Drop collinear slopes after partialling-out.
     constexpr double kFeCollinearTol = detail::kFeCollinearTol;
-    const double rank_collinear_tol = std::max(1e-6, tuned.tol * 10.0);
+    const double rank_collinear_tol = rank_collinear_threshold(tuned);
     std::vector<int> kept_slope_cols;
     std::vector<int> omitted_slope_cols;
     std::vector<int> omitted_fe_slope_cols;
@@ -22186,10 +27692,22 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
     if (drop_intercept) {
         const int slope_cols = static_cast<int>(results_.coefficients.size());
         double denom = 0.0;
+#ifdef HDFE_F5_INTERCEPT_MEANS
+        const auto batch = intercept_means::try_batch(y_work, X_work, w_ptr, slope_cols,
+                                                      tuned, absorption, cuda_execution_required);
+        if (batch) denom = batch->sum_w;
+#endif
         const double y_mean =
+#ifdef HDFE_F5_INTERCEPT_MEANS
+            batch ? batch->values[0] :
+#endif
             fixed_chunk_weighted_mean(y_work, w_ptr, tuned.num_threads, &denom,
                                       tuned.parallel_observer);
         Eigen::VectorXd x_means = Eigen::VectorXd::Zero(slope_cols);
+#ifdef HDFE_F5_INTERCEPT_MEANS
+        if (batch) x_means = batch->values.tail(slope_cols);
+        else
+#endif
         if (slope_cols > 0 && denom > 0.0) {
             for (int j = 0; j < slope_cols; ++j) {
                 x_means(j) =
@@ -22482,6 +28000,7 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
     results_.df_a = static_cast<double>(df_a_report);
     results_.df_a_nested = static_cast<double>(nested_report);
     results_.model_has_constant = constant_in_span;
+    results_.tss_centred = centred_tss;
 
     const bool use_reghdfe_stats = (options_.stats_style == StatsStyle::Reghdfe);
     std::int64_t df_a_used = df_a_report;
@@ -22658,6 +28177,7 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
 
     bool intercept_cov_updated = false;
     bool entered_multiway_intercept_fallback = false;
+    double constant_at_means = -1.0;  // as in fit()
     if (drop_intercept && options_.fit_intercept && !saturated_model) {
         intercept_cov_updated = update_intercept_covariance(
             results_, X_work, transformed_X_used, ols_result.residuals, w_ptr,
@@ -22715,6 +28235,7 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
                     : detail::multiway_cluster_sandwich_with_constant(
                           bread, transformed_X_used, ols_result.residuals, w_ptr, *c_ptr,
                           tuned.ssc_g_df, tuned.ssc_g_adj, passes && passes->ready ? passes : nullptr);
+                const double centred_constant = cov_aug(slope_cols_aug, slope_cols_aug);
                 Eigen::MatrixXd transport = Eigen::MatrixXd::Identity(active_cov_cols, active_cov_cols);
                 transport.block(slope_cols_aug, 0, 1, slope_cols_aug) = -means_x;
                 cov_aug = (transport * cov_aug * transport.transpose()).eval();
@@ -22741,6 +28262,7 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
                     results_.std_errors =
                         results_.covariance.diagonal().cwiseMax(0.0).cwiseSqrt();
                     intercept_cov_updated = true;
+                    constant_at_means = std::abs(centred_constant * rescale);
                 }
             }
         }
@@ -22786,18 +28308,29 @@ void HdfeRegressorV11::fit_grouped(const Eigen::Ref<const Eigen::VectorXd>& y,
                                     intercept_cov_updated &&
                                     hdfe::detail::ieee_all_finite(results_.covariance);
         if (full_psd_ready) {
-            Eigen::MatrixXd cov_full = results_.covariance;
+            // On the retained columns only, as in fit().
+            std::vector<int> retained = kept_slope_cols;
+            retained.push_back(cov_cols - 1);
+            const int kept_slopes = static_cast<int>(kept_slope_cols.size());
+            const Eigen::MatrixXd retained_cov = results_.covariance(retained, retained);
+            const Eigen::VectorXd retained_scale = psd_scale(retained);
+            Eigen::MatrixXd cov_full = retained_cov;
             Eigen::MatrixXd cov_block =
-                cov_full.topLeftCorner(slope_cols, slope_cols);
-            const bool full_fixed = fix_psd_scaled(cov_full, psd_scale);
-            const bool slopes_fixed = slope_cols > 0 &&
-                fix_psd_scaled(cov_block, psd_scale.head(slope_cols));
+                cov_full.topLeftCorner(kept_slopes, kept_slopes);
+            const bool full_fixed = fix_psd_scaled(cov_full, retained_scale);
+            const bool slopes_fixed = kept_slopes > 0 &&
+                fix_psd_scaled(cov_block, retained_scale.head(kept_slopes));
             if (full_fixed || slopes_fixed) {
-                cov_full.topLeftCorner(slope_cols, slope_cols) = cov_block;
+                cov_full.topLeftCorner(kept_slopes, kept_slopes) = cov_block;
+                if (constant_at_means < 0.0) {
+                    Eigen::VectorXd means(kept_slopes);
+                    for (int j = 0; j < kept_slopes; ++j) means[j] = weighted_mean(X_work.col(kept_slope_cols[j]), w_ptr);
+                    constant_at_means = constant_variance_at_means(retained_cov, means);
+                }
                 repair_intercept_covariance(cov_full,
-                    results_.covariance.topLeftCorner(slope_cols, slope_cols), psd_scale);
-                results_.covariance = cov_full;
-                results_.std_errors = cov_full.diagonal().cwiseMax(0.0).cwiseSqrt();
+                    retained_cov.topLeftCorner(kept_slopes, kept_slopes), retained_scale, constant_at_means);
+                results_.covariance(retained, retained) = cov_full;
+                results_.std_errors = results_.covariance.diagonal().cwiseMax(0.0).cwiseSqrt();
                 results_.vcv_psd_fixed = true;
             }
         } else if (slope_cols > 0) {
@@ -23180,4 +28713,20 @@ GroupIndividualFeEstimates HdfeRegressorV11::extract_group_individual_fes(
 }
 
 }  // namespace v11
+
+// The OLS consumer checks each member of its own team against the caller
+// recorded by the producer. Keep the FP comparison in one translation unit.
+namespace detail {
+bool extended_gram_worker_matches(const ExtendedGramTeam& team, int threads, int chunks) noexcept {
+#ifdef HDFE_FIT_STATS_BESIDE
+    return team.threads == threads && team.chunks == chunks &&
+           v11::current_fp_controls().matches_masked({team.x87, team.mxcsr});
+#else
+    (void)team;
+    (void)threads;
+    (void)chunks;
+    return false;
+#endif
+}
+}  // namespace detail
 }  // namespace hdfe

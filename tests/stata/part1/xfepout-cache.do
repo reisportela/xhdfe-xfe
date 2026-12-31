@@ -149,6 +149,16 @@ else {
     di as result "XFEPOUT_CACHE_COMPATIBILITY_PASS"
 }
 
+* w_ came from sweeps, because its call also wrote a mobility profile. f_ is the same call with only its own new cache.
+tempfile fresh
+quietly xfepout y x1 x2, absorb(fe1 fe2) generate(f_) sample(f_s) ///
+    tolerance(1e-12) maxiter(100000) numthreads(2) gpubackend(cpu) ///
+    abscachefile(`"`fresh'"') absorptioncachemode(write)
+assert e(converged) == 1
+foreach v in y x1 x2 {
+    assert abs(f_`v' - w_`v') <= 1e-8 | (missing(f_`v') & missing(w_`v'))
+}
+
 file open legacy_handle using `"`legacy'"', write text replace
 file write legacy_handle "xhdfe_absorption_cache_v2" _n "legacy"
 file close legacy_handle
@@ -157,7 +167,7 @@ quietly xfepout y x1 x2, absorb(fe1 fe2) generate(a_) sample(a_s) ///
     abscachefile(`"`legacy'"') absorptioncachemode(auto)
 assert e(converged) == 1
 foreach v in y x1 x2 {
-    assert a_`v' == w_`v'
+    assert a_`v' == f_`v'
 }
 
 file open corrupt_handle using `"`corrupt'"', write text replace
@@ -168,7 +178,7 @@ quietly xfepout y x1 x2, absorb(fe1 fe2) generate(c_) sample(c_s) ///
     absorptioncache(`"`corrupt'"') abscachemode(read)
 assert e(converged) == 1
 foreach v in y x1 x2 {
-    assert c_`v' == w_`v'
+    assert c_`v' == f_`v'
 }
 
 xfe_cache_file_receipt, file(`"`abs'"') ///

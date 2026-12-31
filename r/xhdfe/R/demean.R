@@ -62,6 +62,7 @@ xhdfe_demean <- function(fml, data = NULL, weights = NULL,
       threads != floor(threads)) {
     stop("threads must be one nonnegative integer", call. = FALSE)
   }
+  check_flags(list(drop_singletons = drop_singletons, symmetric_sweep = symmetric_sweep))
   env <- environment(fml)
   if (is.null(env)) env <- parent.frame()
   spec <- split_xhdfe_formula(fml)
@@ -82,19 +83,24 @@ xhdfe_demean <- function(fml, data = NULL, weights = NULL,
   int_col <- match("(Intercept)", colnames(X))
   if (!is.na(int_col)) X <- X[, -int_col, drop = FALSE]
 
+  require_numeric(lhs_vars, "response")
   y <- as.numeric(lhs_vars)
   n_input <- length(y)
 
   fe_raw <- list(); slope_meta <- list(); fe_labels <- character(0)
   for (term in split_plus_terms(spec$fe)) {
     parsed <- parse_fe_term(term)
-    ids <- eval_fe_expr(parsed$fe_expr, data, env)
+    ids <- eval_fe_expr(parsed$fe_expr, data, env, estimation = TRUE)
+    if (length(ids) != n_input) stop("fixed effect has wrong length", call. = FALSE)
     if (length(parsed$slopes) == 0L) {
       fe_raw[[length(fe_raw) + 1L]] <- ids
       fe_labels <- c(fe_labels, parsed$label)
     } else {
       for (j in seq_along(parsed$slopes)) {
         values <- eval(parsed$slopes[[j]], data, env)
+        if (!is.numeric(values) || length(values) != n_input) {
+          stop("slope value must be numeric and have length n", call. = FALSE)
+        }
         fe_raw[[length(fe_raw) + 1L]] <- ids
         slope_meta[[length(slope_meta) + 1L]] <-
           list(fe_index = length(fe_raw),
@@ -118,7 +124,6 @@ xhdfe_demean <- function(fml, data = NULL, weights = NULL,
       stop("`weights` must be a numeric vector with one entry per observation",
            call. = FALSE)
     }
-    weights <- as.numeric(weights)
   }
 
   ok <- !is.na(y) & stats::complete.cases(X)
@@ -127,13 +132,13 @@ xhdfe_demean <- function(fml, data = NULL, weights = NULL,
   if (!is.null(weights)) ok <- ok & !is.na(weights)
   rows_used <- which(ok)
 
-  fes_use <- lapply(fe_raw, function(v) to_ids(v[rows_used], "fixed effect"))
+  fes_use <- lapply(fe_raw, sample_ids, rows = rows_used, label = "fixed effect")
   slopes_use <- lapply(slope_meta, function(s) {
     list(fe_index = s$fe_index - 1L, values = s$values[rows_used],
          include_intercept = s$include_intercept)
   })
 
-  opts <- list(tol = tol, max_iter = as.integer(maxiter),
+  opts <- list(tol = tol, max_iter = integer_arg(maxiter, "maxiter", minimum = 0L),
                tolerance_mode = tolerance_mode,
                absorption_method = absorption_method,
                symmetric_sweep = isTRUE(symmetric_sweep),
@@ -145,7 +150,7 @@ xhdfe_demean <- function(fml, data = NULL, weights = NULL,
     .xhdfe_cpp_partial_out(y[rows_used], X[rows_used, , drop = FALSE],
                            fes_use,
                            if (is.null(weights)) NULL
-                           else as.numeric(weights)[rows_used],
+                           else numeric_weights(weights[rows_used]),
                            slopes_use, opts)
   })
 

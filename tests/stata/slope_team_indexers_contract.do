@@ -47,7 +47,9 @@ assert `"`r(fn)'"' == `"`adopath'/xfepout.plugin"'
 * runner gives each leg its settings in STI_SETTINGS (profile_cpu(on), and slope_team_indexers(off) in the off leg),
 * which reach every fit through this session list; the controls on stderr show the route.
 local leg_settings : environment STI_SETTINGS
-global XHDFE_OPTSETTINGS `"`leg_settings'"'
+* The settings that turn off the changes after 2.43.0, in a package that has them (24dec2026: later_switches.sh).
+local later_settings : environment XH_LATER_SETTINGS
+global XHDFE_OPTSETTINGS `"`leg_settings' `later_settings'"'
 display as text `"slope_team_indexers_contract settings: $XHDFE_OPTSETTINGS"'
 
 capture program drop sti_data

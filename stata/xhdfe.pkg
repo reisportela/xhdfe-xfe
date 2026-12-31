@@ -1,5 +1,6 @@
-v 2.43.0
+v 2.47.0
 d xhdfe: High-dimensional fixed effects regression via a C++ plugin
+d Version 2.47.0, 31dec2026
 d
 d Installs xhdfe and its companion commands (xfepout, xhdfeakm, xhdfeconnected,
 d xhdfegelbach, xhdfegpu, xhdfeupload) with native plugin binaries.

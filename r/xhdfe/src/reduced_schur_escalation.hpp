@@ -73,6 +73,19 @@ struct Constants {
     unsigned long long price_assembly = 0;
     unsigned long long price_order = 0;
     unsigned long long price_symbolic = 0;
+    // The dense nodes of the ordering factored by blocks (reduced_schur_border.hpp) when at least border_min_tail
+    // nodes come before them; false: by Eigen's steps, as before 24dec2026. The CPU tier sets this and short_columns
+    // from XHDFE_REDUCED_PCG_JOINT_BLOCKS; the CUDA controller, where they were not tested, turns both off.
+    bool dense_border = true;
+    int border_min_tail = 1024;
+    // The columns of the short effects assembled by blocks (reduced_schur_short.hpp) from short_min_cells cells on, when
+    // one long effect remains; false: by the general passes, as before 24dec2026.
+    bool short_columns = true;
+    long long short_min_cells = 1LL << 18;
+    // Once its construction is admitted, with a step at least, the factor may take the declared steps: stopped by the
+    // budget one step before the end, the attempt lost the factor and started again without it (24dec2026, one
+    // regressor). The CPU tier sets this from XHDFE_REDUCED_PCG_NARROW.
+    bool declared_steps = false;
 };
 
 // P1: the product's prices, set from the 2.40.0 census of the joint factor
@@ -175,7 +188,7 @@ struct StepRecord {
 // (0 in series): the heaviest unit bounds the pass's speed-up, since a unit is never divided. threads_used comes from
 // the hooks' observer, never from these. The team's areas replace the step's serial transient and come out of what
 // the budget left after the step's admission, so peak_admitted() does not count them (as the G1's). The probe also
-// reports the seconds of its three phases: the reservation of its outputs (zero filled, in series), the segment loop
+// reports the seconds of its three phases: output reservation (only the pointers zeroed), the segment loop
 // (on the team: the region, the pointers and the moves) and the transpose (on the team since package E, in series when
 // it declines; its own report, TransposeReport, lives in the attempt's report, never in this one).
 struct TeamReport {
@@ -199,6 +212,20 @@ struct TeamReport {
 // FactorEscalation).
 class Factor;
 
+#if RPCG_BAND_ASSEMBLY
+struct BandReport {
+    const char* reason = "scope";
+    int q = 0;
+    int step = 0;
+    bool cycle = false;
+    bool assembled = false;
+    bool structural_order = false;
+    int values_team = 0;
+    int values_workers = 0;
+    double detection_seconds = 0.0;
+};
+#endif
+
 class FactorEscalation final : public Escalation {
 public:
     explicit FactorEscalation(const Constants& constants = Constants());
@@ -211,6 +238,9 @@ public:
     void apply(const double* r, double* z, int W, const bool* lanes,
                const EscalationOperator& op) noexcept override;
     double delta() const noexcept override { return constants_.delta; }
+    std::size_t room() const noexcept override {
+        return status_ == Status::Built && available_ > peak_admitted_ ? available_ - peak_admitted_ : 0;
+    }
     int ceiling() const noexcept override { return status_ == Status::Built ? ceiling_ : 0; }
     bool debit_step() noexcept override;
     // Frees the factor and its workspace (the adapter calls it once the recurrence is done);
@@ -219,7 +249,7 @@ public:
 
     Status status() const noexcept { return status_; }
     EscalationStep step() const noexcept { return step_; }       // where it stopped (None when built)
-    const char* reason() const noexcept { return reason_; }      // memory | work | price | route | limit | numeric | pivot | counts | forced | exception | none
+    const char* reason() const noexcept { return reason_; }      // memory | work | order_work | price | route | limit | numeric | pivot | counts | forced | exception | none
     int steps_debited() const noexcept { return debits_; }
     const Sizes& sizes() const noexcept { return sizes_; }
     const Units& units() const noexcept { return units_; }
@@ -240,14 +270,19 @@ public:
         team_threads_ = threads > 1 ? threads : 1;
         team_hooks_ = hooks;
     }
+    // Only the ordinary CPU adapter enables the Order forecast. The CUDA
+    // controller also uses set_team, as do the stand-alone assembly tests.
+    void enable_cpu_order_forecast() noexcept { cpu_order_forecast_ = true; }
+    bool values_numeric_skipped() const noexcept { return values_numeric_skipped_; }
     // The values pass of the build (trace, level 2): the team its region formed (1 in series, 0 not run), the
-    // workers that computed at least one live column (1 in series), the workers' areas the memory room admitted
+    // workers that took at least one live column (1 in series), the workers' areas the memory room admitted
     // and reserved (0 in series), the parts handed out, each with a live column (0 in series), the bytes the
     // team's areas took and the room they were drawn from. threads_used comes from the hooks' observer, never
     // from these. The team's areas replace the step's serial transient and come out of what the budget left after
     // the step's admission, so peak_admitted() (admitted_bytes, as in the serial build) does not count them; on
     // the team the pass's own peak is available_bytes() - values_room() + values_bytes(), never above
-    // available_bytes(); in series it is the step's admitted bytes.
+    // available_bytes(); in series it is the step's admitted bytes. When the numerical kernel was skipped,
+    // the team and worker counts describe the actual preparation of their workspaces.
     int values_team() const noexcept { return values_team_; }
     int values_workers() const noexcept { return values_workers_; }
     int values_areas() const noexcept { return values_areas_; }
@@ -257,6 +292,14 @@ public:
     // G2: the probe's and the pattern's passes of the build on the same team (TeamReport; team 0: not run).
     const TeamReport& probe_report() const noexcept { return probe_report_; }
     const TeamReport& pattern_report() const noexcept { return pattern_report_; }
+#if RPCG_BAND_ASSEMBLY
+    void allow_band(bool value) noexcept { allow_band_ = value; }
+    const BandReport& band_report() const noexcept { return band_report_; }
+#endif
+#if RPCG_GROUNDED_BAND
+    int ground_firms() const noexcept { return ground_firms_; }
+    unsigned long long ground_units() const noexcept { return ground_units_; }
+#endif
 
     // Tests: called at the start of every step, once it is admitted, with the bytes admitted.
     void set_step_observer(void (*observer)(void*, EscalationStep, std::size_t), void* context) noexcept {
@@ -269,6 +312,10 @@ public:
     const Factor* factor() const noexcept { return factor_.get(); }
 
 private:
+#if RPCG_DIRECT_BAND
+    FactorEscalation& operator=(FactorEscalation&&) noexcept = default;
+    bool build_impl(const internal::Geometry& g, const EscalationRequest& request) noexcept;
+#endif
     Constants constants_;
     Status status_ = Status::None;
     EscalationStep step_ = EscalationStep::None;
@@ -282,6 +329,9 @@ private:
     int reuses_ = 0;
     int reuse_refusals_ = 0;
     bool guard_ = true;
+    // Use the existing padding before paid_passes_: sizeof(*this) enters the memory budget.
+    bool cpu_order_forecast_ = false;
+    bool values_numeric_skipped_ = false;
     long long paid_passes_ = 0;
     int ceiling_ = 0;      // step 3b: restarted steps the route admitted
     int debits_ = 0;       // and debited
@@ -296,6 +346,14 @@ private:
     std::size_t values_room_ = 0;
     TeamReport probe_report_;
     TeamReport pattern_report_;
+#if RPCG_BAND_ASSEMBLY
+    bool allow_band_ = false;
+    BandReport band_report_;
+#endif
+#if RPCG_GROUNDED_BAND
+    int ground_firms_ = 0;
+    unsigned long long ground_units_ = 0;
+#endif
     void (*step_observer_)(void*, EscalationStep, std::size_t) = nullptr;
     void* step_context_ = nullptr;
     bool keep_assembly_ = false;
@@ -317,8 +375,12 @@ struct Assembly {
     std::vector<int> reduced_of_live;
     std::vector<double> rho;
     Sizes sizes;
+    bool short_columns = false;  // assembled by blocks (reduced_schur_short.hpp)
 };
-Assembly assemble(const internal::Geometry& g, double delta);
+// With `constants`, by the passes of the build on a team of `threads` workers, whatever their room; without, by the
+// general passes in series.
+Assembly assemble(const internal::Geometry& g, double delta, const Constants* constants = nullptr, int threads = 1,
+                  const Hooks& hooks = Hooks());
 
 // G2: the probe and the pattern passes of the build on a team of `threads` workers reporting to `hooks` (1: in
 // series), each with its own room in bytes for the team's areas, with no admission; every output of the two passes
@@ -376,7 +438,8 @@ struct FactorResult {
     const char* why = "none";
     Sizes sizes;
 };
-FactorResult factor_matrix(const UpperCsc& a, const std::vector<int>* live_of_new, std::unique_ptr<Factor>& factor);
+FactorResult factor_matrix(const UpperCsc& a, const std::vector<int>* live_of_new, std::unique_ptr<Factor>& factor,
+                           const Constants& constants = Constants(), int threads = 1, const Hooks& hooks = Hooks());
 
 class Factor {
 public:

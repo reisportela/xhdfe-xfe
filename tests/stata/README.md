@@ -120,9 +120,44 @@ not part of the CPU/default runner.
 runs it for each thread request with `XHDFE_PARALLEL_READ=0` (the fit's own
 workers) and again with the parallel read left to the host.
 
+## A3 compatibility with reghdfe
+
+The five `paridade_a3_*.do` contracts each take the package directory and the
+requested thread count. The runner uses four CPU threads in separate scratch
+directories. Run each do-file in a fresh directory, for example with
+`stata-mp -b do /path/to/xhdfe/tests/stata/paridade_a3_savefe.do /path/to/xhdfe/stata 24`.
+
+- `paridade_a3_sintaxe.do` checks the option forms, refusals, precision of
+  tolerance expressions and Stata's coefficient tables on fitting and replay.
+- `paridade_a3_decisoes.do` checks confidence levels, surviving observations,
+  mobility groups, version numbers and saturated fits. The two resident routes
+  require `XHDFE_TEST_A3_RESIDENT=1` and an eligible CUDA installation.
+- `paridade_a3_opcoes.do` checks quoted arguments, aliases, cache paths and
+  the long command line. It keeps the files written by the test for inspection.
+- `paridade_a3_savefe.do` checks collisions, names, stale automatic effects,
+  copied and renamed variables, legacy outputs and protection of model inputs.
+- `paridade_a3_custodia.do` checks early display refusals, cleanup after a
+  simulated Break, the removal of obsolete effects by their marks, never by
+  their values, and the identifier shared by a fit and its saved residuals.
+
+## Optional reghdfe conventions
+
+`reghdfe_compat_contract.do` takes the package directory, the thread count
+and an optional step. Omit the step to run every implemented check. The runner
+uses four CPU threads. For E1 alone, run the following in a fresh directory.
+
+```sh
+stata-mp -b do /path/to/xhdfe/tests/stata/reghdfe_compat_contract.do /path/to/xhdfe/stata 24 E1
+```
+
+E1 checks the exact switch, stored names and counts, replay, first-stage
+refits, predictions and the routing of resident requests. It compares each
+fit with the conventional call on the same synthetic data. The final marker
+is `REGHDFE_COMPAT_CONTRACT_PASS`.
+
 ## Version and categorical-interaction contracts
 
-Three standalone contracts run inside `run_stata_tests.sh` and can be run alone
+Five standalone contracts run inside `run_stata_tests.sh` and can be run alone
 in a scratch directory, each with an explicit `cpu` or `cuda` argument and a
 `..._PASS <backend>` marker:
 
@@ -139,6 +174,18 @@ terms with three or more categorical components against the manually grouped
 identifier (bit identity of samples, DoF and `e(b)`/`e(V)`) and against `reghdfe`,
 and check the negative controls (`##` with more than two components in cluster
 options, continuous components in interaction terms).
+
+`absorb_terms_contract.do cpu` covers the other terms of `absorb()`: slopes of
+interactions (`a#b##c.x`), slopes on levels of a factor (`i.id##1.g`), variable
+lists and names of saved effects. Each is held to the same model written by hand
+(b, V, degrees of freedom), and to `regress` and `reghdfe` where they take it. The
+do-file also holds the corrections of 24 December 2026 against `reghdfe`: the
+constant with saved effects, the degrees of freedom of `g##c.(z w)`, repeated
+names in `e(b)`, omissions under a loose `tolerance()`, and `e(cmdline)`.
+
+`xfepout_weights_contract.do cpu` partials out two effects with one weight up to
+2^30 times the others and holds every row to the residual of `regress` with
+indicators.
 
 ## String-identifier encoding contract
 
@@ -324,13 +371,22 @@ new scratch folder under `<output>/contracts/`, with its output in
 `contracts/<name>.out`; the contract's exit code and closing marker decide.
 Each can also be run alone (see its header for the arguments).
 
+- `cuda_warmup` (CUDA only, no reference package): the start of CUDA beside
+  the read of the data in the first CUDA fit of a session changes no result,
+  code or message, and only an ordinary fit whose data a team reads makes it.
 - Without a reference package: `optional_write_failure`, `runs_trace_geometry`,
   `empty_sample_team` (its CUDA cases with `XHDFE_TEST_CUDA=1`),
   `xfepout_profile_method`, `cuda_weighted_cpu_route` (CUDA only; its
   `reghdfe` leg with `XHDFE_TEST_REGHDFE_ADOPATH`), `reduced_pcg` (its CUDA fit
   with `XHDFE_TEST_CUDA=1`), `reduced_pcg_session_switch`,
-  `reduced_pcg_fine_request` (its CUDA session with `XHDFE_TEST_CUDA=1`) and
-  `reduced_cuda_request` (CUDA only).
+  `reduced_pcg_fine_request` (its CUDA session with `XHDFE_TEST_CUDA=1`),
+  `reduced_cuda_request` (CUDA only) and `cuda_automatic` (CUDA only, with a
+  plugin that has the device controller): what a CUDA fit chooses with no
+  setting in the reduced-system tier, that a request prevails, and that a fit
+  out of the scope of a choice is, bit for bit, the one with it switched off.
+  Its leg `host` does the same for the passes that the CPU makes in a CUDA fit.
+  Its leg `breakdown` needs a third argument, a package whose plugin was built
+  with `-DXHDFE_TEST_ZERO_CURVATURE_AT=4`; the runner does not give it.
 - Against the package of `XHDFE_TEST_REFERENCE_ADOPATH`: `xfepout_environment`
   (a reference from before package H's `compatibility()` of `xfepout`; it
   skips otherwise), `mlsmr_batch_controls`, `sparse_rank` (its CUDA fit with
@@ -346,19 +402,98 @@ Each can also be run alone (see its header for the arguments).
   absent from the reference and left out of the output comparison, as its
   summary line says).
 
+The nine of them that compare values run both packages with the changes after
+2.43.0 off (`later_switches.sh`), accept the rounding of another build and leave
+out the results that the reference does not post (`later_compare.py`,
+`later_additions.do`), all of which they list. Two changes of 27dec2026 are
+declared by name: a missing `e(F)` in a fit where the reference posts none
+(`later_additions.do`), and in the displays that `esample_marker` and
+`wide_id_read` compare, the reference's header `Absorbing <n> HDFE group(s)`,
+now `group` or `groups` (`later_header`). `esample_marker`, `wide_id_read`
+and `slope_team_indexers` need a reference that reads in parallel, so against
+2.43.0 they pass whole on Linux and not on a Mac.
+
 The `standalone:*` blocks run do-files that stand alone (each from a new folder
 under `<output>/standalone/`, its closing marker required at the start of a line
 and no `r()` error): `runtime_options_parser.do`,
+`route_settings_contract.do` (each setting of the 2.44.0 routes acts in Stata),
+`reghdfe_syntax_parity_contract.do` (the syntax shared with `reghdfe`),
+`large_mean_psd_contract.do` (regressors with a large mean and literal constants without
+absorbed effects, and the constant with several ways of clustering),
+`joint_effect_slope_contract.do` (an effect and the slopes on the same identifiers in
+separate terms, as in `absorb(firm firm#c.year)`, and terms with many slopes),
+`lagged_factor_contract.do` (lagged and leading factors against `regress`),
+`vanished_level_contract.do` (factor levels that leave with the singletons),
+`tolerance_message_contract.do` (the message for an incomplete `tolerance()`),
+`hand_omitted_term_contract.do` (a term written as omitted, `o.x`, before `x`, or twice, `x x`),
+`estat_cluster_interaction_contract.do` (`estat summarize` after `vce(cluster a#b)`),
+`xfepout_groupvar_contract.do` (the numbers of the components, those of `xhdfe`),
+`akm_control_levels_contract.do` (factor levels found only outside the leave-out set),
+`partial_slope_regressor_contract.do` (a regressor that is also an absorbed slope gives the fit of its copy;
+its comparison with `reghdfe` takes the folder in `XHDFE_TEST_REGHDFE_ADOPATH`, or else the `reghdfe` in the
+ado-path, and is left out, with a line in the log, when there is none),
+`slope_without_effect_contract.do` (slopes absorbed without the effect of their identifier, on a variable of large
+mean: a regressor that is its lag, and the same slopes beside another effect, with `savefe` too),
+`group_sum_constant_contract.do` (the R-squared of `aggregation(sum)` when the regressors contain the constant),
+`group_sum_no_regressors_contract.do` (`aggregation(sum)` without regressors),
+`joint_recovery_contract.do` (saved effects of several slopes, `maxiter()`, and `r(498)` for numerical refusals),
 `xhdfegelbach_remediation_20260725.do`, `issue18_large_controls.do`,
-`xfepout_option_spelling_contract.do`, `akm_bounded_nonconvergence_notes_smoke.do`,
-`akm_small_sample_contract.do`, `gelbach_bootstrap_sample_contract.do`,
-`gelbach_exact_labels_contract.do`, `../stata_factor_custody_contract.do` and
-`../stata_negative_iweight_contract.do`, and with `XHDFE_TEST_CUDA=1`
+`xfepout_option_spelling_contract.do`, `xfepout_syntax_contract.do` (`if e(sample)`
+and values in quotes), `akm_bounded_nonconvergence_notes_smoke.do`,
+`akm_small_sample_contract.do`, `akm_simulation_contract.do` (direct plugin calls
+for identifiers, simulation counts and missing SEs), `gelbach_bootstrap_sample_contract.do`,
+`gelbach_exact_labels_contract.do`, `../stata_factor_custody_contract.do`,
+`../stata_negative_iweight_contract.do`, `comparable_full_scope_contract.do` and,
+from `../analytic_precision/`, `stata_fvrevar_cleanup_contract.do`,
+`stata_group_fweight_contract.do`, `stata_slope_only_cluster_df_contract.do` and,
+with `XHDFE_TEST_REGHDFE_ADOPATH`, `stata_slope_main_effect_omission_contract.do`
+and `stata_signed_categorical_ids_contract.do` (one block per reader). With
+`XHDFE_TEST_CUDA=1` they also run the three contracts above that take `cuda`,
 `xhdfegelbach_absorbed_target_cpu_gpu_smoke.do`, `savefe-cuda.do` and
 `xfepout-cache-cuda.do`. The `python:*` blocks run the Python drivers of Stata
 tests (`../test_failure_cleanup_stata.py`, `../test_tilde_path_options_stata.py`,
 and `../auto_team_coordination_check.py --surface stata`) on the source tree
 whose `stata/` folder is the package; a driver whose tests all skip is a SKIP.
+
+`standalone:shared_slope_savefe:cpu` runs `shared_slope_savefe_contract.do` with
+the package directory and `cpu`. Both shared-slope blocks require
+`XHDFE_TEST_REGHDFE_ADOPATH` to point to a directory with `reghdfe.ado` and
+`ftools.ado`. The CPU block checks 36 original cases, two mappings of saved
+columns, the D02 reconstruction at mean 100000 with `fetolerance(1e-12)`,
+the e35b case with tighter recovery than absorption,
+and 48 further pairs of fits with and without `savefe`. The pairs cover the
+six e25 and three e27 designs at means 0 and 2020, plus six e26 designs,
+each at the default and tight tolerances. The pairs check the saved effects
+by direct reconstruction and compare residuals bit for bit. D02 and the
+e25 and e27 pairs also check residuals against an explicit `regress` fit.
+
+With `XHDFE_TEST_CUDA=1`, `standalone:shared_slope_savefe:cuda` checks actual
+device use in four original unweighted cases at mean 40 and 12 pairs at
+the default tolerances. These are nine e25 and e27 pairs at mean 0 and the
+three e26 pairs for cases 1, 2 and 6 (`id f`, `id f h` and `h g##c.a`).
+The CUDA pairs allow a difference between separate fits of up to `1e-8`
+relative to `max(1,abs(plain))`. In both blocks, `predict, residuals`
+must match the stored residuals of the same fit bit for bit in every pair.
+
+CUDA absorption can fail to converge at large slope means. The 36 pairs
+reserved for diagnosis cover all 24 pairs at tight tolerances and the
+12 default pairs for e25 and e27 at mean 2020 and e26 cases 3, 4 and 5 (`g##c.(a b)`, `g##c.(a b) h`
+and `id g#c.a`). Run them separately in a scratch directory with a CUDA build.
+
+```bash
+stata-mp -q -b do /path/to/xhdfe/tests/stata/shared_slope_savefe_contract.do /path/to/xhdfe/stata cuda diagnostic
+```
+
+The diagnostic reports individual errors and the number of failures in
+`SHARED_C2_DIAGNOSTIC_END`. Only the two suite blocks emit the
+`SHARED_SLOPE_SAVEFE_CONTRACT_PASS` marker with their backend.
+
+The 13 companion tests named `*_paridade_contract.do` check AKM, graph
+connectivity, the Gelbach commands, prediction, first-stage results, plugin
+paths, output handling, and the GPU option and receipt contracts. Eleven run
+with `F_THREADS` set to 4 and 24. The upload check runs once and the simulated
+installer receipts run once on Linux. Each successful block must print its
+own `_PARIDADE_PASS` marker. The receipt tests do not install software.
 
 These contracts select the engine's settings through `optsettings()` or the
 session list, never through the process environment (package T, 16dec2026);
@@ -366,7 +501,8 @@ session list, never through the process environment (package T, 16dec2026);
 `compatibility(environment)` where a contract needs a setting it has no option
 for (`cluster_shared_passes`), and the legs about that mode
 (`xfepout_environment`, the `env` leg of `cuda_weighted_cpu_route`, `envon` and
-`envoff` of `reduced_cuda_request`, `envoff` of `reduced_pcg_session_switch`,
+`envoff` of `reduced_cuda_request`, `environment` of `cuda_automatic`,
+`envoff` of `reduced_pcg_session_switch`,
 `precfine_env` and `prectouch_env` of `reduced_pcg_fine_request`) use it on
 purpose. The test hooks `XHDFE_TEST_*` stay in the environment (the plugin reads
 them directly). `XHDFE_AUTO_ROUTING_RETRY_DIAG`, outside the settings catalogue,

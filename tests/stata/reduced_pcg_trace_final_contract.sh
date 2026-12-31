@@ -40,6 +40,7 @@ OUT=${3:?new scratch directory}
 STATA=${STATA:-stata-mp}
 PYTHON=${PYTHON:-python3}
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/later_switches.sh"
 if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
 mkdir -p "$OUT" && cp "$HERE/reduced_pcg_trace_final_contract.do" "$OUT/" && cd "$OUT" || exit 2
 clean=(env -u XHDFE_REDUCED_PCG -u XHDFE_REDUCED_PCG_TRACE -u XHDFE_SAVEFE_ACCURATE_PROJECTION -u XHDFE_USE_KRYLOV
@@ -65,7 +66,8 @@ for arm in new frozen; do
       declined_*) extra=(XHDFE_TEST_REDUCED_PCG_DECLINE=iterate) ;;
     esac
     mkdir -p "stata_tmp_${leg}"
-    "${clean[@]}" "STATATMP=$OUT/stata_tmp_${leg}" "XHDFE_STATA_ADOPATH=$pkg" "RPCGF_SETTINGS=$settings" "${extra[@]}" \
+    "${clean[@]}" "STATATMP=$OUT/stata_tmp_${leg}" "XHDFE_STATA_ADOPATH=$pkg" "RPCGF_SETTINGS=$settings" \
+      "XH_LATER_SETTINGS=$(later_off "$pkg")" "${extra[@]}" \
       "$STATA" -q -b do reduced_pcg_trace_final_contract.do "$mode" "$leg" 2> "trace_${leg}.txt"
     mv reduced_pcg_trace_final_contract.log "log_${leg}.log"
     if grep -q "^RPCGF_PASS $mode" "log_${leg}.log" && ! grep -q "^r([0-9]*);" "log_${leg}.log"; then
@@ -105,7 +107,9 @@ def trace(leg):
 
 
 def tier(lines):
-    masked = [SECONDS.sub("seconds=*", l) for l in lines if l.startswith("xhdfe reduced_pcg ")]
+    # 24dec2026: since 2.44 a fit whose colouring is not tried says so in one line, event=ssor action=bypass.
+    masked = [SECONDS.sub("seconds=*", l) for l in lines if l.startswith("xhdfe reduced_pcg ")
+              and not l.startswith("xhdfe reduced_pcg event=ssor action=bypass ")]
     return [STEPS.sub(lambda m: "steps=" + re.sub(r":[^,]+", ":*", m.group(1)), l) for l in masked]
 
 

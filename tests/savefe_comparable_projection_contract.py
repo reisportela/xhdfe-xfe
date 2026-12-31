@@ -53,6 +53,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
+
 SCENARIOS = {
     # name: (design, columns, weights, covariance, threads, side of the floor of the mode)
     "pathlike_unadjusted": ("pathlike", 1, None, "unadjusted", 4, "above"),
@@ -190,7 +193,10 @@ def run_arm(module, names, switches):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("XHDFE_") and k not in ("LD_LIBRARY_PATH",)}
     env.update(XHDFE_GPU_BACKEND="cpu", XHDFE_MOBILITY_MODE="off", XHDFE_ABSORPTION_CACHE_MODE="off",
-               XHDFE_FE_STRUCTURE_MODE="off", XHDFE_AUTO_TEAM_COORDINATION="0")
+               XHDFE_FE_STRUCTURE_MODE="off", XHDFE_AUTO_TEAM_COORDINATION="0",
+               # Off among them: the reduced tier before any sweep. This test is about the projection that follows
+               # a whole sweep.
+               **LATER)
     env.update(switches)
     done = subprocess.run([sys.executable, "-I", __file__, "--child", str(module), "--only", ",".join(names)],
                           env=env, capture_output=True, text=True)

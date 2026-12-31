@@ -1,5 +1,6 @@
 #pragma once
 #include "fe_absorption.hpp"
+#include <functional>
 #include <optional>
 #include <stdexcept>
 
@@ -73,5 +74,6 @@ struct SlopeAutoAttempt {
     std::optional<AbsorptionResult> *network = nullptr;
     const char *reason = "not_triggered";
     int spent = 0;
+    std::function<bool()> nearly_constant_slope;  // the four-effect form only: true declines the attempt
 };
 } // namespace hdfe::detail

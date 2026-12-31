@@ -347,6 +347,7 @@ void certify_cuda_absorption_result(
     ScopedAuditEnvironment audit_environment;
     result.abs_residual = 0.0;
     result.abs_residual_rel = 0.0;
+    result.cuda_level_rel = 0.0;
     result.precision_certified = result.converged;
     result.n1_fe = n1_capture_active ? std::make_shared<N1FeEvidence>() : nullptr;
 
@@ -438,7 +439,10 @@ void certify_cuda_absorption_result(
     // Package B, stage 2a': the raw values, before the normalisation below, for the
     // recertification after the strict continuation (AbsorptionResult).
     result.raw_original_norm_sq = original_norm_sq;
+    result.raw_original_columns = nullptr;
     long double operator_norm_sq = 0.0L;
+    const bool by_rows = fe_views[0].row_factors != nullptr;
+    std::vector<long double> level_sq(by_rows ? static_cast<std::size_t>(rhs_count) : 0, 0.0L);
 
     using CertificateMatrix =
         Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
@@ -728,6 +732,13 @@ void certify_cuda_absorption_result(
                     static_cast<long double>(residual_sq);
             }
         }
+        for (int rhs = 0; by_rows && rhs < rhs_count; ++rhs) {
+            level_sq[static_cast<std::size_t>(rhs)] += static_cast<long double>(deterministic_chunked_sum<int>(
+                input.num_groups, threads, [&](int group) {
+                    const double value = sums(group, rhs) * input.row_factors[group];
+                    return value * value;
+                }, options.parallel_observer));
+        }
         if (result.n1_fe)
             result.n1_fe->add_block(std::move(sums), rhs_count, moment_count,
                                     n1_extras, chunk_count);
@@ -812,6 +823,19 @@ void certify_cuda_absorption_result(
     }
     result.abs_residual = max_absolute;
     result.abs_residual_rel = max_relative;
+    // The same reading as weighted_level_rel in the certificate of the CPU. Without weights it is the
+    // certificate above, relative to rows_norm().
+    const bool read_levels = options.cuda_finish && slopes.empty() && !result.mlsmr_used;
+    for (int rhs = 0; read_levels && rhs < rhs_count; ++rhs) {
+        const double column = std::sqrt(static_cast<double>(original_norm_sq[static_cast<std::size_t>(rhs)]));
+        if (!(column > 0.0)) continue;
+        const double* left = rhs == 0 ? result.y_tilde.data() : result.X_tilde.col(rhs - 1).data();
+        const double reading = std::sqrt(static_cast<double>((by_rows ? level_sq : residual_norm_sq)[static_cast<std::size_t>(rhs)])) /
+            (std::sqrt(static_cast<double>(fe_views.size()) * n) *
+             rows_norm(column, std::sqrt(deterministic_sumsq_raw(left, n, threads, options.parallel_observer))));
+        result.cuda_level_rel = std::max(result.cuda_level_rel,
+            finite_double_bits(reading) ? reading : std::numeric_limits<double>::max());
+    }
 
     const double requested_tol =
         effective_absorption_tolerance(options);

@@ -41,6 +41,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
+
 
 def run_child(*args, **kwargs):
     """subprocess.run of one child fit; with XHDFE_TEST_LOCK naming a lock file (read by this parent only), the
@@ -65,6 +68,12 @@ MARK = "TRACE_FINAL_CONTRACT_FIT "
 # name: (fits [(design, saved effects, weights)], extra environment, kind of each fit, backend)
 # kinds: "published" (E1 publishes the projection), "untouched" (byte equality with frozen),
 # "refused" (no estimates; the frozen module's single line), "plain" (no saved effects: untouched).
+# FORMER_SCOPE: since 23dec2026 a weighted sweep can leave early for its MLSMR retry, as an unweighted one does.
+# b, V, residuals and saved effects keep their bits; the iterations drop (here from 114 to 49), and the frozen
+# module reports them all (tests/comparable_full_scope_contract.py covers the default scope).
+FORMER_SCOPE = {"XHDFE_COMPARABLE_FULL_SCOPE": "0"}
+# Every arm runs with the later changes off (later_switches.py): among other things, the reduced tier takes saved effects
+# and weights before any sweep, and the trace of the joint factor has one more line, event=joint_null.
 SCENARIOS = {
     "lowmob_savefe": ([("lowmob", True, None)], {}, ["published"], "cpu"),
     "lowmob_plain": ([("lowmob", False, None)], {}, ["plain"], "cpu"),
@@ -73,9 +82,9 @@ SCENARIOS = {
     # E1's projection runs without the joint factor (S1, 2.37.0) by design; its pair is the plain fit with S1 off.
     "lowmob_plain_nojoint": ([("lowmob", False, None)], {"XHDFE_REDUCED_PCG_JOINT": "0"}, ["plain"], "cpu"),
     "pathlike_plain_nojoint": ([("pathlike", False, None)], {"XHDFE_REDUCED_PCG_JOINT": "0"}, ["plain"], "cpu"),
-    "weighted_savefe": ([("lowmob", True, "aweights")], {}, ["untouched"], "cpu"),
-    "weighted_plain": ([("lowmob", False, "aweights")], {}, ["plain"], "cpu"),
-    "zero_weights_savefe": ([("lowmob", True, "zeros")], {}, ["untouched"], "cpu"),
+    "weighted_savefe": ([("lowmob", True, "aweights")], FORMER_SCOPE, ["untouched"], "cpu"),
+    "weighted_plain": ([("lowmob", False, "aweights")], FORMER_SCOPE, ["plain"], "cpu"),
+    "zero_weights_savefe": ([("lowmob", True, "zeros")], FORMER_SCOPE, ["untouched"], "cpu"),
     "below_floor_savefe": ([("w", True, None)], {}, ["untouched"], "cpu"),
     "below_floor_plain": ([("w", False, None)], {}, ["plain"], "cpu"),
     "e1_off_savefe": ([("lowmob", True, None)], {"XHDFE_SAVEFE_ACCURATE_PROJECTION": "0"}, ["untouched"], "cpu"),
@@ -84,7 +93,7 @@ SCENARIOS = {
     "krylov_plain": ([("lowmob", False, None)], {"XHDFE_USE_KRYLOV": "1"}, ["plain"], "cpu"),
     "recovery_refused": ([("lowmob_refused", True, None)], {}, ["refused"], "cpu"),
     "sequence": ([("lowmob", True, None), ("lowmob", False, None), ("pathlike", True, None),
-                  ("w", True, None), ("lowmob", True, "aweights"), ("lowmob", True, None)], {},
+                  ("w", True, None), ("lowmob", True, "aweights"), ("lowmob", True, None)], FORMER_SCOPE,
                  ["published", "plain", "published", "untouched", "untouched", "published"], "cpu"),
     "cuda_tier_savefe": ([("cuda_panel", True, None)], {}, ["cuda_published"], "cuda"),
     "cuda_tier_fatal": ([("cuda_panel", True, None)], {"XHDFE_TEST_REDUCED_PCG_CUDA_FATAL": "1"},
@@ -220,7 +229,7 @@ def run(script, module, scenario):
                XHDFE_AUTO_ROUTING_RETRY_DIAG="1", OMP_WAIT_POLICY="passive",
                # package D (24nov2026): the blocks of the frozen module, whatever the built-in value
                XHDFE_REDUCED_PCG_APPLY_FINE="1")
-    env.update(extra)
+    env.update({**LATER, **extra})
     done = run_child([sys.executable, "-B", "-I", str(script), "--child", str(module), "--scenario", scenario],
                           env=env, capture_output=True, text=True)
     results = [json.loads(l[7:]) for l in done.stdout.splitlines() if l.startswith("RESULT ")]

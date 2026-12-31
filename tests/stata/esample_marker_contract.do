@@ -330,6 +330,9 @@ program define em_d12
     drop em_k*
 end
 
+* The settings that turn off the changes after 2.43.0, in a package that has them (24dec2026: later_switches.sh).
+local later_settings : environment XH_LATER_SETTINGS
+global XHDFE_OPTSETTINGS `"`later_settings'"'
 if ("`adopath'" != "" & !inlist("`mode'", "compare", "d12compare")) {
     adopath ++ `"`adopath'"'
     quietly findfile xhdfe.ado
@@ -443,7 +446,7 @@ else if ("`mode'" == "write") {
     * the session list of optsettings(); a reference without optsettings() ignores it and reads the
     * XHDFE_* variables the runner gives it instead.
     local settings : env EM_SETTINGS
-    global XHDFE_OPTSETTINGS `"`settings'"'
+    global XHDFE_OPTSETTINGS `"`settings' `later_settings'"'
     display as text `"EM settings: `settings'"'
     postfile EMPOST str32 tag str12 kind str48 name int i int j double value str2045 text ///
         using "em.dta", replace
@@ -525,11 +528,51 @@ else if ("`mode'" == "d12") {
 }
 else if ("`mode'" == "compare") {
     use "../`other'/em.dta", clear
+    * Only the new fit must omit the vanished level. Check the reference's
+    * exact old layout before removing its zero column and moving _cons.
+    local check_fv = ("`leg'" == "fit_new" & "`other'" == "fit_old")
+    local old_names "x1 1b.cat3 2.cat3 3.cat3 4.cat3 8o.cat3 _cons"
+    local new_names "x1 1b.cat3 2.cat3 3.cat3 4.cat3 _cons"
+    local fv tag == "fv_gone_singletons"
+    local names (`fv' & ((kind == "colnames" & inlist(name, "b", "V")) | ///
+        (kind == "rownames" & inlist(name, "V", "omit_reason"))))
+    local indep (`fv' & kind == "macro" & name == "indepvars")
+    if (`check_fv') {
+        quietly count if `names' & text == "`old_names'"
+        if (r(N)) {
+            assert r(N) == 4
+            assert strtrim(text) == "x1 2.cat3 3.cat3 4.cat3 8.cat3" if `indep'
+            generate byte gone = `fv' & kind == "matrix" & ///
+                ((name == "b" & j == 6) | (name == "V" & (i == 6 | j == 6)) | ///
+                 (name == "omit_reason" & i == 6))
+            foreach mat in b V omit_reason {
+                quietly count if gone & name == "`mat'"
+                assert r(N) == cond("`mat'" == "V", 13, 1)
+            }
+            assert value == (name == "omit_reason") if gone
+            drop if gone
+            drop gone
+            replace i = 6 if `fv' & kind == "matrix" & inlist(name, "V", "omit_reason") & i == 7
+            replace j = 6 if `fv' & kind == "matrix" & inlist(name, "b", "V") & j == 7
+            replace text = "`new_names'" if `names' & text == "`old_names'"
+            replace text = "x1 2.cat3 3.cat3 4.cat3" if `indep'
+        }
+    }
     rename (value text) (value_b text_b)
     tempfile b
     quietly save `b'
     use "../`leg'/em.dta", clear
+    if (`check_fv') {
+        quietly count if `names' & text == "`new_names'"
+        assert r(N) == 4
+        assert text == "x1 2.cat3 3.cat3 4.cat3" if `indep'
+        assert !strpos(text, "8o.cat3") & !strpos(text, "8.cat3") if `fv'
+    }
     merge 1:1 tag kind name i j using `b'
+    * Check the actual bits before later_additions.do can allow build rounding.
+    if (`check_fv') assert string(value, "%21x") == string(value_b, "%21x") ///
+        if _merge == 3 & !(kind == "scalar" & strpos(name, "elapsed"))
+    run ../later_additions.do
     list tag kind name i j if _merge != 3, noobs abbreviate(24)
     assert _merge == 3
     generate byte same = (value == value_b | (missing(value) & missing(value_b))) & text == text_b

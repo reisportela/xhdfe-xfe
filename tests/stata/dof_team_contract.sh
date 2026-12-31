@@ -40,6 +40,7 @@ OUT=${3:?new scratch directory}
 SETTINGS=${4-1 2 8 16 24 48 auto}
 STATA=${STATA:-stata-mp}
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/later_switches.sh"
 IFS=$' \t\n' read -r -d '' -a settings <<< "$SETTINGS"
 if [ "${#settings[@]}" -eq 0 ]; then echo "refusing: no thread setting" >&2; exit 2; fi
 NEW=$(cd "$NEW" && pwd) || exit 2
@@ -72,17 +73,24 @@ every="reduced_pcg_apply_fine(1)"
 strip_d() {
   LC_ALL=C grep -v -E '^[^ ]+ (s:(reduced_pcg_fine_(used|parts|alloc_failed|retry|retry_factor|retry_parts|retry_iters)|reduced_pcg_hinted_applies|reduced_pcg_cache_hit|read_(parallel|fallback|pretouch))|m:(reduced_pcg_fine_(request|source)|read_(pretouch_source|parallel_reason)|version)) ' "$1"
 }
-same_dump() { [ -s "$1" ] && [ -s "$2" ] && cmp -s <(strip_d "$1") <(strip_d "$2"); }
+# 24dec2026 (later_switches.sh): the frozen package is an earlier release, and later_compare.py compares the dumps
+# (additions and rounding, listed).
+same_dump() {  # same_dump <new dump> <frozen dump> [<lines left out of both>]
+  [ -s "$1" ] && [ -s "$2" ] || return 1
+  local out=${3:-'^$'}
+  strip_d "$1" | LC_ALL=C grep -v -E "$out" > "$1.plain"
+  strip_d "$2" | LC_ALL=C grep -v -E "$out" > "$2.plain"
+  python3 -I -B "$HERE/later_compare.py" "$1.plain" "$2.plain"
+}
 # Package T (16dec2026): the verify leg against the frozen package with the same settings. The verifier builds the
 # index once more at every site it checks, which e(opt_diagnostics) counts among the attempts of the sparse_rank row
 # (row 50, column 4, of the 94 x 9 matrix of schema 3): every other line must be equal, and that cell at least the
 # frozen package's in every fit.
-attempts_cell=' M:opt_diagnostics\[50,4\] '
+attempts_cell='^[^ ]+ M:opt_diagnostics\[50,4\] '
 same_dump_but_attempts() {
   [ -s "$1" ] && [ -s "$2" ] || return 1
   grep -q ' M:opt_diagnostics 94x9$' "$1" && grep -q ' M:opt_diagnostics 94x9$' "$2" || return 1
-  cmp -s <(strip_d "$1" | LC_ALL=C grep -v "$attempts_cell") <(strip_d "$2" | LC_ALL=C grep -v "$attempts_cell") ||
-    return 1
+  same_dump "$1" "$2" "$attempts_cell" || return 1
   python3 -I -B - "$1" "$2" <<'PY'
 import re
 import sys
@@ -118,6 +126,7 @@ leg() {
   local name=$1 pkg=$2 dofile=$3 threads=$4 settings=$5; shift 5
   # the shell that records the leg's variables becomes stata-mp (exec), with that environment
   "${clean[@]}" "$@" A3_ADO="$pkg" A3_OUT="$OUT/dump_${name}.txt" A3_THREADS="$threads" A3_SETTINGS="$settings" \
+    XH_LATER_SETTINGS="$(later_off "$pkg")" \
     /bin/sh -c 'env | LC_ALL=C grep -E "^(XHDFE_|A3_|OMP_)" | LC_ALL=C sort > "$1"; shift; exec "$@"' sh \
     "env_${name}.txt" "$STATA" -q -b do "$dofile" 2> "stderr_${name}.txt"
   local log="${dofile%.do}.log"

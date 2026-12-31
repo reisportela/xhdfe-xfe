@@ -50,6 +50,8 @@ struct ReducedPcgFineDiagnostics {
     int retry_parts = 0;
     int retry_iterations = 0;
     bool cache_hit = false;
+    long long ssor_products = 0;  // confirmed products in this fit, never restored from cache
+    const char* ssor_status = "ineligible";  // static label, never serialised
 };
 
 // Package G (G4, 15dec2026): the optional files a fit, a grouped fit or a

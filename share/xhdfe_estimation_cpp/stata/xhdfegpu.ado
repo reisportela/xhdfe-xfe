@@ -1,8 +1,8 @@
-*! version 2.43.0  17dec2026
+*! version 2.47.0  31dec2026
 *! Build and install the CUDA plugins, or report the build metadata.
 program define xhdfegpu, rclass
     version 14.0
-    syntax [, STATUS CPUTARGET(string) ZIP(string) SOURCE(string) ARCH(integer 0) ///
+    syntax [, STATUS CPUTARGET(string) ZIP(string) SOURCE(string) ARCH(string asis) ///
               KEEP FORCE URL(string)]
 
     local cputarget = lower(strtrim(`"`cputarget'"'))
@@ -10,8 +10,20 @@ program define xhdfegpu, rclass
         di as err "cputarget() must be portable or native"
         exit 198
     }
+    // syntax treats empty parentheses like omission. Inspect only top-level
+    // options, without parsing the sample again or matching text inside quotes.
+    if (`"`arch'"' == "" & strpos(lower(`"`0'"'), "arch")) {
+        _parse comma model opts : 0
+        while (`"`opts'"' != "") {
+            gettoken opt opts : opts, parse(" ,") bind
+            if (regexm(lower(`"`opt'"'), "^arch(\(\))?$")) {
+                di as err "arch() requires a number"
+                exit 198
+            }
+        }
+    }
     if ("`status'" != "") {
-        if (`arch' != 0 | "`keep'`force'`cputarget'" != "" | ///
+        if (`"`arch'"' != "" | "`keep'`force'`cputarget'" != "" | ///
             `"`zip'`source'`url'"' != "") {
             di as err "status must be specified on its own"
             exit 198
@@ -32,10 +44,17 @@ program define xhdfegpu, rclass
         exit
     }
 
-    if (`arch' < 0 | (`arch' > 0 & `arch' < 75)) {
+    if (`"`arch'"' == "") local arch 0
+    capture confirm number `arch'
+    if (_rc) {
+        di as err "arch() must be an integer"
+        exit 198
+    }
+    if (missing(`arch') | `arch' != floor(`arch') | `arch' < 0 | (`arch' > 0 & `arch' < 75)) {
         di as err "arch() must be 75 or higher, or omitted for automatic detection"
         exit 198
     }
+    local arch = `arch'
     if ("`c(os)'" != "Unix") {
         di as err "xhdfegpu installs CUDA plugins on Linux only"
         exit 198
@@ -72,7 +91,7 @@ program define xhdfegpu, rclass
     if (c(MP)) local stata "`stata'-mp"
     else if (c(SE)) local stata "`stata'-se"
     local tmpdir "`c(tmpdir)'"
-    tempfile request receipt
+    tempfile request receipt completed
     tempname spec result
     foreach field in source zip url xado xplugin fado fplugin smoke stata tmpdir {
         if (strpos(`"``field''"', char(10)) | strpos(`"``field''"', char(13))) {
@@ -86,29 +105,71 @@ program define xhdfegpu, rclass
     }
     file close `spec'
 
-    * The shell receives only three filenames. The request fields are literal data.
-    foreach field in helper request receipt {
+    * The shell receives only filenames. The request fields are literal data.
+    foreach field in helper request receipt completed xplugin fplugin {
         local q_`field' = char(39) + subinstr(`"``field''"', char(39), ///
             char(39) + char(34) + char(39) + char(34) + char(39), .) + char(39)
     }
-    capture noisily shell bash `q_helper' `q_request' `q_receipt'
+    * On Unix, shell can return zero even when the helper fails. Only after a
+    * normal exit record the same canonical destinations that the helper uses.
+    local destinations `"`q_xplugin'"'
+    if (`"`fplugin'"' != "") local destinations `"`destinations' `q_fplugin'"'
+    capture noisily shell bash `q_helper' `q_request' `q_receipt' && ///
+        realpath -e -- `destinations' > `q_completed'
+    local shell_rc = _rc
     capture file open `result' using "`receipt'", read text
     if (_rc) {
         di as err "xhdfegpu: installer did not return a result"
+        if (`shell_rc') exit `shell_rc'
         exit 198
     }
     file read `result' code
-    if ("`code'" != "0") {
+    if (`"`code'"' != "0") {
         file close `result'
         di as err "xhdfegpu: installation did not complete"
-        if ("`code'" == "601") exit 601
-        if ("`code'" == "603") exit 603
+        if (`"`code'"' == "601") exit 601
+        if (`"`code'"' == "603") exit 603
         exit 198
     }
+    local complete = ("`r(status)'" == "unix")
     foreach field in target sm installed_xhdfe installed_xfepout backup workdir {
         file read `result' `field'
+        if ("`r(status)'" != "unix") local complete 0
     }
+    file read `result' extra
+    if (!r(eof)) local complete 0
     file close `result'
+    if (`shell_rc') exit `shell_rc'
+    capture file open `result' using "`completed'", read text
+    if (_rc) {
+        di as err "xhdfegpu: installer did not confirm normal completion"
+        exit 198
+    }
+    file read `result' expected_xhdfe
+    if ("`r(status)'" != "unix") local complete 0
+    local expected_xfepout
+    if (`"`fplugin'"' != "") {
+        file read `result' expected_xfepout
+        if ("`r(status)'" != "unix") local complete 0
+    }
+    file read `result' extra
+    if (!r(eof)) local complete 0
+    file close `result'
+
+    if (!inlist(`"`target'"', "portable", "native") | ///
+        ("`cputarget'" != "" & `"`target'"' != "`cputarget'")) local complete 0
+    if (!regexm(`"`sm'"', "^[1-9][0-9][0-9]?$") | real(`"`sm'"') < 75 | ///
+        (`arch' != 0 & real(`"`sm'"') != `arch')) local complete 0
+    if (`"`installed_xhdfe'"' != `"`expected_xhdfe'"' | ///
+        `"`installed_xfepout'"' != `"`expected_xfepout'"') local complete 0
+    if (`"`backup'"' != "" & (substr(`"`backup'"', 1, 1) != "/" | ///
+        !fileexists(`"`backup'"'))) local complete 0
+    if ("`keep'" != "" & (`"`workdir'"' == "" | !direxists(`"`workdir'"'))) local complete 0
+    if ("`keep'" == "" & `"`workdir'"' != "") local complete 0
+    if (!`complete') {
+        di as err "xhdfegpu: incomplete or inconsistent installer receipt"
+        exit 198
+    }
 
     di as txt "xhdfe.plugin (CPU `target', CUDA sm_`sm'): " as res `"`installed_xhdfe'"'
     if (`"`installed_xfepout'"' != "") {

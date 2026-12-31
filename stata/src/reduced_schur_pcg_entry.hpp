@@ -15,8 +15,25 @@
 #include "fe_absorption.hpp"
 #include "hdfe/hdfe_regressor.hpp"
 
+#ifdef XHDFE_TIER_FUSED_GRAM
+#include "tier_gram.hpp"
+#endif
+#ifdef XHDFE_TIER_RAW_STATS
+#include "tier_raw_stats.hpp"
+#endif
+
 namespace hdfe {
 namespace detail {
+#ifdef XHDFE_TIER_RAW_STATS
+void certify_tier_raw_stats(const Eigen::Ref<const Eigen::VectorXd>& y,
+                            const Eigen::Ref<const Eigen::MatrixXd>& X,
+                            const std::vector<Eigen::VectorXi>& fes, const HdfeOptions& options,
+                            AbsorptionResult& result, std::vector<TierFeCodes>& codes, TierRawStats& raw
+#if HDFE_POST_ABSORB_ENABLED
+                            , PostAbsorbCertificate* fused_certificate = nullptr
+#endif
+                            );
+#endif
 
 // The process switch: the tier is on unless XHDFE_REDUCED_PCG is exactly 0
 // (read once per process).
@@ -51,6 +68,45 @@ bool reduced_pcg_joint_effective(const HdfeOptions& options);
 // factor of the reduced system (except the E1 projection of a fit with saved effects), and the fit's
 // absorption-cache key carries S1's tag; with the switch off both are as before S1, bit for bit.
 bool reduced_pcg_joint_applies(const HdfeOptions& options, double accept_trigger);
+
+// Where the CUDA tier may go on with the CPU's joint factor; cols counts the outcome. Chosen for the fit, it waits for a
+// stall: the first attempt keeps the diagonal, whose iterations cost little on the device, and only if it stalls does the
+// tier start again, with the factor or not at all. A factor that the probe asks for and the engine then refuses costs
+// such a fit too much (29dec2026: 0.4 s became 0.9 where the diagonal took 67 iterations).
+constexpr bool reduced_pcg_joint_cuda_form(std::size_t effects, long long cols) noexcept {
+    return effects >= 2 && effects <= 4 && cols >= 2;
+}
+// A setting that asks for it has the probe in the only attempt, as on the CPU; not with three effects and four to six
+// regressors, the forms of the device controller.
+constexpr bool reduced_pcg_joint_cuda_on_request(std::size_t effects, long long cols) noexcept {
+    return reduced_pcg_joint_cuda_form(effects, cols) && !(effects == 3 && cols >= 5 && cols <= 7);
+}
+
+// True unless XHDFE_REDUCED_PCG_JOINT_NULL=0: the joint factor's verdict is read without the exact null directions of
+// the reduced system when only they refuse a column. The cache key follows it (a fit with the switch off keeps the
+// key, and the bits, it had before 23dec2026).
+bool reduced_pcg_joint_null_enabled();
+
+// True unless a Stata fit or session turns the grouped right-hand sides off (optsettings(reduced_pcg_rhs_groups(off)));
+// `requested`: it set them. The CPU and CUDA tiers read it, where the build offers the pass.
+bool reduced_pcg_rhs_groups_enabled(bool& requested);
+
+// True where the build offers the operator's loops for a number of effects known at compile time and
+// XHDFE_REDUCED_PCG_FIXED_LOOPS is not 0. They change the last bits of a transform, so the cache key follows them.
+bool reduced_pcg_fixed_loops_enabled();
+
+// True unless XHDFE_REDUCED_PCG_JOINT_BLOCKS=0: the CPU tier's joint factor assembles the columns of its short effects,
+// and factors its dense nodes, by blocks (reduced_schur_short.hpp, reduced_schur_border.hpp). The factor is the same to
+// rounding, so the last bits of a transform change and the cache key follows it.
+bool reduced_pcg_joint_blocks_enabled();
+
+// True unless XHDFE_REDUCED_PCG_NARROW=0: a fit of few columns has the memory of a full group in the CPU tier, and its
+// joint factor the price of a group of four. Another preconditioner may serve it, so the cache key follows it.
+bool reduced_pcg_narrow_enabled();
+
+// True unless XHDFE_REDUCED_PCG_WEIGHTS=0: the CPU tier serves weighted fits (reduced_schur_weighted.hpp). The cache
+// key follows it.
+bool reduced_pcg_weights_enabled();
 
 // S1: 0, or the one more word the cache key carries while an S1 test hook
 // (XHDFE_TEST_REDUCED_PCG_JOINT) is active; read only where S1 applies.
@@ -97,6 +153,14 @@ std::uint64_t reduced_pcg_apply_fine_auto_rule();
 // when it declined; the reason ("none" when accepted), a static string so that
 // recording it never allocates; the iterations the attempt spent.
 struct ReducedPcgOutcome {
+#ifdef XHDFE_TIER_RAW_STATS
+    TierRawStats* raw_stats = nullptr;
+#endif
+#ifdef XHDFE_TIER_FUSED_GRAM
+    TierGram* fused_gram = nullptr;
+#endif
+    bool keep_effects = false;  // input: an accepted result also has fe_group_ids and the effects of each column (fe_alpha_*)
+    bool device_products = false;  // input: a weighted fit on the card (2 to 5 effects); its products S x, one at least, are there
     int status = 0;
     const char* reason = "";
     int iterations = 0;
@@ -115,12 +179,19 @@ struct ReducedPcgOutcome {
     int fine_retry_factor = 0;
     int fine_retry_parts = 0;
     int fine_retry_iterations = 0;
+    long long ssor_products = 0;
+    const char* ssor_status = "ineligible";
     // S1 (round 02, Astra): the joint factor met a failure a fresh fit might not meet (an allocation, an
     // exception); the result is the tier's without S1 and the fit writes no absorption-cache entry.
     bool joint_transient = false;
     bool split_transient = false;  // memory refusal or failed reservation; suppresses the cache write
     bool joint_cuda_requested = false;  // input: the Stata fit admitted this route
-    int joint_cuda_discarded = 0;        // begun search steps of a declined hybrid attempt
+    bool joint_cuda_automatic = false;  // input: chosen for the fit, with no setting
+    bool joint_cuda_on_stall = false;   // input: chosen for the fit, but only if the attempt without it stalls
+    int joint_cuda_stalled = -1;        // input of the attempt that follows such a stall: the column that stalled
+    int declined_column = -1;           // the column of a declined CUDA attempt, where one is known
+    std::string stalled_line;           // trace only: the final line of the attempt that stalled, kept while the second runs
+    int joint_cuda_discarded = 0;        // begun search steps of a declined hybrid attempt that a setting asked for
     int joint_cuda_applications = 0;     // factor applications in the certified CUDA transform
     // Package F, hypothesis 1 (HdfeOptions::reduced_pcg_runs): an attempt that applied the runs product was discarded
     // and repeated on the cells; the fit writes no absorption-cache entry.
@@ -130,6 +201,10 @@ struct ReducedPcgOutcome {
 // Explicit per-fit options override the default, which reads the process
 // environment once and is off unless XHDFE_REDUCED_PCG_SPLIT is exactly "1".
 bool reduced_pcg_split_effective(const HdfeOptions& options) noexcept;
+
+// The device controller of the CUDA tier (HdfeOptions::reduced_pcg_device), in the builds that have it: the built-in
+// value, that of a fit with no request and no setting. It acts only where the controller's scope holds.
+constexpr bool kReducedPcgDeviceBuiltIn = true;
 
 // Package F, hypothesis 1: the runs product of the CPU tier. The built-in value
 // (on) is that of a fit with no request of its own, in every interface, and the
@@ -196,6 +271,10 @@ public:
 private:
     bool active_ = false;
 };
+// 23dec2026: the fit runs again without the projection whose line publish()
+// deferred (FullScopeRetreat, hdfe_regressor_v11.cpp); the final line is again
+// the one still to print. Does nothing when no line was deferred.
+void reduced_pcg_restart_final_line() noexcept;
 
 // The attempt reports to a private observer, so that a declined one leaves
 // the fit's diagnostics untouched. An accepted attempt's team and active
@@ -236,7 +315,10 @@ std::optional<AbsorptionResult> absorb_reduced_pcg_cuda(
 // Schur complement of the others, certified by certify_absorption_result.
 // Returns the result when it is certified and its verified abs_residual_rel
 // is at most accept_trigger; otherwise nothing, and the caller runs its own
-// chain from the original data. Unit weights, no slopes, 2 to 5 effects.
+// chain from the original data. No slopes, two or more effects (the CUDA
+// variant: 2 to 5, unit weights). `weights`, when given, are positive; the
+// accepted fit is then the weighted projection, without the runs, the split,
+// the SSOR and the periodic products, which need unit weights.
 // The outcome, when given, receives the status, reason and iterations.
 // allow_joint false keeps the attempt out of S1 whatever the switch (the
 // regressor passes false for the E1 projection of a fit with saved effects).
@@ -252,7 +334,8 @@ std::optional<AbsorptionResult> absorb_reduced_pcg(
     double accept_trigger,
     ReducedPcgOutcome* outcome = nullptr,
     bool allow_joint = true,
-    bool allow_runs = false);
+    bool allow_runs = false,
+    const Eigen::VectorXd* weights = nullptr);
 
 }  // namespace detail
 }  // namespace hdfe

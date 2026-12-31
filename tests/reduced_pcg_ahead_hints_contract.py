@@ -36,6 +36,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
+
 
 def data(sorted_rows, repeated, regressors, shape="one_large", ids="dense", seed=20261130):
     import numpy as np
@@ -78,7 +81,8 @@ def child(module, case):
 def fit(module, case):
     env = {k: v for k, v in os.environ.items() if not k.startswith("XHDFE_")}
     env.update({"XHDFE_GPU_BACKEND": "cpu", "XHDFE_OLS_FUSED_CLUSTER": "0", "XHDFE_FIT_STATS_CHUNKED": "0",
-                "XHDFE_COLLINEARITY_FIXED": "0", "XHDFE_REDUCED_PCG_TRACE": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+                "XHDFE_COLLINEARITY_FIXED": "0", "XHDFE_REDUCED_PCG_TRACE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+                **LATER})
     if case.get("ids") == "sparse":
         env["XHDFE_SPARSE_RANK_VERIFY"] = "1"
     done = subprocess.run([sys.executable, "-I", "-B", __file__, "--child", str(module), json.dumps(case)],

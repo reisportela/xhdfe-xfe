@@ -3,6 +3,7 @@
 
 #include <Eigen/Dense>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
@@ -194,6 +195,15 @@ struct AbsorptionResult {
     AbsorptionMethod dispatched_sweep = AbsorptionMethod::Auto;
     long double strict_cpu_max_abs_mean = -1.0L;
     bool weighted_gs_moments_met = true;
+    // The sweep of a weighted fit that the retry serves (options.weighted_sweep_finish): its certificate with the
+    // moment of each level read as the level's weighted mean times its rows. Equal weights give abs_residual_rel;
+    // that one scales with the largest weights, and a few far above the rest hide the levels that lack them. A column
+    // of which less than 1/64 is left is read against 64 times what is left of it (rows_norm). For
+    // the retry's trigger, and in a solve with options.weighted_rows for the certificate too; 0 in every other solve.
+    double weighted_level_rel = 0.0;
+    // options.weighted_rows: weighted_level_rel is within the limit of the certificate. Apart from
+    // precision_certified, as the retry serves a certified sweep that fails it.
+    bool weighted_rows_met = true;
     bool cuda_projection_moments_met = true;
     bool cuda_projection_repaired = false;
     // 2.38.1: why the CUDA block CG stage stopped unconverged: 0 it converged (or never ran), 1 the slow-mode stall
@@ -211,6 +221,13 @@ struct AbsorptionResult {
     // and every decision it takes; the regressor reports code 4 when, and only when, the
     // published transform carries this mark.
     bool schwarz_projection = false;
+    // weighted_level_rel of a sweep made on a CUDA device (options.cuda_finish), with weights or without, read by
+    // the finish of that sweep alone; 0 in every other solve.
+    double cuda_level_rel = 0.0;
+    // A sweep on a CUDA device that went past options.cuda_sweep_limit and left, not converged.
+    bool cuda_sweep_left = false;
+    // A projection computed on a CUDA device without iterations.
+    bool cuda_direct = false;
 
     bool cpu_restart_after_cuda() const noexcept {
         return gpu_used && cuda_host_restarted_from_input;
@@ -218,6 +235,20 @@ struct AbsorptionResult {
     int reported_gpu_iterations() const noexcept {
         return cuda_device_iterations >= 0 ? cuda_device_iterations : gpu_absorption_iterations;
     }
+    // The auto_routing_retry_* of a solve that this one replaces.
+    void keep_retry_report(const AbsorptionResult& from) {
+        auto_routing_retry_policy_enabled = from.auto_routing_retry_policy_enabled;
+        auto_routing_retry_eligible = from.auto_routing_retry_eligible;
+        auto_routing_retry_fired = from.auto_routing_retry_fired;
+        auto_routing_retry_status = from.auto_routing_retry_status;
+        auto_routing_retry_primary_method = from.auto_routing_retry_primary_method;
+        auto_routing_retry_primary_iterations = from.auto_routing_retry_primary_iterations;
+        auto_routing_retry_primary_abs_residual_rel = from.auto_routing_retry_primary_abs_residual_rel;
+        auto_routing_retry_iterations = from.auto_routing_retry_iterations;
+        auto_routing_retry_abs_residual_rel = from.auto_routing_retry_abs_residual_rel;
+        auto_routing_retry_elapsed_seconds = from.auto_routing_retry_elapsed_seconds;
+    }
+
     void add_prior_cuda_iterations(const AbsorptionResult& prior) noexcept {
         if (cuda_device_iterations < 0 && prior.cuda_device_iterations < 0) return;
         const auto total = static_cast<std::int64_t>(prior.reported_gpu_iterations()) + reported_gpu_iterations();
@@ -227,12 +258,24 @@ struct AbsorptionResult {
     int reported_cuda_tail() const noexcept {
         return cpu_restart_after_cuda() ? kCudaTailCpuRestartMlsmr : cuda_tail;
     }
+    // The matrix whose columns raw_original_norm_sq was formed from, when they are contiguous: the regressor takes the
+    // sums over only for the matrix it holds.
+    const double* raw_original_columns = nullptr;
+    // One representative row of each level skipped by the fused CPU projection.
+    std::vector<std::vector<int>> savefe_skipped_rows;
+    // A CUDA attempt that failed (gpu_status_code 4) because memory was refused, on the device or on the host; false
+    // after any other failure. Read by the refinement of a heterogeneous-slope solve.
+    bool cuda_out_of_memory = false;
 };
 
 struct HeterogeneousSlopeTerm {
     int fe_index = -1;
     Eigen::VectorXd values;
     bool include_intercept = false;
+    // fe##c.(x z) comes as one term per variable, with the intercept in the first. The others carry this mark: where
+    // the variable is constant within a level it is spanned by that intercept, and counts no degree of freedom.
+    bool shares_intercept = false;
+    int intercept_fe_index = -1;  // savefe only, zero-based owner after deduplication
 };
 
 struct FeRecoveryResult {
@@ -249,6 +292,26 @@ struct FeRecoveryResult {
 // block certificate judges it in its input scale (certify_absorption_result,
 // HdfeOptions::fe_collinear_omission_cols).
 constexpr double kFeCollinearTol = 1e-9;
+
+// The norm that weighted_level_rel is relative to: the column's, or 64 times what the
+// absorption leaves of it where that is less. Relative to the column alone, effects a
+// thousand times larger than what varies within them, and one weight 2^16 times the
+// others, left standard errors 6e-7 away (24dec2026). A column that the absorption
+// annihilates keeps its own norm: the regressor omits it.
+inline double rows_norm(double column, double left) {
+    return left * left <= kFeCollinearTol * column * column ? column : std::min(column, 64.0 * left);
+}
+// Weights further apart than this (HdfeOptions::weight_spread) are served by MLSMR alone under the automatic method,
+// and LSMR and MLSMR stop at 1e-14 (24dec2026). In tests against exact solutions the first errors came at 2^22.
+constexpr double kPlainWeightSpread = 65536.0;
+// Weights within this factor of one another hide nothing: the moments of the levels counted by rows
+// (AbsorptionResult::weighted_level_rel) and the certificate then differ by that factor at most.
+constexpr double kAlikeWeightSpread = 4.0;
+// The iterations past which a comparable fit does not rest on a certified sweep, whose error the certificate bounds only
+// up to the inverse of one minus its decay. The regressor replaces a longer one by MLSMR or LSMR
+// (slow_sweep_retry_enabled, cuda_finish_enabled), which take no heterogeneous slopes; with them, on CUDA,
+// absorb_fixed_effects_v6 refines a longer first solve (slow_primary).
+constexpr int kSlowSweepIterations = 200;
 
 // Compute an explicit normal-equation residual for the returned within
 // transform. The diagnostic is independent of the solver's internal stopping
@@ -294,7 +357,7 @@ struct TierFeCodes {
     int max_id = 0;
 };
 
-// certify_absorption_result(y, X, fes, nullptr, options, {}, result) for the
+// certify_absorption_result(y, X, fes, weights, options, {}, result) for the
 // tier's attempt, with its codes (one entry per effect of fes, in order). The
 // certificate takes over each usable vector. It keeps matching ranks and
 // rewrites the storage when the reference numbering keeps holes. The resulting
@@ -305,7 +368,30 @@ void certify_tier_absorption(
     const std::vector<Eigen::VectorXi>& fes,
     const HdfeOptions& options,
     AbsorptionResult& result,
-    std::vector<TierFeCodes>& tier_codes);
+    std::vector<TierFeCodes>& tier_codes,
+    const Eigen::VectorXd* weights = nullptr);
+
+// Private CPU tier entry, confined to the native Stata build qualified
+// for the compact certificate. The public and CUDA entries stay separate.
+#if defined(XHDFE_STATA_BUILD_CPU) && defined(__linux__) && defined(__x86_64__) && \
+    defined(HDFE_USE_OPENMP) && defined(_OPENMP) && defined(__GNUC__) && !defined(__clang__) && \
+    !defined(__INTEL_COMPILER) && !defined(__INTEL_LLVM_COMPILER) && !defined(__NVCOMPILER) && \
+    !defined(__PGI) && !defined(__CUDACC__) && __GNUC__ == 11 && __GNUC_MINOR__ == 5 && \
+    __GNUC_PATCHLEVEL__ == 0 && defined(__FMA__) && (defined(__FP_FAST_FMA) || defined(FP_FAST_FMA)) && \
+    defined(__OPTIMIZE__) && defined(NDEBUG) && __FINITE_MATH_ONLY__ == 0 && !defined(XHDFE_FP_CONTRACT_OFF)
+#define HDFE_CERTIFICATE_COMPACT_STATA 1
+__attribute__((visibility("hidden")))
+bool certify_tier_cpu_compact(
+    const Eigen::Ref<const Eigen::VectorXd>& y,
+    const Eigen::Ref<const Eigen::MatrixXd>& X,
+    const std::vector<Eigen::VectorXi>& fes,
+    const HdfeOptions& options,
+    AbsorptionResult& result,
+    std::vector<TierFeCodes>& tier_codes,
+    bool enabled);
+#else
+#define HDFE_CERTIFICATE_COMPACT_STATA 0
+#endif
 
 // The Krylov parity floor of the fit's mode as MLSMR applies it: krylov_parity_tolerance
 // (fe_absorption.cpp) with absorption_method = Mlsmr, the atol the reduced tier also uses
@@ -572,6 +658,9 @@ FeRecoveryResult recover_fixed_effects_group_ids(const Eigen::VectorXd& partial,
                                                  double solver_fe_tolerance,
                                                  int coordinate_exponent);
 
+
+// The order in which the sweeps visit more than two effects, from the weight of each level (empty levels included).
+std::vector<int> sweep_order_by_profile(const std::vector<Eigen::VectorXd>& weight_sums, bool unit_weights);
 
 double fe_recovery_max_delta(Eigen::VectorXd& residual,
                              const std::vector<std::vector<int>>& fe_group_ids,

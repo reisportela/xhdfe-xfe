@@ -61,6 +61,11 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
     const int rparts = static_cast<int>(rhs_bounds.size()) - 1;
     const std::size_t mw = static_cast<std::size_t>(m) * W;
     double* stats = work.stats.data();
+    const AheadHints hints = position_hints(g, work.prefetch_cells, static_cast<std::size_t>(W));
+#if RPCG_RHS_GROUPS
+    if (!rhs_groups::run(p, cfg, g, team, work, rep, col0, width, W, rhs_bounds, col, origin, hints,
+                         "cuda_device")) {
+#endif
     team.run(rparts, [&](int b) {
         double* acc = x + static_cast<std::size_t>(b) * mw;
         std::fill(acc, acc + mw, 0.0);
@@ -70,7 +75,7 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
         // precision of the deviations, not of the mean (rhs_segment).
         for (int l = rhs_bounds[static_cast<std::size_t>(b)]; l < rhs_bounds[static_cast<std::size_t>(b) + 1U]; ++l)
             rhs_segment<W>(p, g, l, col, width, origin, vbar + static_cast<std::size_t>(l) * W,
-                           corr + static_cast<std::size_t>(l) * W, acc, st);
+                           corr + static_cast<std::size_t>(l) * W, acc, st, &hints);
         std::memcpy(stats + static_cast<std::size_t>(b) * kStats * W, st, sizeof(st));
     });
     {
@@ -85,6 +90,9 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
             }
         });
     }
+#if RPCG_RHS_GROUPS
+    }
+#endif
     Lane lane[W];
     int k = 0;
     bool iterating = false;
@@ -431,10 +439,11 @@ inline Decline run_group(const Problem& p, const Config& cfg, const Geometry& g,
     // Residuals in row order: (v - hi) - ((delta - mean(D2 x)) + D2 x).
     t0 = std::chrono::steady_clock::now();
     const int parts = std::max(1, std::min(static_cast<int>(g.row_bounds.size()) - 1, n));
+    const AheadHints rows_ahead = row_hints(p, g, work.prefetch_cells, static_cast<std::size_t>(W));
     team.run(parts, [&](int b) {
         const int i0 = static_cast<int>(part_begin(n, b, parts));
         const int i1 = static_cast<int>(part_begin(n, b + 1, parts));
-        residual_rows<W>(p, g, i0, i1, x, vbar, corr, col, res, width, nullptr, nullptr);
+        residual_rows<W>(p, g, i0, i1, x, vbar, corr, col, res, width, nullptr, nullptr, &rows_ahead);
     });
     rep.residual_seconds += seconds_since(t0);
 
@@ -491,6 +500,8 @@ inline Report solve(const Problem& p, const Config& cfg, IterativeOperator& iter
         iterative_operator.prepare(g, cfg, lanes, rep.bytes);
         if (stamps != nullptr) stamps->prepare_to = std::chrono::steady_clock::now();
         internal::Work work;
+        // The requests ahead of the host's RHS and residual kernels, as in the host controller. Bit-neutral.
+        work.prefetch_cells = std::max(0, cfg.prefetch_cells);
         const std::size_t W = static_cast<std::size_t>(lanes);
         const std::size_t m = static_cast<std::size_t>(g.m), L = static_cast<std::size_t>(g.L);
         const int op_parts = static_cast<int>(g.op_bounds.size()) - 1;

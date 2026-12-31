@@ -72,6 +72,18 @@ if (inlist("`mode'", "split", "device")) {
         quietly xhdfe y x1-x4, `options' gpubackend(cuda) ///
             reducedpcgcuda(on) reducedpcgdevice(off) tilednormal(off)
         assert mreldif(b_device,e(b)) < 1e-8 & mreldif(V_device,e(V)) < 1e-8
+        * 29dec2026: with no setting an eligible fit chooses both (source 4). With three regressors the controller is not
+        * eligible, and nothing is attempted.
+        quietly xhdfe y x1-x4, `options' gpubackend(cuda)
+        matrix D = e(opt_diagnostics)
+        local r = rownumb(D,"reduced_pcg_device")
+        assert D[`r',2] == 4 & D[`r',6] == `expect_device'
+        assert D[rownumb(D,"tiled_normal"),1] == 1 & D[rownumb(D,"tiled_normal"),2] == 4 & D[rownumb(D,"tiled_normal"),6] == 1
+        assert mreldif(b_device,e(b)) == 0 & mreldif(V_device,e(V)) == 0
+        quietly xhdfe y x1-x3, `options' gpubackend(cuda)
+        matrix D = e(opt_diagnostics)
+        assert D[`r',1] == 0 & D[`r',2] == 4 & D[`r',3] == 0 & D[`r',4] == 0 & D[`r',5] == 0 & D[`r',6] == 0
+        assert D[`r',8] == 3 & D[`r',9] == 7 & "`e(performance_alerts)'" == ""
     }
     display "OPTIMISATION_DIAGNOSTICS_PASS `mode'"
     exit
@@ -143,6 +155,13 @@ if ("`mode'" == "runs") {
         assert _rc == 198 & "`e(cmd)'" == ""
     }
 
+    * Since 23dec2026 the tier serves saved effects too: the runs act, with the bits of the fit without them.
+    quietly xhdfe y x1-x5, absorb(worker firm month, savefe) `options'
+    matrix D = e(opt_diagnostics)
+    assert D[`r',1] == 1 & D[`r',4] == 1 & D[`r',6] == 1 & D[`r',7] > 0 & D[`r',8] == 0
+    assert mreldif(b_runs,e(b)) == 0 & mreldif(V_runs,e(V)) == 0
+    drop __hdfe*
+
     * Where the runs cannot act the row says why, and the fit is the one with them off.
     quietly keep if worker < 600
     tempfile cache
@@ -150,7 +169,6 @@ if ("`mode'" == "runs") {
         "split|y x1-x5, absorb(worker firm month) reducedpcgsplit(on)" ///
         "joint|y x1-x5, absorb(worker firm month) reducedpcgjoint(off)" ///
         "weights|y x1-x5 [aw=wt], absorb(worker firm month)" ///
-        "savefe|y x1-x5, absorb(worker firm month, savefe)" ///
         "tier_off|y x1-x5, absorb(worker firm month) reducedpcg(off)" ///
         "absorption_cache|y x1-x5, absorb(worker firm month) absorptioncache(`cache')" {
         gettoken why command : case, parse("|")

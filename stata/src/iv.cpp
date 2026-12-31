@@ -106,13 +106,9 @@ int direct_normalized_rank(Eigen::MatrixXd matrix,
     return static_cast<int>(qr.rank());
 }
 
-int require_full_rank(const Eigen::MatrixXd& matrix,
+int require_full_rank(Eigen::Index checked_columns,
                        const Eigen::MatrixXd& gram,
-                       const char* label,
-                       const std::vector<Eigen::Index>* selected_columns = nullptr) {
-    const Eigen::Index checked_columns = selected_columns
-                                             ? static_cast<Eigen::Index>(selected_columns->size())
-                                             : matrix.cols();
+                       const char* label) {
     if (gram.rows() != gram.cols() || gram.cols() != checked_columns) {
         throw std::runtime_error("Internal IV rank-check dimension mismatch");
     }
@@ -128,22 +124,8 @@ int require_full_rank(const Eigen::MatrixXd& matrix,
         if (relative_condition <= 0x1p-26) return 2;
         return relative_condition <= 0x1p-13 ? 1 : 0;
     }
-    Eigen::MatrixXd direct;
-    if (selected_columns) {
-        direct.resize(matrix.rows(), checked_columns);
-        for (Eigen::Index j = 0; j < checked_columns; ++j) {
-            direct.col(j) = matrix.col((*selected_columns)[static_cast<std::size_t>(j)]);
-        }
-    } else {
-        direct = matrix;
-    }
-    const int rank = direct_normalized_rank(
-        std::move(direct), scales, rank_tolerance(matrix.rows(), checked_columns));
-    if (rank != checked_columns) {
-        // Redundant instruments can still identify every endogenous regressor.
-        // Let the orthogonal route check the identified instrument span.
-        return 2;
-    }
+    // Redundant instruments can still identify every endogenous regressor: the
+    // orthogonal route checks the identified instrument span.
     return 2;
 }
 
@@ -174,14 +156,22 @@ Eigen::MatrixXd residualize_for_rank(const Eigen::MatrixXd& matrix,
     return residual;
 }
 
-int preflight_identification(const Eigen::MatrixXd& weighted_instruments,
-                              const Eigen::MatrixXd& weighted_endogenous,
+// The route of the first stage: 0 the normal equations, 1 with one refinement,
+// 2 the orthogonal solve, 3 a design whose rows are needed to say, when the
+// caller has only the cross-products (`rows` null, `endogenous_gram_` given).
+struct WeightedRows {
+    const Eigen::MatrixXd& instruments;
+    const Eigen::MatrixXd& endogenous;
+};
+
+int preflight_identification(const WeightedRows* rows,
+                              Eigen::Index n,
                               const Eigen::MatrixXd& ztz,
                               const Eigen::MatrixXd& ztq,
+                              const Eigen::MatrixXd* endogenous_gram_,
                               int num_exogenous) {
-    const Eigen::Index n = weighted_instruments.rows();
-    const Eigen::Index k = weighted_instruments.cols();
-    const Eigen::Index endogenous_cols = weighted_endogenous.cols();
+    const Eigen::Index k = ztz.cols();
+    const Eigen::Index endogenous_cols = ztq.cols();
     if (n == 0) {
         throw std::runtime_error("IV estimation requires at least one observation");
     }
@@ -243,15 +233,13 @@ int preflight_identification(const Eigen::MatrixXd& weighted_instruments,
         identification_ztq = &*compact_ztq;
     }
 
-    const int route = require_full_rank(weighted_instruments, *identification_ztz,
-                      "IV instrument matrix",
-                      effective_num_exogenous == num_exogenous
-                          ? nullptr
-                          : &checked_columns);
+    const int route = require_full_rank(static_cast<Eigen::Index>(checked_columns.size()), *identification_ztz,
+                      "IV instrument matrix");
     if (route == 2) return 2;
 
-    const Eigen::MatrixXd qtq =
-        weighted_endogenous.transpose() * weighted_endogenous;
+    const Eigen::MatrixXd qtq = endogenous_gram_
+        ? *endogenous_gram_
+        : Eigen::MatrixXd(rows->endogenous.transpose() * rows->endogenous);
     if (!matrix_finite_bits(qtq)) {
         throw std::runtime_error("IV endogenous design produced a non-finite cross-product");
     }
@@ -303,6 +291,8 @@ int preflight_identification(const Eigen::MatrixXd& weighted_instruments,
         normalized_gram(excluded_gram, excluded_scales,
                         "FWL-residualized excluded instruments");
     if (!gram_is_clearly_full_rank(excluded_normalized)) {
+        if (!rows) return 3;
+        const Eigen::MatrixXd& weighted_instruments = rows->instruments;
         const Eigen::MatrixXd exogenous =
             [&]() {
                 Eigen::MatrixXd selected(weighted_instruments.rows(),
@@ -363,9 +353,9 @@ int preflight_identification(const Eigen::MatrixXd& weighted_instruments,
 void validate_projection(const Eigen::MatrixXd& ztz,
                          const Eigen::MatrixXd& ztq,
                          const Eigen::MatrixXd& gamma,
-                         const Eigen::MatrixXd& fitted,
+                         bool finite_fitted,
                          Eigen::Index observations) {
-    if (!matrix_finite_bits(gamma) || !matrix_finite_bits(fitted)) {
+    if (!matrix_finite_bits(gamma) || !finite_fitted) {
         throw std::runtime_error("IV projection produced NaN or Inf");
     }
     const Eigen::MatrixXd residual = ztq - ztz * gamma;
@@ -710,7 +700,8 @@ Eigen::MatrixXd project_endogenous(const Eigen::MatrixXd& instrument_matrix,
         return project_endogenous(*shifted, endogenous, num_exogenous, weights,
                                   parallel_observer, projection_low);
     }
-    const int projection_route = preflight_identification(*Z, *Q, ztz, ztq, num_exogenous);
+    const WeightedRows rows{*Z, *Q};
+    const int projection_route = preflight_identification(&rows, n, ztz, ztq, nullptr, num_exogenous);
     if (projection_route == 2) {
         return project_orthogonal(instrument_matrix, endogenous, num_exogenous, weights, projection_low);
     }
@@ -726,8 +717,72 @@ Eigen::MatrixXd project_endogenous(const Eigen::MatrixXd& instrument_matrix,
     } else {
         fitted = instrument_matrix * gamma;
     }
-    validate_projection(ztz, ztq, gamma, fitted, n);
+    validate_projection(ztz, ztq, gamma, matrix_finite_bits(fitted), n);
     return fitted;
+}
+
+bool project_endogenous_columns(const std::vector<const double*>& instruments,
+                                int num_exogenous,
+                                const Eigen::MatrixXd& gram,
+                                Eigen::Index n,
+                                const std::vector<double*>& fitted,
+                                int threads,
+                                ParallelWorkObserver* parallel_observer) {
+    const Eigen::Index k = static_cast<Eigen::Index>(instruments.size());
+    const Eigen::Index q = static_cast<Eigen::Index>(fitted.size());
+    if (n == 0 || k == 0 || q == 0 || gram.rows() != k + q || gram.cols() != k + q) return false;
+    // project_endogenous() measures the instruments from a constant among the exogenous columns.
+    for (int j = 0; j < num_exogenous; ++j) {
+        const double* const z = instruments[static_cast<std::size_t>(j)];
+        Eigen::Index i = 0;
+        while (i < n && z[i] == z[0]) ++i;
+        if (i == n && z[0] != 0.0) return false;
+    }
+    const Eigen::MatrixXd ztz = gram.topLeftCorner(k, k), ztq = gram.topRightCorner(k, q);
+    const Eigen::MatrixXd qtq = gram.bottomRightCorner(q, q);
+    Eigen::MatrixXd gamma;
+    try {
+        if (preflight_identification(nullptr, n, ztz, ztq, &qtq, num_exogenous) != 0) return false;
+        const Eigen::LDLT<Eigen::MatrixXd> solver(ztz);
+        if (solver.info() != Eigen::Success) return false;
+        gamma = solver.solve(ztq);
+        validate_projection(ztz, ztq, gamma, true, n);
+    } catch (const std::runtime_error&) {
+        return false;  // project_endogenous() finds the same and says so
+    }
+    constexpr Eigen::Index kRows = 512;
+    const int chunks = deterministic_parallel_chunk_count(n);
+    std::vector<unsigned char> finite(static_cast<std::size_t>(chunks), 0);
+    const int team = std::max(1, std::min(threads, chunks));
+    if (parallel_observer) parallel_observer->begin_region(team);
+#ifdef HDFE_USE_OPENMP
+#pragma omp parallel for schedule(static) num_threads(team)
+#endif
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        if (parallel_observer) parallel_observer->observe_work();
+        const Eigen::Index begin = deterministic_parallel_chunk_begin(n, chunk, chunks);
+        const Eigen::Index end = deterministic_parallel_chunk_end(n, chunk, chunks);
+        std::uint64_t invalid = 0;
+        for (Eigen::Index from = begin; from < end; from += kRows) {
+            const Eigen::Index count = std::min(kRows, end - from);
+            for (Eigen::Index c = 0; c < q; ++c) {
+                double* const out = fitted[static_cast<std::size_t>(c)] + from;
+                for (Eigen::Index j = 0; j < k; ++j) {
+                    const double* const z = instruments[static_cast<std::size_t>(j)] + from;
+                    const double g = gamma(j, c);
+                    if (j == 0) {
+                        for (Eigen::Index i = 0; i < count; ++i) out[i] = z[i] * g;
+                    } else {
+                        for (Eigen::Index i = 0; i < count; ++i) out[i] += z[i] * g;
+                    }
+                }
+                for (Eigen::Index i = 0; i < count; ++i) invalid |= static_cast<std::uint64_t>(!finite_bits(out[i]));
+            }
+        }
+        finite[static_cast<std::size_t>(chunk)] = invalid == 0;
+    }
+    if (parallel_observer) parallel_observer->end_region();
+    return std::find(finite.begin(), finite.end(), 0) == finite.end();
 }
 
 Eigen::MatrixXd project_endogenous(const Eigen::MatrixXd& instruments,

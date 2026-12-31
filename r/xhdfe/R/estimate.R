@@ -14,6 +14,9 @@ build_opts <- function(se_type, tol, maxiter, check_interval, convergence,
                        slope_solver = NULL, slope_scores = NULL, slope_csr_owner = NULL,
                        reduced_pcg_joint = NULL, reduced_pcg_runs = NULL,
                        reduced_pcg_split = NULL) {
+  check_flags(list(fit_intercept = fit_intercept, drop_singletons = drop_singletons,
+                   keep_singletons = keep_singletons, save_fe = save_fe,
+                   symmetric_sweep = symmetric_sweep, groupvar = groupvar))
   thread_values <- c(threads, default_threads, max_threads)
   if (any(lengths(list(threads, default_threads, max_threads)) != 1L) ||
       any(!is.finite(thread_values)) || any(thread_values < 0) ||
@@ -36,8 +39,8 @@ build_opts <- function(se_type, tol, maxiter, check_interval, convergence,
   opts <- list(
     se_type = se_type,
     tol = tol,
-    max_iter = as.integer(maxiter),
-    check_interval = as.integer(check_interval),
+    max_iter = integer_arg(maxiter, "maxiter", minimum = 0L),
+    check_interval = integer_arg(check_interval, "check_interval", minimum = 0L),
     convergence = convergence,
     fit_intercept = isTRUE(fit_intercept),
     num_threads = as.integer(threads),
@@ -140,6 +143,11 @@ build_opts <- function(se_type, tol, maxiter, check_interval, convergence,
   }
   if (!is.null(keep_singletons)) opts$keepsingletons <- isTRUE(keep_singletons)
   if (!is.null(dof)) opts$dofadjustments <- as.character(dof)
+  if ("ssc_t_df" %in% names(ssc) &&
+      (!is.numeric(ssc$ssc_t_df) || length(ssc$ssc_t_df) != 1L || !is.null(dim(ssc$ssc_t_df)) ||
+       !is.finite(ssc$ssc_t_df) || ssc$ssc_t_df <= 0)) {
+    stop("ssc_t_df must be finite and strictly positive", call. = FALSE)
+  }
   opts[names(ssc)] <- ssc
   opts
 }
@@ -152,13 +160,23 @@ parse_ssc <- function(ssc) {
   if (is.list(ssc)) {
     allowed <- c("ssc_k_adj", "ssc_k_fixef", "ssc_k_exact", "ssc_g_adj",
                  "ssc_g_df", "ssc_t_df")
+    if (length(ssc) && (is.null(names(ssc)) || anyNA(names(ssc)) ||
+                        any(!nzchar(names(ssc))) || anyDuplicated(names(ssc)))) {
+      stop("ssc entries must have unique, nonempty names", call. = FALSE)
+    }
+    flags <- intersect(names(ssc), c("ssc_k_adj", "ssc_k_exact", "ssc_g_adj"))
+    # 0 and 1 serve as well, as in the string form.
+    ssc[flags] <- lapply(ssc[flags], function(x) {
+      if (is.numeric(x) && length(x) == 1L && x %in% c(0, 1)) x == 1 else x
+    })
+    check_flags(ssc[flags])
     bad <- setdiff(names(ssc), allowed)
     if (length(bad)) {
       stop("Unknown ssc entries: ", paste(bad, collapse = ", "), call. = FALSE)
     }
     return(ssc)
   }
-  if (!is.character(ssc) || length(ssc) != 1L) {
+  if (!is.character(ssc) || length(ssc) != 1L || is.na(ssc)) {
     stop("`ssc` must be a named list or a single string", call. = FALSE)
   }
   out <- list()
@@ -170,8 +188,12 @@ parse_ssc <- function(ssc) {
     else stop("Invalid ssc flag value: ", v, call. = FALSE)
   }
   for (tok in tokens) {
+    if (grepl("=.*=", tok)) stop("Invalid ssc token: ", tok, call. = FALSE)
     kv <- strsplit(tok, "=", fixed = TRUE)[[1L]]
     key <- tolower(kv[1L])
+    if (paste0("ssc_", gsub(".", "_", key, fixed = TRUE)) %in% names(out)) {
+      stop("Repeated ssc token: ", tok, call. = FALSE)
+    }
     val <- if (length(kv) > 1L) tolower(kv[2L]) else ""
     if (key == "k.adj") out$ssc_k_adj <- as_flag(val)
     else if (key == "k.fixef") {
@@ -246,6 +268,10 @@ finalize_xhdfe <- function(res, coef_names, n_input, rows_used, call, level,
   ncoef <- length(res$coefficients)
   has_cons <- FALSE
   if (ncoef == k + 1L) {
+    # Reserve the intercept label only when the core reports a constant.
+    if ("(Intercept)" %in% coef_names) {
+      coef_names <- make.unique(c("(Intercept)", coef_names))[-1L]
+    }
     coef_names <- c(coef_names, "(Intercept)")
     has_cons <- TRUE
   } else if (ncoef != k) {
@@ -311,7 +337,7 @@ finalize_xhdfe <- function(res, coef_names, n_input, rows_used, call, level,
 
   # Derived statistics, mirroring stata/xhdfe.ado.
   mss <- res$tss - res$rss
-  reghdfe_stats <- identical(stats_style, "reghdfe")
+  reghdfe_stats <- identical(unname(tolower(stats_style)), "reghdfe")
   used_df_r <- res$df_resid_unadj
   if (reghdfe_stats) used_df_r <- used_df_r - res$df_a_nested
   rmse <- NA_real_
@@ -356,7 +382,7 @@ finalize_xhdfe <- function(res, coef_names, n_input, rows_used, call, level,
 
   # Model F statistic (Wald on kept, non-intercept coefficients).
   f_stat <- f_p <- NA_real_
-  keep <- which(omitted == 0L & coef_names != "(Intercept)" &
+  keep <- which(omitted == 0L & seq_len(ncoef) <= k &
                   is.finite(se) & se > 0)
   if (length(keep) > 0 && is.finite(df_r) && df_r > 0 &&
       (!reghdfe_stats || (is.finite(used_df_r) && used_df_r > 0))) {
@@ -553,7 +579,7 @@ finalize_xhdfe <- function(res, coef_names, n_input, rows_used, call, level,
     b_slopes <- coefficients[seq_len(ncol(Xs))]
     b_slopes[!is.finite(b_slopes)] <- 0
     xb <- if (ncol(Xs) > 0) drop(Xs %*% b_slopes) else numeric(length(kept))
-    if (has_cons) xb <- xb + coefficients[["(Intercept)"]]
+    if (has_cons) xb <- xb + coefficients[[ncoef]]
     xb_full <- y_full <- stdp_full <- rep(NA_real_, n_input)
     xb_full[sample_rows] <- xb
     y_full[sample_rows] <- y_used[kept]

@@ -59,6 +59,7 @@ import tempfile
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
 from sparse_rank_contract import (DIAGNOSTICS, REQUIRED, captured_stderr, describe,  # noqa: E402
                                   load, spread_codes)
 
@@ -210,7 +211,7 @@ def launch(script, module, out, label, scenario, extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("XHDFE_")}
     env.update({"XHDFE_GPU_BACKEND": "cpu", "XHDFE_ABSORPTION_CACHE_MODE": "off",
                 "XHDFE_FE_STRUCTURE_MODE": "off", "XHDFE_MOBILITY_MODE": "off",
-                "XHDFE_PROFILE_CPU": "1", "OMP_WAIT_POLICY": "passive"})
+                "XHDFE_PROFILE_CPU": "1", "OMP_WAIT_POLICY": "passive", **LATER})
     if extra:
         env.update(extra)
     command = [sys.executable, "-B", "-I", str(script), "--child", "--module", str(module),

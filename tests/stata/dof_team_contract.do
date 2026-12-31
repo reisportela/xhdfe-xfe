@@ -28,7 +28,9 @@ adopath ++ "`ADO'"
 * settings (reduced_pcg_apply_fine(1) in every leg; profile_cpu(on) as well in the control and verify legs) come from
 * the runner in A3_SETTINGS and reach every fit through this session list.
 local settings : environment A3_SETTINGS
-global XHDFE_OPTSETTINGS `"`settings'"'
+* The settings that turn off the changes after 2.43.0, in a package that has them (24dec2026: later_switches.sh).
+local later_settings : environment XH_LATER_SETTINGS
+global XHDFE_OPTSETTINGS `"`settings' `later_settings'"'
 display as text `"A3_SETTINGS $XHDFE_OPTSETTINGS"'
 
 capture program drop a3_dump

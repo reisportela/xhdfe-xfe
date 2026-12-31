@@ -30,6 +30,7 @@ MODE=${4:-gate}
 [ "$MODE" = proof ] && NEW=$BASE
 STATA=${STATA:-stata-mp}
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/later_switches.sh"
 if [ -e "$OUT" ]; then echo "refusing to reuse $OUT" >&2; exit 2; fi
 mkdir -p "$OUT/stata_tmp" && cp "$HERE/cluster_shared_passes_contract.do" "$OUT/" && cd "$OUT" || exit 2
 clean=(env -u XHDFE_CLUSTER_SHARED_PASSES -u XHDFE_SLOPE_TEAM_INDEXERS -u XHDFE_SPARSE_RANK
@@ -44,7 +45,8 @@ status=0
 leg() {
   local name=$1 pkg=$2 settings=$3 compat=""; shift 3
   grep -q 'COMPATibility(string)' "$pkg/xfepout.ado" && compat=compat
-  "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "CSP_SETTINGS=$settings" XHDFE_PROFILE_CPU=1 "$@" "$STATA" -q -b do \
+  "${clean[@]}" "XHDFE_STATA_ADOPATH=$pkg" "CSP_SETTINGS=$settings" "XH_LATER_SETTINGS=$(later_off "$pkg")" XHDFE_PARTIAL_OUT_FINISH=0 \
+    XHDFE_PROFILE_CPU=1 "$@" "$STATA" -q -b do \
     cluster_shared_passes_contract.do fit "$name" $compat 2> "stderr_${name}.txt"
   mv cluster_shared_passes_contract.log "log_${name}.log"
   if grep -q "^CSP_PASS fit" "log_${name}.log"; then
@@ -58,13 +60,17 @@ leg() {
 leg new "$NEW" "profile_cpu(on)"
 leg off "$NEW" "profile_cpu(on) cluster_shared_passes(off)" XHDFE_CLUSTER_SHARED_PASSES=0
 leg frozen "$BASE" "profile_cpu(on) cluster_shared_passes(off)" XHDFE_CLUSTER_SHARED_PASSES=0
-for other in frozen off; do
-  if cmp -s csp_new.txt "csp_${other}.txt" && [ -s csp_new.txt ]; then
-    echo "PASS new_vs_${other} ($(wc -l < csp_new.txt) lines)"
-  else
-    echo "FAIL new_vs_${other}"; diff csp_new.txt "csp_${other}.txt" | head -n 10; status=1
-  fi
-done
+# 24dec2026: against the frozen package, an earlier release, later_compare.py (additions and rounding, listed).
+if python3 -I -B "$HERE/later_compare.py" csp_new.txt csp_frozen.txt; then
+  echo "PASS new_vs_frozen"
+else
+  echo "FAIL new_vs_frozen"; status=1
+fi
+if cmp -s csp_new.txt csp_off.txt && [ -s csp_new.txt ]; then
+  echo "PASS new_vs_off ($(wc -l < csp_new.txt) lines)"
+else
+  echo "FAIL new_vs_off"; diff csp_new.txt csp_off.txt | head -n 10; status=1
+fi
 summary() {
   grep -h "label=cluster_passes" "$1" | sed -E 's/.*site=([a-z]+) ?(counts=[a-z]+)? ?(pair=[a-z]+)?.*/\1 \2 \3/' |
     sort | uniq -c | tr -s ' ' | tr '\n' ';'

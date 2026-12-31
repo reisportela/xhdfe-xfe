@@ -24,7 +24,8 @@ inline GeometryView view_of(const hdfe::reduced_pcg::internal::Geometry& g) {
     v.cell_ptr = g.cell_ptr;
     v.op_seg = g.op_seg.data();
     v.seg_inv = g.seg_inv.data();
-    v.mult = g.mult;
+    v.mult = g.cw != nullptr ? nullptr : g.mult;  // the weight of a cell holds its rows' already
+    v.cw = g.cw;
     for (int j = 0; j < g.nb; ++j) {
         const std::size_t J = static_cast<std::size_t>(j);
         v.cc[j] = g.cc[J];
@@ -37,8 +38,9 @@ inline GeometryView view_of(const hdfe::reduced_pcg::internal::Geometry& g) {
             d.tr_ptr = t.ptr.data();
             d.tr_seg = t.seg.data();
             for (int jj = 0; jj < g.nb; ++jj) d.tr_other[jj] = jj == j ? nullptr : t.other[static_cast<std::size_t>(jj)].data();
-            d.has_mult = t.has_mult;
-            d.tr_mult = t.has_mult ? t.mult.data() : nullptr;
+            d.has_mult = t.has_mult && g.cw == nullptr;
+            d.tr_mult = d.has_mult ? t.mult.data() : nullptr;
+            if (g.cw != nullptr) d.tr_cw = t.cw.data();
         }
     }
     return v;

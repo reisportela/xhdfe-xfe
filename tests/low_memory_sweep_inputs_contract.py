@@ -48,6 +48,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
+
 N = 200_000
 
 SCENARIOS = {
@@ -199,7 +202,10 @@ def run_arm(module_path, names, switches):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("XHDFE_") and k not in ("LD_LIBRARY_PATH",)}
     env.update(XHDFE_GPU_BACKEND="cpu", XHDFE_MOBILITY_MODE="off", XHDFE_ABSORPTION_CACHE_MODE="off",
-               XHDFE_FE_STRUCTURE_MODE="off", XHDFE_AUTO_TEAM_COORDINATION="0")
+               XHDFE_FE_STRUCTURE_MODE="off", XHDFE_AUTO_TEAM_COORDINATION="0",
+               # Off among them: the reduced tier for saved effects and weights. This test is about the inputs of
+               # the sweep.
+               **LATER)
     env.update(switches)
     done = subprocess.run([sys.executable, "-I", __file__, "--child", str(module_path), "--only", ",".join(names)],
                           env=env, capture_output=True, text=True)

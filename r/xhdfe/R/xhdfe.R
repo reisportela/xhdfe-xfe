@@ -95,7 +95,7 @@ xhdfe <- function(fml, data = NULL,
   if (!is.null(spec$fe)) {
     for (term in split_plus_terms(spec$fe)) {
       parsed <- parse_fe_term(term)
-      ids <- eval_fe_expr(parsed$fe_expr, data, env)
+      ids <- eval_fe_expr(parsed$fe_expr, data, env, estimation = TRUE)
       if (length(ids) != n_input) {
         stop("fixed effect `", deparse1(parsed$fe_expr),
              "` has the wrong length", call. = FALSE)
@@ -120,7 +120,8 @@ xhdfe <- function(fml, data = NULL,
           fe_has_intercept <- c(fe_has_intercept, include_int)
           slope_meta[[length(slope_meta) + 1L]] <-
             list(fe_index = length(fe_raw), values = as.numeric(values),
-                 include_intercept = include_int)
+                 include_intercept = include_int,
+                 shares_intercept = parsed$include_intercept && j > 1L)
           fe_labels <- c(fe_labels,
                          paste0(deparse1(parsed$fe_expr),
                                 if (include_int) "[" else "[[",
@@ -165,7 +166,6 @@ xhdfe <- function(fml, data = NULL,
       stop("`weights` must be a numeric vector with one entry per observation",
            call. = FALSE)
     }
-    weights <- as.numeric(weights)
   }
 
   # ---- group / individual -------------------------------------------------
@@ -223,13 +223,14 @@ xhdfe <- function(fml, data = NULL,
   if (!is.null(offset)) y_use <- y_use - offset[rows_used]
   X_use <- X[rows_used, , drop = FALSE]
   Z_use <- if (is.null(Z)) NULL else Z[rows_used, , drop = FALSE]
-  fes_use <- lapply(fe_raw, function(v) to_ids(subset_vec(v), "fixed effect"))
-  clusters_use <- lapply(cluster_list, function(v) to_ids(subset_vec(v), "cluster"))
-  weights_use <- subset_vec(weights)
+  fes_use <- lapply(fe_raw, sample_ids, rows = rows_used, label = "fixed effect")
+  clusters_use <- lapply(cluster_list, sample_ids, rows = rows_used, label = "cluster")
+  weights_use <- if (is.null(weights)) NULL else numeric_weights(weights[rows_used])
   slopes_use <- lapply(slope_meta, function(s) {
     list(fe_index = s$fe_index - 1L,  # 0-based for the C++ layer
          values = s$values[rows_used],
-         include_intercept = s$include_intercept)
+         include_intercept = s$include_intercept,
+         shares_intercept = s$shares_intercept)
   })
   group_use <- if (is.null(group_raw)) NULL else to_ids(subset_vec(group_raw), "group")
   individual_use <- if (is.null(individual_raw)) NULL else

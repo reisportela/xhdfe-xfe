@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.4.0  17dec2026}{...}
+{* *! version 1.4.3  31dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xhdfeakm" "help xhdfeakm"}{...}
 {vieweralsosee "xhdfegelbach" "help xhdfegelbach"}{...}
@@ -52,7 +52,9 @@ With {cmd:fweight}, row {it:i} stands for {it:w_i} identical person-year
 observations (the single-observation-worker rule counts person-years, so a
 single row with weight 2 or more is a T>1 worker). With {cmd:fweight},
 {cmd:r(n_obs_input)}, {cmd:r(n_obs_connected)}, and {cmd:r(n_obs)} count
-weighted person-years. The generated flag still marks input rows.
+weighted person-years. The weight expression is evaluated once on the rows
+selected by {it:if} and {it:in}, before further sample restrictions.
+The generated flag still marks input rows.
 
 {pstd}
 The result is deterministic: it does not depend on the number of threads,
@@ -63,9 +65,9 @@ component rather than by the physical row order of the data (since 2.14.2;
 the reference LeaveOutTwoWay leaves such ties undefined).
 
 {pstd}
-Worker and firm variables are numeric categorical identifiers. Codes outside
-the signed 32-bit range, and non-integer numeric labels, are compacted
-internally without changing the graph or the selected sample.
+Worker and firm variables are numeric categorical identifiers. Negative codes,
+codes above 2147483647 and non-integer labels are grouped by their exact stored
+values. Distinct labels remain distinct even when very close to an integer.
 
 
 {title:Options}
@@ -74,7 +76,11 @@ internally without changing the graph or the selected sample.
 observations in the leave-one-out connected set and zero for evaluated rows
 outside it. Rows excluded by {it:if}/{it:in} or missing worker/firm ids or weights remain
 missing; use {cmd:if newvar == 1}, not merely {cmd:if newvar}, in a subsequent
-command. {opt replace} drops an existing target before graph estimation.
+command. {opt replace} replaces an existing target with the exact name only
+once the flag is complete. Without {opt replace}, an existing target gives
+error r(110). A target used as an input, including in {it:if} or the weight
+expression, or as the time or panel variable, gives error r(198) with
+{opt replace}. A name in use by an internal temporary also gives error r(198).
 
 {phang}{opt threads(#)} sets the OpenMP request. Zero uses the automatic
 policy. A positive request bypasses workload heuristics and is limited only

@@ -134,7 +134,9 @@ if ("`adopath'" != "" & "`mode'" != "compare") {
 * controls on stderr show the route. XHDFE_SPARSE_RANK_VERIFY, a test hook outside the settings catalogue, is still
 * read from the process (verify leg).
 local leg_settings : environment SR_SETTINGS
-global XHDFE_OPTSETTINGS `"`leg_settings'"'
+* The settings that turn off the changes after 2.43.0, in a package that has them (24dec2026: later_switches.sh).
+local later_settings : environment XH_LATER_SETTINGS
+global XHDFE_OPTSETTINGS `"`leg_settings' `later_settings'"'
 display as text `"sparse_rank_contract settings: $XHDFE_OPTSETTINGS"'
 
 if ("`mode'" == "fit" | "`mode'" == "control") {
@@ -221,6 +223,17 @@ else if ("`mode'" == "compare") {
     generate byte same = value == value_b | (missing(value) & missing(value_b))
     replace same = 1 if cuda & inlist(what, "b", "V") & ///
         abs(value - value_b) <= 1e-7 * max(1, abs(value_b))
+    * 24dec2026: against an earlier package, the rounding of another build (later_compare.py beside this file says why).
+    if ("`other'" == "base") {
+        bysort tag what: egen double largest = max(abs(value_b))
+        generate byte rounding = !same & !missing(value, value_b) & ///
+            abs(value - value_b) <= 1e-11 * cond(inlist(what, "b", "V"), largest, max(1, abs(value_b)))
+        quietly levelsof what if rounding, local(rounded) clean
+        quietly count if rounding
+        display as text "within the rounding of another build: " r(N) " (`rounded')"
+        replace same = 1 if rounding
+        drop largest rounding
+    }
     list tag what i j value value_b if !same, noobs abbreviate(24)
     assert same
     * Never vacuous: every fit of the fit mode is there.

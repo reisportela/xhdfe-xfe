@@ -1,31 +1,65 @@
 # OpenMP release checklist
 
+## 2.47.0.20261231 gates
+
+The [validation record](../docs/releases/VALIDATION_2.47.0.20261231.md)
+describes the local Linux comparison of 30 December. Check the versioned
+builds and record the workflow runs and SHA-256 digests for the exact
+artefacts before signing off the following items.
+
+- [ ] Verify revision 20261231, package metadata and production source
+  parity. Check both plugin identities and rejection of an older plugin.
+- [ ] Exercise the local Linux OpenMP plugins with active workers, an
+  analytical reference and a large CPU fit. Confirm CUDA use on H100.
+- [ ] Check Python and R CPU and CUDA builds against the reference.
+  Record convergence, observed workers and numerical agreement.
+- [ ] Check preflight and version-tag builds for portable Linux CPU and
+  CUDA, Windows and both macOS slices. Verify OpenMP linkage, native
+  worker probes, Windows loading and macOS serial controls.
+- [ ] Compare the draft's Python and R packages, runtime libraries, source
+  archives, Stata descriptors and installer files with the build records.
+  Check the omission of the optional resident binaries from the site.
+- [ ] Run the exact draft Linux plugins in licensed Stata/MP on CPU and
+  H100. Check coefficients, inference, workers, CUDA use and revision.
+  Record separately any missing licensed Windows or macOS runs.
+- [ ] Verify a clean Stata installation, an upgrade, companion commands
+  and examples. Compare public assets and site files with the validated
+  draft after publication.
+
 ## 2.43.0.20261217 gates
 
 The checks below distinguish the Linux development build from the portable
-artifacts built by the release workflow. Record the workflow runs and the
-digests of the distributed binaries when closing the release.
+artifacts built by the release workflow.
 
-- [ ] Local Linux Stata/MP exercised both versioned plugins with two active
-  workers on CPU and verified device use on H100. The regression and
-  partial-out results matched an analytical panel of 1,048,576 observations.
-- [ ] The local Python and R CPU and CUDA builds passed the shared
-  analytical checks. The version update retained their native libraries.
-  The updated Python package and both installed R packages report 2.43.0.20261217.
-- [ ] Both plugins compiled without OpenMP, the configuration of the macOS
+- [x] Local Linux Stata/MP ran the full Stata suite with CUDA (75 blocks) on
+  both versioned plugins, with real device use on the H100.
+- [ ] The analytical panel of 1,048,576 observations was not run on the local
+  plugins for this release. It ran on the distributed plugins (below).
+- [x] The local Python CPU and CUDA modules and the R package were rebuilt
+  after the version update. With the options omitted, their CPU results were
+  bit for bit those of the reviewed implementation, and the CUDA results
+  stayed within the precision contract with confirmed device use.
+- [x] Both plugins compiled without OpenMP, the configuration of the macOS
   serial controls, before the preflight tag.
-- [ ] Confirm the portable Linux CPU and CUDA pairs, Windows loading and
-  worker checks, and native macOS OpenMP worker and serial controls for
-  arm64 and x86_64 on the exact release artifacts.
-- [ ] Verify the Python and R package receipts, runtime libraries, source
-  archives, Stata descriptors and installer files against the draft.
-- [ ] Exercise the draft Linux plugins in licensed Stata/MP on CPU and H100.
-  Check numerical agreement, workers, device use and version identity.
-- [ ] After publication, compare asset digests and the installed files from
-  the public Stata site with the validated draft.
+- [x] The version-tag workflow confirmed the portable Linux CPU and CUDA
+  pairs, Windows loading and worker checks, and native macOS OpenMP worker and
+  serial controls for arm64 and x86_64 on the exact release artifacts.
+- [x] The Python and R package receipts, runtime libraries, source archives,
+  Stata descriptors and installer files matched the draft.
+- [x] Licensed Linux Stata/MP exercised the draft plugins on CPU and on the
+  H100 with two workers: numerical agreement with the closed form on
+  1,048,576 observations, device use and version identity.
+- [x] With the draft site installed in the default `~/ado/plus` of a new
+  home, `xhdfeakm`, `xhdfeconnected`, `xhdfegelbach` and
+  `xhdfegelbachbootstrap` ran on the distributed plugins by default and with
+  `compatibility(environment)`; the plugin of the published 2.42.0 was refused
+  with `r(498)`.
+- [x] After publication, the asset digests and the installed files from the
+  public Stata site matched the validated draft.
+- [ ] Licensed Stata/MP on macOS arm64, macOS x86_64 and Windows is **NOT_RUN**.
+  The native plugin-interface probes are recorded in the workflow runs.
 
-Licensed Stata/MP checks on Windows and macOS remain **NOT_RUN** unless
-separately recorded. The native plugin-interface probes run independently.
+[Rehearsal 49848848903](https://github.com/reisportela/xhdfe-xfe/actions/runs/49848848903) · [Version tag 49863582632](https://github.com/reisportela/xhdfe-xfe/actions/runs/49863582632) · [Publication 49937486377](https://github.com/reisportela/xhdfe-xfe/actions/runs/49937486377) · [Build and tests of `main` 49937890836](https://github.com/reisportela/xhdfe-xfe/actions/runs/49937890836)
 
 [Validation and scope](../docs/releases/VALIDATION_2.43.0.20261217.md)
 

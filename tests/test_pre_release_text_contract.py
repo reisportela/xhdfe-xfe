@@ -96,6 +96,72 @@ class PreReleaseText(unittest.TestCase):
         self.assertLess(ado.index("global XFEPOUT_COMPAT_PLUGIN_INTERNAL"),
                         ado.index("capture noisily plugin call `plugin_prog' `plugin_varlist'"))
 
+    def auxiliary_call(self, command, ado):
+        """Locate the guarded task call and check the return code survives scalar restoration."""
+        arguments = {
+            "xhdfeakm": "`y' `worker_use' `firm_use' `fw_var' `control_vars' `effect_vars' `keepvar'",
+            "xhdfeconnected": "`worker_use' `firm_use' `fw_var' `keepvar'",
+            "xhdfegelbach": "`y' `x1' `x2vars' `commonfes_use' `fes_use' `cluster_use' `wpass' `samplepass'",
+        }
+        call = f"plugin call `plugin_prog' {arguments[command]} if `touse', \"`cfg'\""
+        lines = [line.strip() for line in re.sub(r"[ \t]*///\s*\n\s*", " ", ado).splitlines()
+                 if line.strip() and not line.lstrip().startswith(("//", "*"))]
+        # The two buildinfo probes are separate from the sole call that processes the data.
+        task = [i for i, line in enumerate(lines) if "plugin call " in line and '"task=buildinfo"' not in line]
+        self.assertEqual(len(task), 1)
+        start = task[0]
+        self.assertEqual(lines[start - 2:start + 1], ["nobreak {", "capture noisily break {", call])
+
+        # Gelbach's nested blocks share the indentation of the capture. Match the closing brace
+        # by depth, ignoring SMCL strings such as "{hline 78}".
+        depth = 1
+        for end in range(start + 1, len(lines)):
+            code = lines[end].split("//", 1)[0].strip()
+            depth += code.endswith("{") - code.startswith("}")
+            if depth == 0:
+                break
+        self.assertEqual(depth, 0)
+        prefix = "__xgel" if command == "xhdfegelbach" else "__xakm"
+        cleanup = [
+            "local rc = _rc",
+            "foreach name of local plugin_scalars {",
+            f'if ("`saved_`name\'\'" != "") scalar {prefix}_`name\' = scalar(`saved_`name\'\')',
+            f"else capture scalar drop {prefix}_`name'",
+            "}",
+        ]
+        if command == "xhdfegelbach":
+            cleanup.extend([
+                'if (!`rc\' & "`generate\'" != "") {',
+                "capture rename `sample_kept' `generate'",
+                "local rc = _rc",
+                "}",
+            ])
+        else:
+            cleanup.append("}")
+        cleanup.extend(["if (`rc') {", "return clear", "exit `rc'", "}"])
+        self.assertEqual(lines[end + 1:end + 1 + len(cleanup)], cleanup)
+        return ado.index("plugin call `plugin_prog' " + arguments[command].split()[0])
+
+    def test_the_ados_and_the_plugins_share_a_revision(self):
+        # A plugin of an earlier revision must be refused, not used under the new ado's version. Behaviour:
+        # tests/stata/plugin_revision_contract.do.
+        header = read("stata/include/xhdfe_stata_buildinfo.hpp")
+        revision = re.search(r'kPluginRevision = "(\d{8})";', header).group(1)
+        self.assertIn('{"_xhdfe_buildinfo_revision", kPluginRevision},', header)
+        for command in ("xhdfe", "xfepout", "xhdfeakm", "xhdfeconnected", "xhdfegelbach"):
+            with self.subTest(command=command):
+                ado = read(f"stata/{command}.ado")
+                name = "XFEPOUT" if command == "xfepout" else "XHDFE"
+                probe = branch(ado, f"if (!`plugin_bind_rc' | `\"${name}_PLUGIN_REVISION_INTERNAL\"' != "
+                                    f"`\"{revision} `plugin_path'\"') {{")
+                self.assertIn(f"if (_rc | \"`xhdfe_buildinfo_revision'\" != \"{revision}\") {{", probe)
+                self.assertIn("exit 498", probe)
+                if command in ("xhdfe", "xfepout"):
+                    call = ado.index("capture noisily plugin call `plugin_prog' `plugin_varlist'")
+                else:
+                    call = self.auxiliary_call(command, ado)
+                self.assertLess(ado.index(f"global {name}_PLUGIN_REVISION_INTERNAL"), call)
+
     def test_the_mlsmr_batch_borrows_the_settings_of_the_fit(self):
         source = read("src/fe_absorption.cpp")
         start = source.index("const AuditEnvironment* const batch_audit_environment = active_audit_environment();")
@@ -200,13 +266,26 @@ class PreReleaseText(unittest.TestCase):
                 self.assertIn("\"`xhdfe_buildinfo_aux_compat'\" != \"1\"", probe)
                 self.assertIn("exit 498", probe)
                 self.assertLess(ado.index("global XHDFE_AUX_COMPAT_PLUGIN_INTERNAL"),
-                                ado.index("capture noisily plugin call `plugin_prog' "))
+                                self.auxiliary_call(command, ado))
                 self.assertIn("{opt compat:ibility(mode)}", sthlp)
                 self.assertIn("{cmd:r(compatibility)}", sthlp)
-        # A refused plugin leaves the data as they were: replace drops the target only after the probe.
+        # A refused plugin must leave the existing target intact. Publish only the completed
+        # temporary flag, swapping the old target into a temporary name in a single rename.
         connected = read("stata/xhdfeconnected.ado")
-        self.assertLess(connected.index("global XHDFE_AUX_COMPAT_PLUGIN_INTERNAL"),
-                        connected.index("capture drop `generate'"))
+        call = self.auxiliary_call("xhdfeconnected", connected)
+        self.assertLess(connected.index("tempvar keepvar"), call)
+        self.assertLess(connected.index("quietly gen byte `keepvar' = . if `touse'"), call)
+        self.assertLess(connected.index("local oldname `generate'"), call)
+        self.assertLess(connected.index("tempvar backup"), call)
+        self.assertNotRegex(connected, r"(?m)^[^/\n]*\bdrop\b[^\n]*`(?:generate|oldname)'")
+        publish = branch(connected, "capture `output' {")
+        self.assertLess(connected.index("exit `rc'", call), connected.index("capture `output' {"))
+        self.assertEqual(publish.strip().splitlines()[-2:], [
+            '        if ("`oldname\'" == "") quietly rename `keepvar\' `generate\'',
+            "        else quietly rename (`oldname' `keepvar') (`backup' `generate')",
+        ])
+        self.assertEqual(re.findall(r"(?m)^\s*[^/\n]*\brename\b[^\n]*", connected),
+                         re.findall(r"(?m)^\s*[^/\n]*\brename\b[^\n]*", publish))
         boot = read("stata/xhdfegelbachbootstrap.ado")
         for options in ("point_options", "replicate_options"):
             self.assertIn(f"local {options} \"`{options}' compatibility(`compatibility')\"", boot)

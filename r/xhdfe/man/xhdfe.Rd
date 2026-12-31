@@ -140,7 +140,7 @@ estimation. The analogue of Stata's \code{if}/\code{in}.}
 \code{group(groupvar)}), e.g. a patent id. Accepts a one-sided formula
 (\code{~ patent}), a column name, or a vector. When supplied without
 \code{individual}, the regression runs on one representative row per
-group; see the \emph{Group-level outcomes with individual fixed
+group. Absorbed slopes are refused with \code{group}; see the \emph{Group-level outcomes with individual fixed
 effects} section.}
 
 \item{individual}{the individual identifier whose fixed effect is
@@ -171,7 +171,25 @@ contribution while \code{fe[[x]]} yields only the slope contribution,
 matching \code{reghdfe}'s layout. With the default
 \code{fe_recovery_method = "hybrid"}, the alphas are accumulated during
 absorption when feasible so recovery usually avoids a second sweep;
-\code{fe_tolerance} applies only to the fallback MAP recovery.
+\code{fe_tolerance} decides whether they are accepted as captured, and is
+the target of the recovery that completes them otherwise. Since 2.44.0, a
+\code{"reghdfe-comparable"} fit with \code{absorption_method = "auto"}
+goes first to the reduced-system tier when it meets the tier's conditions on
+the CPU, or those of the tier's CUDA variant on CUDA. A
+fit that the tier accepts has the coefficients, covariance and residuals of
+the fit with \code{save_fe = FALSE}. The effects are those that formed its
+residuals, so the outcome equals the fitted part, the effects and the
+residuals to rounding, or to about \code{fe_tolerance} when recovery sweeps
+had to complete the effects. In the other fits, the projection of the fit
+without saved effects replaces an effect-capturing sweep that stops above the
+floor of the mode (\code{1e-11} at the default tolerance) or needs more than
+200 iterations, and the sweep stops as soon as it is predicted to end that
+way; \code{iterations} then counts both solves, and can exceed
+\code{maxiter}. On the CPU, MLSMR completes the effects of a sweep that
+stopped early or needed more than 200 iterations, those of fits with
+instruments, and those that 200 recovery sweeps leave short of
+\code{fe_tolerance}. The identity then holds to about \code{1e-10} of the
+range of the outcome.
 Restrictions: not available together with both \code{group} and
 \code{individual}, nor with the LSMR-family absorption methods.}
 
@@ -368,11 +386,47 @@ exact projections of weighted designs whose effects have few levels, the exact
 sparse solve and the conjugate-gradient accelerator of small path-like
 two-way graphs, and the conjugate-gradient stage that can follow the GPU
 sweeps.
+In \code{"reghdfe-comparable"}, a CPU sweep chosen by \code{"auto"} can
+pass the precision certificate with a verified relative residual above
+\code{1e-11}, or below it after more than 200 iterations, when the residual
+says little about the error. In a weighted fit the residual is also computed
+with each level counted by its number of observations instead of its weight,
+and the larger of the two values decides: a few weights far above the others
+would hide the error of the remaining levels. MLSMR then solves the original data again, and its result is
+published if it converges and passes the same certificate; otherwise the
+sweep's result stands. When the sweep's own progress predicts a final
+residual above that level, MLSMR starts before the sweep ends. In a weighted
+fit the sweep goes on until the residual is at most \code{1e-11}, instead of
+giving way to MLSMR, when that is expected to take less work. When the
+largest weight in the sample is more than 65,536 times the smallest, a fit
+that the reduced-system tier below does not serve makes no sweep: MLSMR
+solves the data from the start, to a residual of \code{1e-14}. Since 2.44.0
+this retry serves fits with instruments, fits with \code{groupvar}, any
+number of fixed effects with or without weights, and every \code{tol} of at
+most \code{1e-8}. Earlier versions published the sweep for several of them,
+and on weakly connected data their coefficients could be more than
+\code{1e-8}, or their standard errors more than \code{1e-7} in relative
+terms, away from those of the same fit at \code{tol = 1e-12}. A fit with
+\code{groupvar} now takes the same route as without it, and one with
+\code{group} but not \code{individual} that of the regression on one
+observation per group. Fits with heterogeneous slopes or \code{individual}
+keep their own routes. On CUDA, since 2.44.0, the sweeps of the same fits end
+by the same rule, with a solver on the device instead of MLSMR: the
+reduced-system tier in a weighted fit with two to five fixed effects and no
+cache or mobility profile, LSMR in the others and when the tier declines. A
+solve that passes 200 iterations stops there, and if LSMR fails the sweep runs
+to its own end and stands. Weights more than \code{1e9} times
+others in the same levels can leave a CPU fit less exact. In tests on small
+panels \code{"auto"} kept a relative error of at most \code{1e-7} in the
+standard errors up to \code{1e9}; at \code{1e10}, one panel in ten of the
+hardest designs was off by up to \code{3e-6}, and at \code{1e12} up to half of
+them were, one by 3 per cent. A sweep requested by name can be wrong from
+\code{1e6} on, by a tenth of a standard error at \code{1e9}.
 Before the route chosen by \code{"auto"} runs, an ordinary fit with
 \code{tolerance_mode = "reghdfe-comparable"}, \code{convergence = "auto"},
-two to five fixed effects and no CUDA or Metal request (\code{backend}
-or \code{XHDFE_GPU_BACKEND}), and without weights, instruments,
-heterogeneous slopes, \code{save_fe}, \code{groupvar}, \code{group} or
+two or more fixed effects and no CUDA or Metal request (\code{backend}
+or \code{XHDFE_GPU_BACKEND}), and without
+heterogeneous slopes, \code{individual} or
 the writing of a mobility profile, eliminates exactly the fixed effect
 with the most levels and solves for the others by preconditioned
 conjugate gradients on the CPU, in at most \code{min(maxiter, 1500)}
@@ -389,18 +443,28 @@ at most \code{1e-11}; otherwise the attempt is discarded and the route
 runs from the original data with its own \code{maxiter} budget, as with
 the tier off. The attempt also declines (reason \code{"memory"}) when its
 working-memory estimate exceeds the larger of 1 GiB and 16 bytes per
-observation for each of the outcome, the regressors and the fixed
-effects. In panels whose units spend many consecutive periods in the
-same group (monthly employment panels, for example), the tier may work
-on those runs of periods instead of on every observation. The last
-digits of the results then differ from those of earlier versions, within
-the precision of the mode; the R package has no switch for it.
+observation for each column and each fixed effect. The columns are the
+outcome, the regressors and the weight; fewer than eight count as eight.
+Up to three effects count one by one; from four on, each pair counts.
+Weights double the count of effects, which stops at 24. In a weighted fit
+a column stops only when its moments, on the scale
+of the weights, meet the tolerance too, the \code{1e-11} also applies to the
+residual with each level counted by its observations, and the attempt
+declines (reason \code{"weights"}) when the largest weight is more than about
+\code{1e24} times the smallest, or when the eliminated effect leaves less than
+about \code{1e-12} of the weight of some level of the others.
 The \code{reduced_pcg_*} result fields report what happened;
 \code{reduced_pcg = FALSE} turns the tier off for a fit, and
 \code{XHDFE_REDUCED_PCG=0} for the process. The one exception to the
 condition of no CUDA request is the tier's CUDA variant, on by default
-since 2.37.0 (see \code{reduced_pcg_cuda}). \code{xhdfe_demean()}
-and the internal fits of the AKM and Gelbach functions never enter it.
+since 2.37.0, for two to five fixed effects without weights, instruments or
+\code{groupvar} (see \code{reduced_pcg_cuda}). With \code{save_fe = TRUE} the
+tier on the CPU runs before any effect-capturing sweep and supplies the
+effects. Before 2.44.0 it ran only after a certified sweep stopped above the
+floor of the mode, and excluded fits with weights, instruments, \code{groupvar},
+\code{group} or more than five fixed effects. \code{xhdfe_demean()}
+enters it since 2.44.0; the internal fits of the AKM and Gelbach functions
+never do.
 The design follows \code{fereg} 0.6.0 (Schmieder 2026); see the
 Acknowledgements of \code{\link{xhdfe-package}}.}
 
@@ -417,8 +481,9 @@ are capped at 1.}
 
 \item{fe_tolerance}{tolerance of the fixed-effect recovery used by
 \code{save_fe} (the analogue of Stata's \code{fetolerance()}); default
-\code{1e-6}. It is separate from \code{tol} and is only used when the
-MAP fallback recovery path runs.}
+\code{1e-6}. It is separate from \code{tol}. Effects captured during
+absorption are accepted when one more sweep would move none of them by more
+than this amount; otherwise the recovery runs until that holds.}
 
 \item{fe_recovery_method}{the fixed-effect recovery strategy for
 \code{save_fe}: \code{"hybrid"} (default; reuses alphas cached during
@@ -642,7 +707,8 @@ helpers. \code{NULL} follows the per-fit environment switches
 \code{XHDFE_EXPERIMENT_SLOPE_DIRECT},
 \code{XHDFE_EXPERIMENT_SLOPE_NETWORK}, \code{XHDFE_EXPERIMENT_SLOPE_SCHUR}
 in that order, each with value \code{1}, otherwise off.
-\code{"auto"} (CPU; three fixed effects and one slope with its intercept)
+\code{"auto"} (CPU; three fixed effects and one slope with its intercept
+or, since 2.44.0, two slopes on the same identifiers)
 starts with the standard absorber and makes at most one \code{"schur"}
 attempt when a trigger read between its iterations predicts a long run; a
 declined attempt leaves the absorber and its \code{maxiter} budget as they
@@ -675,7 +741,7 @@ environment never sets it. A fixed rule then decides whether the fit takes
 the runs: a \code{"reghdfe-comparable"} CPU fit with three additive
 effects, where the tier eliminates the largest, one of the other two has
 more than 256 levels and the other 65 to 256; up to eight columns, counting
-the outcome; no weights, slopes, saved effects, cache or mobility profile; a
+the outcome; no weights, slopes, cache or mobility profile; a
 joint factor too large for its budget with many iterations still ahead; and
 runs of at least eight periods on average. Where the runs do not act, the
 results are the same either way. Where they act, the last digits of the
@@ -686,7 +752,7 @@ earlier order of the sums.}
 reduced-system tier, as Stata's \code{reducedpcgsplit()}: a
 \code{"reghdfe-comparable"} CPU fit where the confirmed Chat stopping rule
 applies, with three absorbed effects, leaving one transposed effect and one
-of 2 to 64 levels after elimination; no weights, slopes or saved effects.
+of 2 to 64 levels after elimination; no weights or slopes.
 It applies to the search direction; residual replacement, stopping and the
 certificate use the original operator. Asking for it keeps the runs of
 \code{reduced_pcg_runs} out of the fit, also when the split then does not
@@ -760,7 +826,8 @@ are given where applicable).
     grouped fits.}
   \item{\code{nobs}}{number of observations used (\code{e(N)}).}
   \item{\code{nobs_full}}{observations before singleton dropping
-    (\code{e(N_full)}).}
+    (\code{e(N_full)}). With importance weights and \code{group} it counts
+    every row of a group instead of one.}
   \item{\code{num_singletons}}{singleton observations dropped
     (\code{e(num_singletons)}).}
   \item{\code{nobs_effective}, \code{nobs_full_effective},
@@ -1265,8 +1332,8 @@ outside the comparable contract against reghdfe at tolerance 1e-12
 public fixture). The dimensions are counted as the fit receives them,
 before redundant ones are removed. A weighted fit with \code{group} and
 without \code{individual} is the collapsed weighted fit and is routed too;
-its CPU fit runs, as before, without the routing retry and without the
-saved-effects projection (the \code{group} entry turns both off). With
+since 2.44.0 its CPU fit is that of the regression on one observation per
+group, with the routing retry and the saved-effects projection. With
 \code{individual} a fit keeps the GPU route and was not measured against
 the contract on CUDA; \code{xhdfe-fast}, unweighted fits and fits with one
 absorbed effect keep the GPU route. A routed fit takes the time of the CPU
@@ -1295,7 +1362,7 @@ a fit that requests CUDA.
 With \code{save_fe = TRUE} in Comparable mode, a fit can publish a
 separate certified within projection and recover the effects afterwards.
 Its outcome reconstruction is then limited by FE recovery accuracy.
-Explicit methods, IV, heterogeneous slopes and grouped fits can publish
+Explicit methods, IV with a GPU request, heterogeneous slopes and fits with \code{individual} can publish
 the effect-capturing sweep, whose accuracy is design-dependent.
 Ordinary CUDA fits with two to four weighted
 categorical effects or four unweighted effects check the fixed-effect moments.
@@ -1674,7 +1741,7 @@ stopifnot(mg$gpu_used == 1, mg$gpu_status == "used")
 }
 \references{
 Portela, Miguel, and Tiago Tavares. 2026. "xhdfe: High-dimensional fixed
-effects regression via a C++ backend." Version 2.43.0.
+effects regression via a C++ backend." Version 2.47.0.
 \url{https://github.com/reisportela/xhdfe-xfe}
 
 Correia, Sergio. 2016. "reghdfe: Estimating linear models with multi-way

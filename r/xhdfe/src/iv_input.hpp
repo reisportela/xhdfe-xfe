@@ -69,7 +69,7 @@ inline bool equal_products(const BinaryFactor& a, const BinaryFactor& b,
     return left.high == right.high && left.low == right.low;
 }
 
-inline bool proportional(const Eigen::MatrixXd& instruments, Eigen::Index a,
+inline bool proportional(const Eigen::Ref<const Eigen::MatrixXd>& instruments, Eigen::Index a,
                          Eigen::Index b, Eigen::Index pivot, int num_threads,
                          ParallelWorkObserver* observer) {
     const auto ap = factor(instruments(pivot, a));
@@ -111,7 +111,7 @@ inline bool proportional(const Eigen::MatrixXd& instruments, Eigen::Index a,
 // columns are removed. Zero columns and general linear dependencies retain
 // their existing treatment; numerical near-collinearity is never an omission.
 inline std::optional<Eigen::MatrixXd> remove_exact_proportional_instruments(
-    const Eigen::MatrixXd& instruments, int num_threads,
+    const Eigen::Ref<const Eigen::MatrixXd>& instruments, int num_threads,
     ParallelWorkObserver* observer) {
     const Eigen::Index n = instruments.rows(), k = instruments.cols();
     if (n == 0 || k < 2) return std::nullopt;

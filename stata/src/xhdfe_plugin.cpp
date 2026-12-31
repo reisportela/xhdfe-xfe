@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cerrno>
 #include <cctype>
+#include <cfloat>
 #include <cstdint>
 #include <cmath>
 #include <cstdlib>
@@ -22,22 +23,44 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#if defined(__linux__)
+#include <fstream>
+#include <sched.h>
+#include <time.h>
+#endif
 
 #include "hdfe/akm_kss.hpp"
+#include "hdfe/deterministic_parallel.hpp"
 #include "hdfe/hdfe_regressor_v11.hpp"
 #include "hdfe/ieee_bits.hpp"
 #include "hdfe/parallel_work_observer.hpp"
 #include "fe_absorption_cuda.hpp"
+#include "fe_read_facts.hpp"
 #include "fit_optimisation_log.hpp"
+#include "n1_checks.hpp"
 #include "network_device.hpp"
 #include "reduced_schur_pcg_entry.hpp"
+#include "ssor_auto_scope.hpp"
+#include "rcpu.hpp"
+#ifdef XHDFE_TIER_PRECODE
+#include "tier_precode.hpp"
+#endif
+#if defined(XHDFE_TIER_BUFFERS) || defined(XHDFE_STATA_BUILD_CPU)
+#include "tier_buffers.hpp"
+#endif
+#if LDBL_MANT_DIG == DBL_MANT_DIG
+#include "wide_float.hpp"
+#endif
+#include "xhdfe_akm_id.hpp"
 #include "xhdfe_stata_buildinfo.hpp"
 #include "xhdfe_wide_id_rank.hpp"
 
@@ -81,13 +104,14 @@ constexpr double kGroupConstantTol = 1e-12;
 [[noreturn]] void throw_with_prefix(const char* prefix, const std::string& msg);
 
 // The plugin performs categorical dense-ranking before HdfeRegressorV11 is
-// constructed.  Apply an explicit num_threads request to that preprocessing
-// too, then restore Stata's caller ICV on every normal/exceptional exit.
+// constructed. Start automatic Stata fits at capacity, leaving the core to
+// apply defaultthreads(), maxthreads(), row limits and coordination. Restore
+// the caller's ICVs on every exit, including a retry of the reader.
 class ScopedPluginThreadRequest {
 public:
-    explicit ScopedPluginThreadRequest(int requested) {
+    ScopedPluginThreadRequest(int requested, bool stata_fit) {
 #ifdef _OPENMP
-        if (requested <= 0) return;
+        if (requested < 0 || (requested == 0 && (!stata_fit || omp_in_parallel()))) return;
         if (requested > 1 && omp_in_parallel()) {
             throw std::runtime_error(
                 "xhdfe plugin: explicit num_threads > 1 cannot be guaranteed "
@@ -95,13 +119,13 @@ public:
         }
         previous_dynamic_ = omp_get_dynamic();
         previous_threads_ = omp_get_max_threads();
-        const int capacity = std::max(
-            1, std::min(omp_get_num_procs(), omp_get_thread_limit()));
+        const int capacity = hdfe::detail::runtime_thread_capacity();
         omp_set_dynamic(0);
-        omp_set_num_threads(std::max(1, std::min(requested, capacity)));
+        omp_set_num_threads(requested > 0 ? std::min(requested, capacity) : capacity);
         active_ = true;
 #else
         (void)requested;
+        (void)stata_fit;
 #endif
     }
 
@@ -193,6 +217,15 @@ bool plugin_cpu_profile_enabled() {
         return raw && *raw != '\0' && *raw != '0';
     });
 }
+
+#ifdef HDFE_USE_CUDA
+bool plugin_cuda_profile_enabled() {
+    return runtime_cached([] {
+        const char* raw = runtime_value("XHDFE_PROFILE_CUDA");
+        return raw && *raw != '\0' && *raw != '0';
+    });
+}
+#endif
 
 void plugin_cpu_profile_log_elapsed(
     const char* label,
@@ -307,6 +340,29 @@ struct ParsedArgs {
 
         if (argc == 1) {
             const std::string only = argv[0] ? argv[0] : "";
+            // Stata limits the plugin-call options string independently of
+            // local macros. The fit's complete packed configuration is kept
+            // in a local macro; the short argument carries its byte count.
+            constexpr char macro_prefix[] = "cfg_macro_v1_bytes=";
+            if (only.rfind(macro_prefix, 0) == 0) {
+                const char* first = only.c_str() + sizeof(macro_prefix) - 1;
+                char* end = nullptr;
+                errno = 0;
+                const long size = std::strtol(first, &end, 10);
+                constexpr long max_size = 1L << 20;
+                if (*first < '0' || *first > '9' || errno != 0 || *end != '\0' || size < 4 || size > max_size) {
+                    throw_with_prefix("xhdfe plugin: ", "invalid packed configuration byte count");
+                }
+                std::string packed(static_cast<std::size_t>(size) + 2U, '\0');
+                const auto rc = SF_macro_use(const_cast<char*>("_xhdfe_cfg_payload"), packed.data(), static_cast<int>(size + 2));
+                if (rc != 0 || std::strlen(packed.c_str()) != static_cast<std::size_t>(size) ||
+                    packed.rfind("cfg=", 0) != 0 || packed[static_cast<std::size_t>(size) - 1U] != ';') {
+                    throw_with_prefix("xhdfe plugin: ", "incomplete packed configuration transport");
+                }
+                packed.resize(static_cast<std::size_t>(size));
+                parse_packed(std::move(packed));
+                return;
+            }
             if (only.find(';') != std::string::npos || only.rfind("cfg=", 0) == 0) {
                 parse_packed(only);
                 return;
@@ -1085,8 +1141,9 @@ ObservationMap selected_observations() {
 constexpr double kMaxExactIntegerId = 9007199254740992.0;  // 2^53
 
 bool exact_int32_id(double value, int& out) {
-    if (value < static_cast<double>(std::numeric_limits<int>::min()) ||
-        value > static_cast<double>(std::numeric_limits<int>::max())) {
+    // Negative Stata category labels need the same dense coding as
+    // noninteger and wide labels: the core requires nonnegative IDs.
+    if (value < 0.0 || value > static_cast<double>(std::numeric_limits<int>::max())) {
         return false;
     }
     const int candidate = static_cast<int>(value);
@@ -1126,6 +1183,8 @@ struct FusedIdColumn {
     int* dest;
     bool validate_individual;
     bool exact_int32;
+    int coded = 0;  // distinct values if ranked in the fused read
+    int fe_index = -1;  // position in the final effects, excluding clusters
 };
 
 bool read_columns_fused(const ObservationMap& obs,
@@ -1183,6 +1242,24 @@ bool read_columns_fused(const ObservationMap& obs,
 // order of the messages stay those of the serial path.
 constexpr int kParallelReadBlockRows = 16384;
 constexpr int kParallelReadAutoMaxThreads = 16;
+constexpr char kParallelReadDynamic[] = "XHDFE_PARALLEL_READ_DYNAMIC";
+constexpr char kWideIdCodeInRead[] = "XHDFE_WIDE_ID_CODE_IN_READ";
+#ifdef HDFE_USE_CUDA
+constexpr char kCudaWarmup[] = "XHDFE_CUDA_WARMUP";
+#endif
+
+bool stata_read_switch_enabled(const char* key) {
+    // Keep the legacy reader without fit controls. Only Stata's fit or
+    // session can override the default, even in environment compatibility.
+    const auto* controls = hdfe::detail::active_runtime_controls();
+    if (!controls) return false;
+    const auto* setting = controls->find(key);
+    if (!setting || (setting->origin != hdfe::detail::RuntimeOrigin::Option &&
+                     setting->origin != hdfe::detail::RuntimeOrigin::StataGlobal)) return true;
+    opt::observe_setting(setting);
+    return setting->value == "1";
+}
+
 // A pass that reads fewer values than this (rows times variables) stays
 // serial: the whole read then costs under 20 ms. XHDFE_PARALLEL_READ_MIN_VALUES
 // replaces it; it is a test hook that lets the contract exercise the parallel
@@ -1231,14 +1308,17 @@ bool parallel_read_pretouch(int& source) {
 }
 
 // Hosts on which concurrent SF_vdata calls were qualified: every byte equal to
-// the serial read in every comparison of prototypes/stata_read_direct. The
-// table has one entry, the only one testable here: Linux x86-64, Stata 19 MP.
+// the serial read in every comparison of prototypes/stata_read_direct.
+// Qualified hosts: Linux x86-64, Stata 19 MP; Windows x86-64, Stata/MP 19.5
+// with the OpenMP build; and Apple arm64, Stata/MP 19.5 with the OpenMP build
+// (23dec2026), window and console, whose c(os) is "Unix".
 // The platform is the plugin's compile target; the rest are facts the ado
 // passes from c(os), c(machine_type), c(edition_real) and c(stata_version)
 // (19 and its point releases, StataNow 19.5 included). Anything missing or
 // different keeps the serial readers.
 bool parallel_read_host_qualified(const ParsedArgs& args) {
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__x86_64__) && (defined(__linux__) || (defined(_WIN64) && defined(_OPENMP)))) || \
+    (defined(__APPLE__) && defined(__aarch64__) && defined(_OPENMP))
     const std::optional<std::string> os = args.get_optional("host_os");
     const std::optional<std::string> machine = args.get_optional("host_machine");
     const std::optional<std::string> edition = args.get_optional("host_edition");
@@ -1246,13 +1326,74 @@ bool parallel_read_host_qualified(const ParsedArgs& args) {
     if (!os || !machine || !edition || !version) {
         return false;
     }
+    if (*edition != "MP") return false;
+#if defined(__APPLE__)
+    return *machine == "Mac (Apple Silicon)" && (*os == "MacOSX" || *os == "Unix") && *version == "19.5";
+#else
+    if (*machine != "PC (64-bit x86-64)") return false;
+#endif
+#if defined(__linux__)
     const bool stata19 = *version == "19" || version->rfind("19.", 0) == 0;
-    return *os == "Unix" && *machine == "PC (64-bit x86-64)" && *edition == "MP" && stata19;
+    return *os == "Unix" && stata19;
+#elif defined(_WIN64)
+    return *os == "Windows" && *version == "19.5";
+#endif
 #else
     (void)args;
     return false;
 #endif
 }
+
+// The second read (23dec2026). StataCorp does not document the accessor as safe
+// for several threads, and a wrong value would reach the estimates unseen. Where
+// this is on, a thread that has read a block reads it again and compares every
+// value; a difference discards the pass, the serial readers run in its place,
+// and no pass is parallel again until the session ends. When an earlier pass of
+// the same call has already been kept, the call starts again (ParallelReadRestart).
+// XHDFE_PARALLEL_READ_TWICE, exactly 0 or 1, replaces the built-in value: on for
+// Apple arm64, off on the hosts qualified before it.
+#if defined(__APPLE__)
+constexpr bool kParallelReadTwiceBuiltIn = true;
+#else
+constexpr bool kParallelReadTwiceBuiltIn = false;
+#endif
+
+bool parallel_read_twice() {
+    return runtime_cached([] { return opt::exact_switch("XHDFE_PARALLEL_READ_TWICE", kParallelReadTwiceBuiltIn); });
+}
+
+std::atomic<bool>& parallel_read_differed() {
+    static std::atomic<bool> differed{false};
+    return differed;
+}
+
+// Thrown before any estimate or write: stata_call runs again, and reads in series.
+struct ParallelReadRestart {};
+
+// The selected positions of a block enter a sum by this mix of their bits, so that
+// two selections with the same count and the same sum of positions still differ.
+std::uint64_t mixed_position(long long position) noexcept {
+    std::uint64_t z = static_cast<std::uint64_t>(position) + 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+// Test hook, read once per process: XHDFE_TEST_PARALLEL_READ_DIFFERENCE=select,
+// fused or wide makes the second read of that pass's last block differ.
+bool parallel_read_test_difference(const char* pass) {
+    static const std::string at = [] {
+        const char* raw = std::getenv("XHDFE_TEST_PARALLEL_READ_DIFFERENCE");
+        return std::string(raw ? raw : "");
+    }();
+    return at == pass;
+}
+
+bool same_word(double a, double b) noexcept {
+    return std::memcmp(&a, &b, sizeof(a)) == 0;
+}
+
+#include "rcpu_stata.hpp"
 
 // Variables the fused pass reads: y, the regressors, each absorb() variable
 // that is not a repeat of an earlier one (fe_dup_map), the slope variables, the
@@ -1288,12 +1429,216 @@ long long fused_read_variable_count(const ParsedArgs& args, int p, int nfe, int 
     return 1LL + p + fe_read + nslope + (has_weight ? 1 : 0) + cluster_read + ninst;
 }
 
+// One writer per slot. The calling thread inspects the slots only after the
+// region and reads the topology only after the read_fused timer has stopped.
+#if defined(__cpp_aligned_new) && __cpp_aligned_new >= 201606
+struct alignas(128) FusedReadSlot {
+#else
+struct FusedReadSlot {
+#endif
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point entry{}, start{}, finish{};
+    double cpu_start_ns = -1.0, cpu_finish_ns = -1.0;
+    int processor_start = -1, processor_finish = -1;
+    int blocks = 0;
+    long long rows = 0;
+
+    static double thread_ns() noexcept {
+#if defined(__linux__) && defined(CLOCK_THREAD_CPUTIME_ID)
+        timespec t{};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0 &&
+            t.tv_sec >= 0 && t.tv_nsec >= 0 && t.tv_nsec < 1000000000L)
+            return 1e9 * static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_nsec);
+#endif
+        return -1.0;
+    }
+
+    void begin() noexcept {
+#if defined(__linux__)
+        processor_start = sched_getcpu();
+#endif
+        cpu_start_ns = thread_ns();
+        start = Clock::now();
+    }
+
+#ifdef HDFE_USE_CUDA
+    // The start of CUDA is not part of what the read cost this thread.
+    void leave_out(Clock::time_point from, double cpu_from_ns) noexcept {
+        start += Clock::now() - from;
+        if (cpu_start_ns >= 0.0) cpu_start_ns += thread_ns() - cpu_from_ns;
+    }
+#endif
+
+    void end(int blocks_read) noexcept {
+        finish = Clock::now();
+        cpu_finish_ns = thread_ns();
+#if defined(__linux__)
+        processor_finish = sched_getcpu();
+#endif
+        blocks = blocks_read;
+    }
+};
+
+struct FusedReadProfile {
+    using Clock = FusedReadSlot::Clock;
+    std::vector<FusedReadSlot> slots;
+    Clock::time_point launch{};
+    bool twice = false;
+    bool anomaly = false;
+    long long dynamic_chunk = 0;
+
+    void prepare(int threads, bool read_twice) noexcept {
+        twice = read_twice;
+        try {
+            if (!plugin_cpu_profile_enabled()) return;
+            slots.resize(static_cast<std::size_t>(threads));
+        } catch (...) {
+            return;
+        }
+        launch = Clock::now();
+    }
+
+    // Count threads, including both members of a pair, at each snapshot.
+    // A processor number alone cannot identify its physical core.
+    int shared_threads(int team, bool at_start) const noexcept {
+#if defined(__linux__)
+        try {
+            std::unordered_map<std::string, int> siblings;
+            for (int i = 0; i < team; ++i) {
+                const auto& slot = slots[static_cast<std::size_t>(i)];
+                const int cpu = at_start ? slot.processor_start : slot.processor_finish;
+                if (cpu < 0) return -1;
+                std::ifstream topology("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+                                       "/topology/thread_siblings_list");
+                std::string core;
+                if (!std::getline(topology, core) || core.empty()) return -1;
+                ++siblings[core];
+            }
+            int shared = 0;
+            for (const auto& core : siblings)
+                if (core.second > 1) shared += core.second;
+            return shared;
+        } catch (...) {
+            return -1;
+        }
+#else
+        (void)team;
+        (void)at_start;
+        return -1;
+#endif
+    }
+
+    static void distribution(std::ostream& out, const char* name, std::vector<double>& values,
+                             const char* unit) {
+        std::sort(values.begin(), values.end());
+        const std::size_t middle = values.size() / 2;
+        const double median = (values[(values.size() - 1) / 2] + values[middle]) * 0.5;
+        out << ' ' << name << "_min" << unit << '=' << values.front()
+            << ' ' << name << "_median" << unit << '=' << median
+            << ' ' << name << "_max" << unit << '=' << values.back();
+    }
+
+    void report(int team, int workers, int rows, long long values, long long blocks, bool done) const noexcept {
+        try {
+            std::ostringstream out;
+            out.imbue(std::locale::classic());
+            out.precision(10);
+            out << "plugin_profile label=read_fused_threads team=" << team << " workers=" << workers
+                << " blocks=" << blocks << " twice=" << twice
+                << " dynamic=" << (dynamic_chunk > 0) << " chunk=" << dynamic_chunk;
+            if (anomaly) {
+                out << " status=anomaly";
+            } else if (!done || team < 1 || workers != team || rows < 1 || values < 1 || values % rows != 0 ||
+                       slots.size() < static_cast<std::size_t>(team)) {
+                out << " status=unavailable";
+            } else {
+                summarise(out, team, rows, values, blocks);
+            }
+            out << '\n';
+            std::fputs(out.str().c_str(), stderr);
+        } catch (...) {
+            std::fputs("plugin_profile label=read_fused_threads status=unavailable\n", stderr);
+        }
+    }
+
+    void summarise(std::ostream& out, int team, int rows, long long values, long long blocks) const {
+        std::vector<double> starts, finishes, wall_costs, cpu_costs;
+        double opening_ms = 0.0, wall_ns = 0.0, cpu_ns = 0.0;
+        long long processed_blocks = 0, processed_rows = 0;
+        const double calls_per_row = static_cast<double>(values / rows) * (twice ? 2 : 1);
+        for (int i = 0; i < team; ++i) {
+            const auto& slot = slots[static_cast<std::size_t>(i)];
+            // The thread that owns the last block also owns its short tail.
+            processed_blocks += slot.blocks;
+            processed_rows += slot.rows;
+            if (slot.blocks <= 0 || slot.rows <= 0 || slot.entry < launch ||
+                slot.start < slot.entry || slot.finish <= slot.start) {
+                out << " status=unavailable";
+                return;
+            }
+            const double calls = slot.rows * calls_per_row;
+            using Ms = std::chrono::duration<double, std::milli>;
+            opening_ms = std::max(opening_ms, Ms(slot.entry - launch).count());
+            starts.push_back(Ms(slot.start - launch).count());
+            finishes.push_back(Ms(slot.finish - launch).count());
+            const double wall = std::chrono::duration<double, std::nano>(slot.finish - slot.start).count();
+            wall_ns += wall;
+            wall_costs.push_back(wall / calls);
+            if (slot.cpu_start_ns >= 0.0 && slot.cpu_finish_ns > slot.cpu_start_ns) {
+                const double cpu = slot.cpu_finish_ns - slot.cpu_start_ns;
+                cpu_ns += cpu;
+                cpu_costs.push_back(cpu / calls);
+            }
+        }
+        if (processed_blocks != blocks || processed_rows != rows) {
+            out << " status=unavailable";
+            return;
+        }
+        const double last = *std::max_element(finishes.begin(), finishes.end());
+        double wait_ms = 0.0;
+        for (double finish : finishes) wait_ms += last - finish;
+        out << " status=ok values=" << values << " opening_ms=" << opening_ms
+            << " wall_sum_ms=" << wall_ns / 1e6
+            << " wait_mean_ms=" << wait_ms / team << " wait_sum_ms=" << wait_ms;
+        distribution(out, "start", starts, "_ms");
+        distribution(out, "end", finishes, "_ms");
+        distribution(out, "wall_ns_per_value", wall_costs, "");
+        if (cpu_costs.size() == static_cast<std::size_t>(team)) {
+            out << " cpu_sum_ms=" << cpu_ns / 1e6 << " cpu_wall_ratio=" << cpu_ns / wall_ns;
+            distribution(out, "cpu_ns_per_value", cpu_costs, "");
+        } else {
+            out << " cpu_sum_ms=unavailable cpu_wall_ratio=unavailable cpu_ns_per_value=unavailable";
+        }
+        for (bool at_start : {true, false}) {
+            out << (at_start ? " shared_threads_start=" : " shared_threads_end=");
+            const int shared = shared_threads(team, at_start);
+            if (shared < 0) out << "unavailable";
+            else out << shared;
+        }
+    }
+};
+
+#ifdef HDFE_USE_CUDA
+// The start of CUDA (hdfe::detail::cuda_warmup) beside the fused read, for the
+// first fit of the process on the device. The calling thread makes it, as it
+// makes every call to CUDA, inside the region of the read: after its first
+// block, while the other members of the team share the rest; then it goes on
+// reading. No thread is added, the team and its workers are those of any other
+// read, and the region ends only when the start has ended, however the read went.
+struct CudaStartBesideRead {
+    bool asked = false;  // by the fit, before its read
+    bool done = false;   // by the read, on a team with dynamic scheduling
+    hdfe::detail::CudaWarmupClocks clocks;
+};
+#endif
+
 // What one stata_call decides about the parallel read, then what happened.
 struct ParallelReadPlan {
     bool allowed = false;  // every condition except the size and team of a pass
     const char* reason = "";
     int marker_var = 0;
     int requested_threads = 0;
+    int sort_limit = 0;  // automatic Stata controls, including on the column reader
     // A regressor built from the fit's own options and threading resolves the
     // team of each pass (see parallel_read_team).
     const HdfeRegressorV11* core = nullptr;
@@ -1303,23 +1648,36 @@ struct ParallelReadPlan {
     bool pretouch = true;
     int pretouch_source = 3;       // 1 the fit's request (read_pretouch), 2 the environment, 3 built-in
     bool select_parallel = false;  // the parallel selection ran, kept or not
+    const char* select_reason = "not_reached";
+    int select_core_threads = 0;
+    int select_requested_team = 0;
     int select_team = 1;           // team observed in the selection; 1 when serial
     int select_workers = 0;        // threads of that team that scanned a block
+    int select_count_team = 0, select_count_workers = 0;
+    int select_fill_team = 0, select_fill_workers = 0;
     bool select_fallback = false;
     long long read_values = 0;
     long long read_blocks = 0;
     int read_core_threads = 0;  // the fit's team for the selected rows
+    int read_requested_team = 0;
+    const char* read_reason = "not_reached";
+    const char* read_limit_reason = "none";
     int read_team = 1;          // team observed in the read; 1 when serial
     int read_workers = 0;       // threads of that team that read a block
     bool read_used = false;
     bool read_fallback = false;
+    FusedReadProfile read_profile;
+#ifdef HDFE_USE_CUDA
+    CudaStartBesideRead cuda;
+#endif
     long long kept_pretouch_stores = 0;
-    // The team read of wide identifier columns (read_wide_id_on_team), kept or
-    // discarded: the largest team observed and the most active workers of its
-    // read, ordering and rank regions, over all the columns it took.
+    // Both wide-ID paths contribute to these maxima, including the column
+    // reader's GNU sort. The reader-only counters exclude sorting.
     bool wide_ran = false;
     int wide_team = 0;
     int wide_workers = 0;
+    int wide_reader_team = 0;
+    int wide_reader_workers = 0;
 };
 
 long long& pretouch_stores();  // round 09, E.5 (defined with the touch helpers below)
@@ -1367,6 +1725,8 @@ ParallelReadPlan plan_parallel_read(const ParsedArgs& args, int marker_var,
         plan.reason = "alias_variables";
     } else if (forced != 1 && !parallel_read_host_qualified(args)) {
         plan.reason = "host_not_qualified";
+    } else if (parallel_read_differed().load()) {
+        plan.reason = "read_difference";
     } else {
 #ifdef _OPENMP
         plan.allowed = true;
@@ -1374,6 +1734,9 @@ ParallelReadPlan plan_parallel_read(const ParsedArgs& args, int marker_var,
 #else
         plan.reason = "openmp_unavailable";
 #endif
+    }
+    if (!plan.allowed) {
+        plan.select_reason = plan.read_reason = forced == 0 ? "switch_off" : plan.reason;
     }
     return plan;
 }
@@ -1405,6 +1768,16 @@ int parallel_read_team(const ParallelReadPlan& plan, long long rows, long long b
         team = std::min<long long>(team, kParallelReadAutoMaxThreads);
     }
     return static_cast<int>(std::max<long long>(1, team));
+}
+
+const char* serial_read_reason(const ParallelReadPlan& plan, long long values, long long blocks,
+                               int core_threads) noexcept {
+    if (!plan.allowed) return plan.read_reason;
+    if (plan.requested_threads == 1) return "numthreads_one";
+    if (values < plan.min_values) return "min_values";
+    if (core_threads < 1) return "thread_resolution";
+    if (blocks <= 1) return "one_block";
+    return plan.requested_threads > 1 ? "runtime_capacity" : "auto_policy";
 }
 
 // Package D (round 09, E.5): the stores the calling thread made to touch the
@@ -1444,19 +1817,25 @@ void touch_destination_pages(T* data, int count) {
 // `workers_active` receives the number of threads that scanned at least one
 // block of the range.
 bool selected_by_marker_parallel(int marker_var, int threads, ObservationMap& out,
-                                 int& team_observed, int& workers_active) {
+                                 int& team_observed, int& workers_active,
+                                 int& fill_team_observed, int& fill_workers_observed) {
     const int in1 = SF_in1();
     const int in2 = SF_in2();
     out = ObservationMap{};
     out.in1 = in1;
-    team_observed = 1;
+    team_observed = 0;
     workers_active = 0;
+    fill_team_observed = fill_workers_observed = 0;
     if (in2 < in1) {
         return true;
     }
     const long long total = static_cast<long long>(in2) - in1 + 1;
     const long long blocks = (total + kParallelReadBlockRows - 1) / kParallelReadBlockRows;
     std::vector<long long> counts(static_cast<std::size_t>(blocks), 0);
+    // With the second read: the positions selected in each block (mixed_position), which the fill pass must find again.
+    const bool twice = parallel_read_twice();
+    const bool test_difference = twice && parallel_read_test_difference("select");
+    std::vector<std::uint64_t> places(twice ? static_cast<std::size_t>(blocks) : 0, 0);
     std::atomic<int> failed{0};
     std::atomic<int> active{0};
     int team = 1;
@@ -1482,6 +1861,7 @@ bool selected_by_marker_parallel(int marker_var, int threads, ObservationMap& ou
             const long long lo = b * kParallelReadBlockRows;
             const long long hi = std::min(total, lo + kParallelReadBlockRows);
             long long count = 0;
+            std::uint64_t place = 0;
             for (long long r = lo; r < hi; ++r) {
                 ST_double z = 0.0;
                 if (SF_vdata(marker_var, in1 + static_cast<int>(r), &z)) {
@@ -1489,8 +1869,23 @@ bool selected_by_marker_parallel(int marker_var, int threads, ObservationMap& ou
                     break;
                 }
                 count += z != 0.0 ? 1 : 0;
+                place += z != 0.0 ? mixed_position(r) : 0;
             }
             counts[static_cast<std::size_t>(b)] = count;
+            if (twice && !failed.load(std::memory_order_relaxed)) {
+                places[static_cast<std::size_t>(b)] = place;
+                bool same = !(test_difference && b == blocks - 1);
+                for (long long r = lo; r < hi; ++r) {
+                    ST_double z = 0.0;
+                    same &= !SF_vdata(marker_var, in1 + static_cast<int>(r), &z);
+                    count -= z != 0.0 ? 1 : 0;
+                    place -= z != 0.0 ? mixed_position(r) : 0;
+                }
+                if (!same || count != 0 || place != 0) {
+                    parallel_read_differed().store(true);
+                    failed.store(1, std::memory_order_relaxed);
+                }
+            }
         }
         if (blocks_scanned > 0) {
             active.fetch_add(1, std::memory_order_relaxed);
@@ -1516,41 +1911,236 @@ bool selected_by_marker_parallel(int marker_var, int threads, ObservationMap& ou
         return true;
     }
     out.obs.resize(static_cast<std::size_t>(selected));
+    std::atomic<int> fill_active{0};
+    int fill_team = 1;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(threads)
+#pragma omp parallel num_threads(threads)
 #endif
-    for (long long b = 0; b < blocks; ++b) {
-        if (failed.load(std::memory_order_relaxed)) {
-            continue;
-        }
-        const long long lo = b * kParallelReadBlockRows;
-        const long long hi = std::min(total, lo + kParallelReadBlockRows);
-        long long cursor = offset[static_cast<std::size_t>(b)];
-        const long long end = offset[static_cast<std::size_t>(b) + 1];
-        for (long long r = lo; r < hi; ++r) {
-            ST_double z = 0.0;
-            if (SF_vdata(marker_var, in1 + static_cast<int>(r), &z)) {
-                failed.store(1, std::memory_order_relaxed);
-                break;
+    {
+#ifdef _OPENMP
+#pragma omp single
+        fill_team = omp_get_num_threads();
+#endif
+        int blocks_scanned = 0;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for (long long b = 0; b < blocks; ++b) {
+            if (failed.load(std::memory_order_relaxed)) {
+                continue;
             }
-            if (z != 0.0) {
-                if (cursor == end) {
-                    // The marker changed between the passes: never write
-                    // into the slots of another block.
+            ++blocks_scanned;
+            const long long lo = b * kParallelReadBlockRows;
+            const long long hi = std::min(total, lo + kParallelReadBlockRows);
+            long long cursor = offset[static_cast<std::size_t>(b)];
+            const long long end = offset[static_cast<std::size_t>(b) + 1];
+            std::uint64_t place = 0;
+            for (long long r = lo; r < hi; ++r) {
+                ST_double z = 0.0;
+                if (SF_vdata(marker_var, in1 + static_cast<int>(r), &z)) {
                     failed.store(1, std::memory_order_relaxed);
                     break;
                 }
-                out.obs[static_cast<std::size_t>(cursor++)] = in1 + static_cast<int>(r);
+                if (z != 0.0) {
+                    if (cursor == end) {
+                        // The marker changed between the passes: never write
+                        // into the slots of another block.
+                        if (twice) parallel_read_differed().store(true);
+                        failed.store(1, std::memory_order_relaxed);
+                        break;
+                    }
+                    out.obs[static_cast<std::size_t>(cursor++)] = in1 + static_cast<int>(r);
+                    if (twice) place += mixed_position(r);
+                }
+            }
+            if (cursor != end) failed.store(1, std::memory_order_relaxed);
+            if (twice && (cursor != end || place != places[static_cast<std::size_t>(b)])) {
+                parallel_read_differed().store(true);
+                failed.store(1, std::memory_order_relaxed);
             }
         }
-        if (cursor != end) {
-            failed.store(1, std::memory_order_relaxed);
-        }
+        if (blocks_scanned > 0) fill_active.fetch_add(1, std::memory_order_relaxed);
     }
+    fill_team_observed = fill_team;
+    fill_workers_observed = fill_active.load();
     return !failed.load();
 }
 
-// The fused pass in blocks of kParallelReadBlockRows rows, schedule(static):
+// The second read of a block of the fused pass: every value against the one in its
+// destination. A wide identifier has none (its column reader reads it later):
+// there must be as many as the first time.
+bool block_reads_same(const ObservationMap& obs, const std::vector<FusedDoubleColumn>& doubles,
+                      const std::vector<FusedIdColumn>& ids, int lo, int hi, long long wide_first) {
+    bool same = true;
+    long long wide = 0;
+    for (int i = lo; i < hi; ++i) {
+        const int obs_no = obs.obs_no(i);
+        for (const FusedDoubleColumn& column : doubles) {
+            ST_double z = 0.0;
+            same &= !SF_vdata(column.var_idx, obs_no, &z) && same_word(z, column.dest[i]);
+        }
+        for (const FusedIdColumn& column : ids) {
+            ST_double z = 0.0;
+            int id = 0;
+            same &= !SF_vdata(column.var_idx, obs_no, &z);
+            if (exact_int32_id(z, id)) same &= id == column.dest[i];
+            else ++wide;
+        }
+    }
+    return same && wide == wide_first;
+}
+
+long long wide_id_read_test_anomaly_block();
+
+// Each block owns its local codes and its boundary. A descent cancels only
+// this column. The caller still checks every value before calling add().
+struct WideCodeCandidate {
+    struct alignas(alignof(FusedReadSlot)) Block {
+        double first = 0, last = 0;
+        int breaks = 0, base = 0;
+        bool ok = false;
+    };
+    std::vector<Block> blocks;
+    std::atomic<bool> stop{false};
+
+    explicit WideCodeCandidate(long long count) : blocks(static_cast<std::size_t>(count)) {}
+
+    void add(long long b, int i, int lo, double z, int* dest) noexcept {
+        if (stop.load(std::memory_order_relaxed)) return;
+        auto& block = blocks[static_cast<std::size_t>(b)];
+        if (i == lo) {
+            block.first = z;
+            block.ok = true;
+        } else if (z < block.last) {
+            block.ok = false;
+            stop.store(true, std::memory_order_relaxed);
+            return;
+        } else if (z != block.last) {
+            ++block.breaks;
+        }
+        block.last = z;
+        dest[i] = block.breaks;
+    }
+
+    int finish(int n, int team, int* dest) {
+        if (team <= 1 || stop.load() || !blocks.front().ok) return 0;
+        for (std::size_t b = 1; b < blocks.size(); ++b) {
+            auto& current = blocks[b];
+            const auto& previous = blocks[b - 1];
+            if (!current.ok || current.first < previous.last) return 0;
+            current.base = previous.base + previous.breaks + (current.first != previous.last);
+        }
+        const long long count = static_cast<long long>(blocks.size());
+        ParallelWorkObserver observer;
+        observer.begin_region(team);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(team)
+#endif
+        for (long long b = 0; b < count; ++b) {
+            observer.observe_work();
+            const long long lo = b * kParallelReadBlockRows;
+            const long long hi = std::min<long long>(n, lo + kParallelReadBlockRows);
+            const int base = blocks[static_cast<std::size_t>(b)].base;
+            for (long long i = lo; i < hi; ++i) dest[i] += base;
+        }
+        observer.end_region();
+        if (observer.max_team_size() != team || observer.active_workers() != team) return 0;
+        return blocks.back().base + blocks.back().breaks + 1;
+    }
+};
+
+using WideCandidates = std::vector<std::unique_ptr<WideCodeCandidate>>;
+
+WideCandidates wide_candidates(const ObservationMap& obs, const std::vector<FusedIdColumn>& ids,
+                               long long blocks, bool pretouch, bool twice) {
+    if (pretouch || twice || ids.empty() || wide_id_read_test_anomaly_block() >= 0 ||
+        !stata_read_switch_enabled(kWideIdCodeInRead)) return {};
+    WideCandidates candidates;
+    try {
+        for (std::size_t k = 0; k < ids.size(); ++k) {
+            for (int i : {0, obs.n - 1}) {
+                double z = 0.0;
+                int id = 0;
+                if (SF_vdata(ids[k].var_idx, obs.obs_no(i), &z) || !std::isfinite(z) ||
+                    !(z < SV_missval) || exact_int32_id(z, id)) continue;
+                if (candidates.empty()) {
+                    // A probe never registers WideRead. Only the column reader
+                    // may consult the live switch or publish its diagnostics.
+                    const auto* controls = hdfe::detail::active_runtime_controls();
+                    const auto* setting = controls->find("XHDFE_WIDE_ID_READ");
+                    if (setting ? setting->value == "0" : controls->legacy_environment()) return {};
+                    candidates.resize(ids.size());
+                }
+                candidates[k] = std::make_unique<WideCodeCandidate>(blocks);
+                break;
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+    return candidates;
+}
+
+// The optional table belongs to this read only. Each block has one writer.
+struct alignas(alignof(FusedReadSlot)) FeReadBlock {
+    int first = 0, last = 0, low = 0, high = 0, rows = 0;
+    bool ascending = true;
+
+    void summarise(const int* values, int count) noexcept {
+        int minimum = values[0], maximum = values[0], descent = 0;
+#if defined(_OPENMP) && _OPENMP >= 201307
+#pragma omp simd reduction(min : minimum) reduction(max : maximum) reduction(| : descent)
+#endif
+        for (int i = 1; i < count; ++i) {
+            minimum = std::min(minimum, values[i]);
+            maximum = std::max(maximum, values[i]);
+            descent |= static_cast<int>(values[i] < values[i - 1]);
+        }
+        first = values[0];
+        last = values[count - 1];
+        low = minimum;
+        high = maximum;
+        rows = count;
+        ascending = descent == 0;
+    }
+};
+
+hdfe::detail::FeReadFact merge_fe_blocks(const std::vector<FeReadBlock>& blocks,
+                                         const int* raw, int n) noexcept {
+    hdfe::detail::FeReadFact fact{raw, n, std::numeric_limits<int>::max(), 0, true};
+    int previous = 0;
+    long long rows = 0;
+    for (const auto& block : blocks) {
+        const int expected = static_cast<int>(std::min<long long>(kParallelReadBlockRows, n - rows));
+        if (block.rows != expected || expected <= 0) return {};
+        fact.min_id = std::min(fact.min_id, block.low);
+        fact.max_id = std::max(fact.max_id, block.high);
+        fact.ascending = fact.ascending && block.ascending && (!rows || block.first >= previous);
+        previous = block.last;
+        rows += block.rows;
+    }
+    return rows == n ? fact : hdfe::detail::FeReadFact{};
+}
+
+bool prepare_fe_read_facts(hdfe::detail::FeReadFacts& facts, int effects) {
+    const auto* controls = hdfe::detail::active_runtime_controls();
+    if (!controls) return false;
+    const auto* setting = controls->find(hdfe::detail::kFeReadFacts);
+    if (setting && (setting->origin == hdfe::detail::RuntimeOrigin::Option ||
+                    setting->origin == hdfe::detail::RuntimeOrigin::StataGlobal)) {
+        opt::observe_setting(setting);
+        if (setting->value == "off") return false;
+        facts.verify = setting->value == "verify";
+    }
+    try {
+        facts.columns.resize(static_cast<std::size_t>(effects));
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    return true;
+}
+
+// The fused pass in blocks of kParallelReadBlockRows rows:
 // each thread reads every variable of its rows into the final destinations
 // (disjoint writes), with the value checks of read_columns_fused. An
 // identifier column holding a value outside exact int32 is flagged and, as in
@@ -1560,13 +2150,53 @@ bool selected_by_marker_parallel(int marker_var, int threads, ObservationMap& ou
 bool read_columns_fused_parallel(const ObservationMap& obs,
                                  const std::vector<FusedDoubleColumn>& doubles,
                                  std::vector<FusedIdColumn>& ids, int threads, bool pretouch,
-                                 int& team_observed, int& workers_active) {
+                                 [[maybe_unused]] bool use_dynamic, int& team_observed, int& workers_active,
+                                 FusedReadProfile& profile, hdfe::detail::FeReadFacts* facts
+#ifdef XHDFE_TIER_PRECODE
+                                 , hdfe::detail::TierPrecode* precode = nullptr
+#endif
+#ifdef HDFE_USE_CUDA
+                                 , [[maybe_unused]] CudaStartBesideRead* cuda = nullptr
+#endif
+                                 ) {
     const ST_double missval = SV_missval;
     const int n = obs.n;
     const long long blocks =
         (static_cast<long long>(n) + kParallelReadBlockRows - 1) / kParallelReadBlockRows;
     const std::size_t nd = doubles.size();
     const std::size_t ni = ids.size();
+#ifdef XHDFE_TIER_PRECODE
+    std::unique_ptr<hdfe::detail::PrecodeCollector> collector;
+    const char* precode_reason = "scope";
+    int probes = 0;
+    const bool precode_audit = precode && precode->audit;
+    if (precode && ni == hdfe::detail::kPrecodeEffects && obs.contiguous && n > 1) {
+        std::array<int, hdfe::detail::kPrecodeEffects> first{};
+        std::array<const int*, hdfe::detail::kPrecodeEffects> raw{};
+        int last = 0;
+        const auto read_anchor = [&](int column, int row, int& out) {
+            ST_double value = 0.0;
+            ++probes;
+            return !SF_vdata(ids[column].var_idx, obs.obs_no(row), &value) &&
+                hdfe::detail::ieee_finite(value) && value < missval && exact_int32_id(value, out) && out >= 0;
+        };
+        bool ok = true;
+        for (int d = 0; d < hdfe::detail::kPrecodeEffects && ok; ++d) {
+            raw[d] = ids[d].dest;
+            ok = read_anchor(d, 0, first[d]);
+        }
+        ok = ok && read_anchor(0, n - 1, last);
+        precode_reason = "anchor";
+        if (ok) {
+            try {
+                collector = std::make_unique<hdfe::detail::PrecodeCollector>(
+                    *precode, n, static_cast<int>(blocks), kParallelReadBlockRows, threads, raw, first, last);
+                if (!collector->prepared()) { collector.reset(); precode_reason = "budget_or_bounds"; }
+            } catch (...) { collector.reset(); precode_reason = "allocation"; }
+        }
+        if (!collector) precode->discard();
+    }
+#endif
     if (pretouch) {
         for (const FusedDoubleColumn& column : doubles) {
             touch_destination_pages(column.dest, n);
@@ -1579,32 +2209,67 @@ bool read_columns_fused_parallel(const ObservationMap& obs,
     for (std::atomic<int>& flag : wide) {
         flag.store(0, std::memory_order_relaxed);
     }
+    const bool twice = parallel_read_twice();
+    const bool test_difference = twice && parallel_read_test_difference("fused");
+    const auto candidates = wide_candidates(obs, ids, blocks, pretouch, twice);
+    std::vector<std::vector<FeReadBlock>> fe_blocks;
+    if (facts) {
+        try {
+            fe_blocks.resize(ni);
+            for (std::size_t k = 0; k < ni; ++k) {
+                if (ids[k].fe_index >= 0 && (candidates.empty() || !candidates[k]))
+                    fe_blocks[k].resize(static_cast<std::size_t>(blocks));
+            }
+        } catch (const std::bad_alloc&) {
+            fe_blocks.clear();
+            facts->columns.clear();
+        }
+    }
     std::atomic<int> anomaly{0};
     std::atomic<int> active{0};
     int team = 1;
+    profile.prepare(threads, twice);
 #ifdef _OPENMP
 #pragma omp parallel num_threads(threads)
-#else
-    (void)threads;
 #endif
     {
+        FusedReadSlot* slot = nullptr;
+        if (!profile.slots.empty()) {
+#ifdef _OPENMP
+            slot = &profile.slots[static_cast<std::size_t>(omp_get_thread_num())];
+#else
+            slot = &profile.slots.front();
+#endif
+            slot->entry = FusedReadSlot::Clock::now();
+        }
 #ifdef _OPENMP
 #pragma omp single
-        team = omp_get_num_threads();
+        {
+            team = omp_get_num_threads();
+            if (use_dynamic && team > 1 && blocks >= 16LL * team)
+                profile.dynamic_chunk = std::max(1LL, blocks / (16LL * team));
+#ifdef HDFE_USE_CUDA
+            // Beside the start of CUDA the others take the share of the calling thread, whatever the length of the read.
+            else if (cuda && use_dynamic && team > 1) profile.dynamic_chunk = 1;
+#endif
+        }
 #endif
         int blocks_read = 0;
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-        for (long long b = 0; b < blocks; ++b) {
+        if (slot) slot->begin();
+        const auto read_block_impl = [&](long long b, auto with_candidates, auto with_facts) {
             if (anomaly.load(std::memory_order_relaxed)) {
-                continue;
+                return;
             }
             ++blocks_read;
             const int lo = static_cast<int>(b * kParallelReadBlockRows);
             const int hi = static_cast<int>(
                 std::min<long long>(n, static_cast<long long>(lo) + kParallelReadBlockRows));
+            if (slot) slot->rows += hi - lo;
+#ifdef XHDFE_TIER_PRECODE
+            bool block_exact = true;
+#endif
             bool bad = false;
+            long long wide_values = 0;
             for (int i = lo; i < hi && !bad; ++i) {
                 const int obs_no = obs.obs_no(i);
                 for (std::size_t j = 0; j < nd; ++j) {
@@ -1630,32 +2295,162 @@ bool read_columns_fused_parallel(const ObservationMap& obs,
                         break;
                     }
                     int id = 0;
+                    if constexpr (decltype(with_candidates)::value) {
+                        if (auto* candidate = candidates[k].get()) {
+#ifdef XHDFE_TIER_PRECODE
+                            block_exact = false;
+#endif
+                            if (!wide[k].load(std::memory_order_relaxed) && !exact_int32_id(z, id))
+                                wide[k].store(1, std::memory_order_relaxed);
+                            candidate->add(b, i, lo, z, column.dest);
+                            continue;
+                        }
+                    }
                     if (exact_int32_id(z, id)) {
                         column.dest[i] = id;
-                    } else if (!wide[k].load(std::memory_order_relaxed)) {
-                        wide[k].store(1, std::memory_order_relaxed);
+                    } else {
+#ifdef XHDFE_TIER_PRECODE
+                        block_exact = false;
+#endif
+                        if (!wide[k].load(std::memory_order_relaxed)) wide[k].store(1, std::memory_order_relaxed);
+                        ++wide_values;
                     }
                 }
             }
+            if (twice && !bad &&
+                !block_reads_same(obs, doubles, ids, lo, hi,
+                                  wide_values + (test_difference && b == blocks - 1 ? 1 : 0))) {
+                parallel_read_differed().store(true);
+                bad = true;
+            }
             if (bad) {
                 anomaly.store(1, std::memory_order_relaxed);
+            } else if constexpr (decltype(with_facts)::value) {
+                for (std::size_t k = 0; k < ni; ++k) {
+                    // The monotonic wide flag keeps this thread's own mark visible.
+                    if (fe_blocks[k].empty() || wide[k].load(std::memory_order_relaxed)) continue;
+                    fe_blocks[k][static_cast<std::size_t>(b)].summarise(ids[k].dest + lo, hi - lo);
+                }
+            }
+#ifdef XHDFE_TIER_PRECODE
+            if (collector) {
+                int tid = 0;
+#ifdef _OPENMP
+                tid = omp_get_thread_num();
+#endif
+                collector->add_block(static_cast<int>(b), lo, hi, tid, !bad && block_exact);
+            }
+#endif
+        };
+        const auto read_block = [&](long long b) {
+            if (fe_blocks.empty()) {
+                if (candidates.empty()) read_block_impl(b, std::false_type{}, std::false_type{});
+                else read_block_impl(b, std::true_type{}, std::false_type{});
+            } else {
+                if (candidates.empty()) read_block_impl(b, std::false_type{}, std::true_type{});
+                else read_block_impl(b, std::true_type{}, std::true_type{});
+            }
+        };
+#ifdef _OPENMP
+        if (profile.dynamic_chunk > 0) {
+            // Give every actual worker a block before sharing the remainder.
+            const long long chunk = profile.dynamic_chunk;
+            read_block(omp_get_thread_num());
+#ifdef HDFE_USE_CUDA
+            // Not beside a read that will be discarded: a block that failed, this thread's own too, has marked the anomaly.
+            // The read of the marked sample, or the first call of the fit, starts CUDA then.
+            if (cuda && omp_get_thread_num() == 0 && !anomaly.load(std::memory_order_relaxed)) {
+                const auto from = FusedReadSlot::Clock::now();
+                const double cpu_from = FusedReadSlot::thread_ns();
+                cuda->clocks = hdfe::detail::cuda_warmup();
+                cuda->done = true;
+                if (slot) slot->leave_out(from, cpu_from);
+            }
+#endif
+#pragma omp for schedule(dynamic, chunk) nowait
+            for (long long b = team; b < blocks; ++b) {
+                read_block(b);
+            }
+        } else
+#endif
+        {
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+            for (long long b = 0; b < blocks; ++b) {
+                read_block(b);
             }
         }
+        if (slot) slot->end(blocks_read);
+#ifdef _OPENMP
+#pragma omp barrier
+#endif
         if (blocks_read > 0) {
             active.fetch_add(1, std::memory_order_relaxed);
         }
     }
     team_observed = team;
     workers_active = active.load();
+    if (!profile.slots.empty()) profile.anomaly = anomaly.load();
+#ifdef XHDFE_TIER_PRECODE
+    if (precode) {
+        const auto finish_start = std::chrono::steady_clock::now();
+        if (collector) {
+            try { precode_reason = collector->finish(team, !anomaly.load()); }
+            catch (...) { precode_reason = "allocation"; }
+        }
+        if (!precode->ready) precode->discard();
+        if (plugin_cpu_profile_enabled() || precode_audit)
+            std::cerr << "plugin_profile label=precode_read ready=" << precode->ready
+                      << " reason=" << precode_reason << " probes=" << probes << " team=" << team
+                      << " blocks=" << blocks << " split=" << precode->split << " shifted=" << precode->shifted
+                      << " code_bytes=" << precode->code_bytes << " scratch_bytes=" << precode->scratch_bytes
+                      << " finish_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - finish_start).count() << '\n';
+    }
+#endif
     if (anomaly.load()) {
         return false;
     }
     for (std::size_t k = 0; k < ni; ++k) {
+        if (!candidates.empty() && candidates[k]) {
+            if (!wide[k].load()) {
+                // A stale probe must never turn direct IDs into local ranks.
+                std::vector<FusedIdColumn> one{ids[k]};
+                if (!read_columns_fused(obs, {}, one) || !one.front().exact_int32) return false;
+                continue;
+            }
+            if (workers_active == team) {
+                try {
+                    ids[k].coded = candidates[k]->finish(n, team, ids[k].dest);
+                } catch (const std::bad_alloc&) {
+                    // The original column reader will replace the whole buffer.
+                }
+            }
+            if (ids[k].coded) continue;
+        }
         if (wide[k].load()) {
             ids[k].exact_int32 = false;
+        } else if (!fe_blocks.empty() && team > 1 && workers_active == team && ids[k].fe_index >= 0) {
+            facts->columns[static_cast<std::size_t>(ids[k].fe_index)] =
+                merge_fe_blocks(fe_blocks[k], ids[k].dest, n);
         }
     }
     return true;
+}
+
+// What Stata's mark asks of a weight, which a checked read has not applied: positive and, for a frequency, whole.
+bool weights_as_marked(const Eigen::VectorXd& weights, bool frequencies, int threads) {
+    const long long n = weights.size();
+    const double* w = weights.data();
+    int other = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(| : other) num_threads(std::max(1, threads))
+#else
+    (void)threads;
+#endif
+    for (long long i = 0; i < n; ++i)
+        other |= static_cast<int>(!(w[i] > 0.0) || (frequencies && std::trunc(w[i]) != w[i]));
+    return other == 0;
 }
 
 // Sample selection for stata_call: the marker read in parallel when the plan
@@ -1668,26 +2463,42 @@ ObservationMap select_observations_for_read(ParallelReadPlan& plan) {
             std::max(0LL, static_cast<long long>(SF_in2()) - SF_in1() + 1);
         const long long blocks =
             (range_rows + kParallelReadBlockRows - 1) / kParallelReadBlockRows;
-        int core_threads = 0;
-        const int team = parallel_read_team(plan, range_rows, blocks, core_threads);
+        const int team = parallel_read_team(plan, range_rows, blocks, plan.select_core_threads);
+        plan.select_requested_team = team;
         if (team > 1 && range_rows * plan.variables >= plan.min_values) {
             ObservationMap selected;
-            int observed = 1;
+            int observed = 0;
             int workers = 0;
+            int fill_team = 0, fill_workers = 0;
             bool done = false;
+            const char* failure = "selection_anomaly";
             try {
                 done = selected_by_marker_parallel(plan.marker_var, team, selected, observed,
-                                                   workers);
+                                                   workers, fill_team, fill_workers);
             } catch (const std::exception&) {
                 done = false;
+                failure = "selection_exception";
             }
             plan.select_parallel = true;
-            plan.select_team = observed;
-            plan.select_workers = workers;
+            plan.select_count_team = observed;
+            plan.select_count_workers = workers;
+            plan.select_fill_team = fill_team;
+            plan.select_fill_workers = fill_workers;
+            plan.select_team = std::max(observed, fill_team);
+            plan.select_workers = std::max(workers, fill_workers);
             if (done) {
+                plan.select_reason = observed < team || (fill_team > 0 && fill_team < team) ? "runtime_team_limited" :
+                    workers < observed || fill_workers < fill_team ? "workers_limited" : "parallel_completed";
                 return selected;
             }
             plan.select_fallback = true;
+            plan.select_reason = failure;
+            if (parallel_read_differed().load()) {
+                plan.select_reason = plan.read_reason = plan.reason = "read_difference";
+                plan.allowed = false;
+            }
+        } else {
+            plan.select_reason = serial_read_reason(plan, range_rows * plan.variables, blocks, plan.select_core_threads);
         }
     }
     return selected_observations();
@@ -1698,37 +2509,73 @@ ObservationMap select_observations_for_read(ParallelReadPlan& plan) {
 // read_columns_fused as before.
 bool read_inputs_parallel(ParallelReadPlan& plan, const ObservationMap& obs,
                           const std::vector<FusedDoubleColumn>& doubles,
-                          std::vector<FusedIdColumn>& ids) {
-    if (!plan.allowed) {
-        return false;
-    }
+                          std::vector<FusedIdColumn>& ids, hdfe::detail::FeReadFacts* facts
+#ifdef XHDFE_TIER_PRECODE
+                          , hdfe::detail::TierPrecode* precode = nullptr
+#endif
+                          ) {
     const long long rows = obs.n;
     plan.read_values = rows * static_cast<long long>(doubles.size() + ids.size());
     plan.read_blocks = (rows + kParallelReadBlockRows - 1) / kParallelReadBlockRows;
+    if (!plan.allowed) return false;
     const int team = parallel_read_team(plan, rows, plan.read_blocks, plan.read_core_threads);
+    plan.read_requested_team = team;
+    if (plan.requested_threads > 1 && plan.read_core_threads > 0 && plan.read_core_threads < plan.requested_threads)
+        plan.read_limit_reason = "runtime_capacity";
+    else if (team < plan.read_core_threads)
+        plan.read_limit_reason = team == plan.read_blocks ? "block_cap" : "auto_reader_cap";
     if (team <= 1 || plan.read_values < plan.min_values) {
+        plan.read_reason = serial_read_reason(plan, plan.read_values, plan.read_blocks, plan.read_core_threads);
         return false;
     }
     opt::start(OptFeature::Read);
-    int observed = 1;
+    int observed = 0;
     int workers = 0;
     bool done = false;
+    const char* failure = "read_anomaly";
     const long long pretouch_before = pretouch_stores();
+    const bool use_dynamic = stata_read_switch_enabled(kParallelReadDynamic);
+    if (facts && !prepare_fe_read_facts(*facts, plan.num_fes)) facts = nullptr;
     try {
-        done = read_columns_fused_parallel(obs, doubles, ids, team, plan.pretouch, observed,
-                                           workers);
+        done = read_columns_fused_parallel(obs, doubles, ids, team, plan.pretouch, use_dynamic,
+                                           observed, workers, plan.read_profile, facts
+#ifdef XHDFE_TIER_PRECODE
+                                           , precode
+#endif
+#ifdef HDFE_USE_CUDA
+                                           , plan.cuda.asked ? &plan.cuda : nullptr
+#endif
+                                           );
+    } catch (const std::bad_alloc&) {
+        failure = "read_alloc";
+        done = false;
     } catch (const std::exception&) {
+        failure = "read_exception";
         done = false;
     }
     plan.read_team = observed;
     plan.read_workers = workers;
     plan.read_used = done;
     plan.read_fallback = !done;
+    if (facts && (!done || observed <= 1 || workers != observed)) facts->columns.clear();
     if (done) {
+        if (plan.read_profile.dynamic_chunk > 0 && workers == observed)
+            opt::setting_used(kParallelReadDynamic);
         plan.kept_pretouch_stores += pretouch_stores() - pretouch_before;
-        opt::accept(OptFeature::Read, observed);
+        plan.read_reason = observed < team ? "runtime_team_limited" :
+            workers < observed ? "workers_limited" : "parallel_completed";
+        if (observed > 1 && workers > 1) {
+            opt::accept(OptFeature::Read, observed);
+            if (observed < team || workers < observed) opt::state(OptFeature::Read, opt::None, plan.read_reason);
+        } else opt::reject(OptFeature::Read, plan.read_reason, opt::Serial);
+    } else {
+        if (parallel_read_differed().load()) {
+            if (plan.select_parallel) throw ParallelReadRestart{};
+            failure = "read_difference";
+        }
+        plan.read_reason = failure;
+        opt::reject(OptFeature::Read, failure, opt::Serial);
     }
-    else opt::reject(OptFeature::Read, "read_anomaly");
     return done;
 }
 
@@ -1845,22 +2692,24 @@ bool pairs_ascending_on_team(const xhdfe_wide_id::Pair* pairs, int n, long long 
     return descent.load() == 0;
 }
 
-void sort_wide_id_pairs(xhdfe_wide_id::Pair* first, int n, const ParallelReadPlan& plan,
-                        int& sort_team, int& sort_workers) {
-    const auto less = [](const xhdfe_wide_id::Pair& a, const xhdfe_wide_id::Pair& b) {
-        return a.value < b.value;
-    };
+template <typename Iterator, typename Compare>
+void sort_rank_keys(Iterator first, int n, Compare less, ParallelReadPlan& plan,
+                    int& sort_team, int& sort_workers) {
 #if defined(XHDFE_HAS_GNU_PARALLEL_SORT) && defined(HDFE_USE_OPENMP)
-    // GNU sort can use the ambient team, which can be wider than the input
-    // read in automatic mode. Observe only when this can raise a maximum.
+    // The GNU algorithm uses the task ICV. Bound it for both readers,
+    // restoring the enclosing request even if the sort throws.
+    std::optional<ScopedPluginThreadRequest> sort_request;
+    if (plan.sort_limit > 0 && !omp_in_parallel() && plan.sort_limit < omp_get_max_threads())
+        sort_request.emplace(plan.sort_limit, true);
     const int capacity = std::min({n, omp_get_max_threads(), omp_get_thread_limit()});
-    if (!omp_in_parallel() && capacity > 1 &&
-        capacity > std::min(parallel_read_threads_used(plan), parallel_read_workers_active(plan))) {
+    const bool count_read = !omp_in_parallel() && capacity > 1 &&
+        capacity > std::min(parallel_read_threads_used(plan), parallel_read_workers_active(plan));
+    if (count_read || (n > 1 && plugin_cpu_profile_enabled())) {
         ParallelWorkObserver observer;
-        observer.begin_region(capacity);
+        observer.begin_region(std::max(1, capacity));
         static std::atomic<std::uint64_t> sort_epoch{0};
         const std::uint64_t epoch = sort_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
-        const auto observed_less = [&](const xhdfe_wide_id::Pair& a, const xhdfe_wide_id::Pair& b) {
+        const auto observed_less = [&](const auto& a, const auto& b) {
             static thread_local std::uint64_t last_epoch = 0;
             if (last_epoch != epoch) {
                 last_epoch = epoch;
@@ -1872,6 +2721,11 @@ void sort_wide_id_pairs(xhdfe_wide_id::Pair* first, int n, const ParallelReadPla
         observer.end_region();
         sort_team = observer.max_team_size();
         sort_workers = observer.active_workers();
+        if (count_read) {
+            plan.wide_ran = true;
+            plan.wide_team = std::max(plan.wide_team, sort_team);
+            plan.wide_workers = std::max(plan.wide_workers, sort_workers);
+        }
         return;
     }
 #else
@@ -1880,6 +2734,14 @@ void sort_wide_id_pairs(xhdfe_wide_id::Pair* first, int n, const ParallelReadPla
     (void)sort_workers;
 #endif
     XHDFE_PARALLEL_SORT(first, first + n, less);
+}
+
+void sort_wide_id_pairs(xhdfe_wide_id::Pair* first, int n, ParallelReadPlan& plan,
+                        int& sort_team, int& sort_workers) {
+    const auto less = [](const xhdfe_wide_id::Pair& a, const xhdfe_wide_id::Pair& b) {
+        return a.value < b.value;
+    };
+    sort_rank_keys(first, n, less, plan, sort_team, sort_workers);
 }
 
 // The read region: pairs[i] = (value of row obs.obs_no(i), i). False on any
@@ -1895,6 +2757,8 @@ bool read_wide_id_pairs_parallel(const ObservationMap& obs, int var_idx,
     const long long inject_at = wide_id_read_test_anomaly_block();
     const long long inject_block =
         inject_at < 0 ? -1 : std::min<long long>(inject_at, blocks - 1);
+    const bool twice = parallel_read_twice();
+    const bool test_difference = twice && parallel_read_test_difference("wide");
     std::atomic<int> anomaly{0};
     std::atomic<int> active{0};
     int team = 1;
@@ -1935,6 +2799,17 @@ bool read_wide_id_pairs_parallel(const ObservationMap& obs, int var_idx,
                 pairs[i].value = z;
                 pairs[i].row = i;
             }
+            if (twice && !bad) {
+                bool same = !(test_difference && b == blocks - 1);
+                for (int i = lo; i < hi; ++i) {
+                    ST_double z = 0.0;
+                    same &= !SF_vdata(var_idx, obs.obs_no(i), &z) && same_word(z, pairs[i].value);
+                }
+                if (!same) {
+                    parallel_read_differed().store(true);
+                    bad = true;
+                }
+            }
             if (b == inject_block) {
                 bad = true;
             }
@@ -1954,7 +2829,7 @@ bool read_wide_id_pairs_parallel(const ObservationMap& obs, int var_idx,
 // For a column the fused pass left to its column reader (wide): its codes on
 // the team, true, or false with `codes` to be discarded and the column reader
 // to run. `parallel_pass_done`: read_inputs_parallel itself succeeded (a
-// success of the serial fused pass does not qualify). Never throws.
+// success of the serial fused pass does not qualify). Throws only ParallelReadRestart.
 // The ids of an absorbed effect for a cluster dimension that is that effect
 // (cluster_fe_map), copied by blocks on the team of the read passes (30nov2026):
 // the copy constructor of Eigen::VectorXi wrote, and so first touched, the n
@@ -1980,11 +2855,34 @@ Eigen::VectorXi copy_ids_on_read_team(const ParallelReadPlan& plan, const Eigen:
     return dst;
 }
 
+#ifdef HDFE_STATA_CLUSTER_VIEW
+// Reproduce the formation of copy_ids_on_read_team, even if the fused
+// reader did not run. Omitting a smaller team can retain workers with
+// different x87/MXCSR controls. Formation alone is not observed work.
+int form_cluster_read_team(const ParallelReadPlan& plan, const Eigen::VectorXi& src) {
+    const long long n = static_cast<long long>(src.size());
+    const long long blocks = (n + kParallelReadBlockRows - 1) / kParallelReadBlockRows;
+    int core_threads = 0;
+    const int team = n > 0 ? parallel_read_team(plan, n, blocks, core_threads) : 1;
+    if (team <= 1) return 1;
+    int actual = 0;
+#pragma omp parallel num_threads(team)
+    {
+#pragma omp master
+        actual = omp_get_num_threads();
+    }
+    return actual;
+}
+#endif
+
 bool read_wide_id_on_team(ParallelReadPlan& plan, bool parallel_pass_done,
                           const ObservationMap& obs, int var_idx, bool validate_individual,
-                          const char* what, Eigen::VectorXi& codes) {
+                          const char* what, Eigen::VectorXi& codes, int coded,
+                          hdfe::detail::FeReadFact* fact = nullptr) {
     const char* reason = "done";
     bool ok = false;
+    int ascending = -1;  // no completed order check
+    const bool differed_before = parallel_read_differed().load();  // no parallel pass of this call was kept
     int team = 1;
     int read_team = 0;
     int read_workers = 0;
@@ -2000,6 +2898,22 @@ bool read_wide_id_on_team(ParallelReadPlan& plan, bool parallel_pass_done,
         reason = "serial_first_pass";
     } else if (!wide_id_read_enabled()) {
         reason = "switch_off";
+    } else if (coded > 0) {
+        // The fused pass established the order and completed the rank on
+        // this team. Publish only here, when the column is actually consumed.
+        opt::start(OptFeature::WideRead);
+        team = read_team = order_team = ranked.team = plan.read_team;
+        read_workers = order_workers = ranked.workers = plan.read_workers;
+        ranked.distinct = coded;
+        ascending = 1;
+        plan.wide_ran = true;
+        plan.wide_team = std::max(plan.wide_team, team);
+        plan.wide_workers = std::max(plan.wide_workers, read_workers);
+        plan.wide_reader_team = std::max(plan.wide_reader_team, read_team);
+        plan.wide_reader_workers = std::max(plan.wide_reader_workers, read_workers);
+        opt::accept(OptFeature::WideRead, ranked.team);
+        opt::setting_used(kWideIdCodeInRead);
+        ok = true;
     } else {
         int core_threads = 0;
         team = parallel_read_team(plan, n, blocks, core_threads);
@@ -2025,9 +2939,13 @@ bool read_wide_id_on_team(ParallelReadPlan& plan, bool parallel_pass_done,
                 plan.wide_ran = true;
                 plan.wide_team = std::max(plan.wide_team, read_team);
                 plan.wide_workers = std::max(plan.wide_workers, read_workers);
+                plan.wide_reader_team = std::max(plan.wide_reader_team, read_team);
+                plan.wide_reader_workers = std::max(plan.wide_reader_workers, read_workers);
                 plugin_cpu_profile_log_elapsed(std::string("read_") + what + "_wide_team", read_t0);
                 if (!read_ok) {
-                    reason = wide_id_read_test_anomaly_block() >= 0 ? "test_anomaly" : "anomaly";
+                    reason = wide_id_read_test_anomaly_block() >= 0 ? "test_anomaly"
+                             : parallel_read_differed().load()      ? "read_difference"
+                                                                    : "anomaly";
                 } else {
                     const auto code_t0 = std::chrono::steady_clock::now();
                     xhdfe_wide_id::Pair* const first = pairs.get();
@@ -2035,16 +2953,13 @@ bool read_wide_id_on_team(ParallelReadPlan& plan, bool parallel_pass_done,
                     // codes depend only on the values (rank_sorted), so the sort
                     // would not change one.
                     ParallelWorkObserver order_observer;
-                    const bool ascending = pairs_ascending_on_team(first, n, blocks, team,
-                                                                   order_observer);
+                    ascending = pairs_ascending_on_team(first, n, blocks, team, order_observer);
                     order_team = order_observer.max_team_size();
                     order_workers = order_observer.active_workers();
                     plan.wide_team = std::max(plan.wide_team, order_team);
                     plan.wide_workers = std::max(plan.wide_workers, order_workers);
                     if (!ascending) {
                         sort_wide_id_pairs(first, n, plan, sort_team, sort_workers);
-                        plan.wide_team = std::max(plan.wide_team, sort_team);
-                        plan.wide_workers = std::max(plan.wide_workers, sort_workers);
                     }
                     ranked = xhdfe_wide_id::rank_sorted(first, n, codes.data(), blocks, team);
                     plan.wide_team = std::max(plan.wide_team, ranked.team);
@@ -2072,6 +2987,9 @@ bool read_wide_id_on_team(ParallelReadPlan& plan, bool parallel_pass_done,
     }
     if (!ok) {
         codes = Eigen::VectorXi();
+    } else if (fact && read_team > 1 && read_team == plan.read_team && read_workers == read_team &&
+               ranked.team == read_team && ranked.workers == read_team && ascending >= 0) {
+        *fact = {codes.data(), n, 0, static_cast<int>(ranked.distinct - 1), ascending == 1};
     }
     if (plugin_cpu_profile_enabled()) {
         std::cerr << "plugin_profile label=wide_id_read what=" << what << " var=" << var_idx
@@ -2082,8 +3000,10 @@ bool read_wide_id_on_team(ParallelReadPlan& plan, bool parallel_pass_done,
                   << " rank_team=" << (ok ? ranked.team : 0)
                   << " rank_workers=" << (ok ? ranked.workers : 0) << " rows=" << n
                   << " distinct=" << (ok ? ranked.distinct : 0)
-                  << " pretouch_stores=" << pretouch_stores() << '\n';
+                  << " pretouch_stores=" << pretouch_stores()
+                  << " coded=" << (ok && coded > 0) << " ascending=" << ascending << '\n';
     }
+    if (!differed_before && parallel_read_differed().load()) throw ParallelReadRestart{};
     return ok;
 }
 
@@ -2099,6 +3019,11 @@ void log_parallel_read_mode(const ParallelReadPlan& plan) {
               << " pretouch=" << (plan.pretouch ? 1 : 0)
               << " pretouch_stores=" << pretouch_stores()
               << " select_workers=" << plan.select_workers
+              << " select_reason=" << plan.select_reason << " select_requested=" << plan.select_requested_team
+              << " select_count_team=" << plan.select_count_team << " select_count_workers=" << plan.select_count_workers
+              << " select_fill_team=" << plan.select_fill_team << " select_fill_workers=" << plan.select_fill_workers
+              << " final_reason=" << plan.read_reason << " limit_reason=" << plan.read_limit_reason
+              << " read_requested=" << plan.read_requested_team
               << " requested=" << plan.requested_threads << '\n';
 }
 
@@ -2106,11 +3031,15 @@ void log_parallel_read_mode(const ParallelReadPlan& plan) {
 // read, in the scalars (s_...) and locals (m_...) the ado names; absent names
 // are skipped, so an ado of 2.34.2 and this plugin work together.
 struct FineReadResults {
+    std::optional<std::string> ssor_products, ssor_status;
     std::optional<std::string> fine_used, fine_parts, hinted_applies, fine_alloc_failed, fine_retry,
         fine_retry_factor, fine_retry_parts, fine_retry_iterations, cache_hit, m_fine_request, m_fine_source,
-        read_parallel, read_fallback, read_pretouch, m_read_pretouch_source, m_read_parallel_reason;
+        read_parallel, read_fallback, read_pretouch, m_read_pretouch_source, m_read_parallel_reason,
+        m_read_final_reason, m_read_limit_reason, m_selection_reason;
     explicit FineReadResults(const ParsedArgs& args)
-        : fine_used(args.get_optional("s_reduced_pcg_fine_used")),
+        : ssor_products(args.get_optional("m_ssor_products")),
+          ssor_status(args.get_optional("m_ssor_status")),
+          fine_used(args.get_optional("s_reduced_pcg_fine_used")),
           fine_parts(args.get_optional("s_reduced_pcg_fine_parts")),
           hinted_applies(args.get_optional("s_reduced_pcg_hinted_applies")),
           fine_alloc_failed(args.get_optional("s_reduced_pcg_fine_alloc_failed")),
@@ -2125,7 +3054,10 @@ struct FineReadResults {
           read_fallback(args.get_optional("s_read_fallback")),
           read_pretouch(args.get_optional("s_read_pretouch")),
           m_read_pretouch_source(args.get_optional("m_read_pretouch_source")),
-          m_read_parallel_reason(args.get_optional("m_read_parallel_reason")) {}
+          m_read_parallel_reason(args.get_optional("m_read_parallel_reason")),
+          m_read_final_reason(args.get_optional("m_read_final_reason")),
+          m_read_limit_reason(args.get_optional("m_read_limit_reason")),
+          m_selection_reason(args.get_optional("m_selection_reason")) {}
 };
 
 void maybe_save_local(const std::optional<std::string>& name, const std::string& value) {
@@ -2283,6 +3215,16 @@ void maybe_save_fine_and_read(const FineReadResults& names, const HdfeRegressorV
     maybe_save_scalar(names.fine_retry_parts, static_cast<double>(fine.retry_parts));
     maybe_save_scalar(names.fine_retry_iterations, static_cast<double>(fine.retry_iterations));
     maybe_save_scalar(names.cache_hit, fine.cache_hit ? 1.0 : 0.0);
+    if (names.ssor_products) {
+        const auto products = reg.reduced_pcg_status() == 1 && !fine.cache_hit ? fine.ssor_products : 0LL;
+        maybe_save_local(names.ssor_products, std::to_string(products));
+        const bool automatic = hdfe::detail::automatic_ssor_request() != hdfe::detail::AutomaticSsorRequest::Off;
+        const char* status = fine.cache_hit ? (automatic ? "auto_cache" : "cache") : fine.ssor_status;
+        if (automatic && std::strcmp(status, "ineligible") == 0) status = "auto_ineligible";
+        if (products == 0 && std::strcmp(status, "used") == 0) status = "discarded";
+        if (products == 0 && std::strcmp(status, "auto_used") == 0) status = "auto_discarded";
+        maybe_save_local(names.ssor_status, status);
+    }
     maybe_save_local(names.m_fine_request,
                      fine.request == hdfe::kReducedPcgApplyFineAuto ? std::string("auto") : std::to_string(fine.request));
     maybe_save_local(names.m_fine_source, source_name(fine.source));
@@ -2291,6 +3233,9 @@ void maybe_save_fine_and_read(const FineReadResults& names, const HdfeRegressorV
     maybe_save_scalar(names.read_pretouch, plan.pretouch ? 1.0 : 0.0);
     maybe_save_local(names.m_read_pretouch_source, source_name(plan.pretouch_source));
     maybe_save_local(names.m_read_parallel_reason, plan.reason);
+    maybe_save_local(names.m_read_final_reason, plan.read_reason);
+    maybe_save_local(names.m_read_limit_reason, plan.read_limit_reason);
+    maybe_save_local(names.m_selection_reason, plan.select_reason);
 }
 
 // --- Write-back of e(sample) when nothing else is stored -----------------------
@@ -2301,6 +3246,17 @@ void maybe_save_fine_and_read(const FineReadResults& names, const HdfeRegressorV
 // No interface function is called inside a region.
 constexpr int kWritebackTeamMinRows = 1 << 20;
 constexpr int kWritebackMaxBufferedRows = (8 << 20) / sizeof(int);
+
+// C5 (credit overhead, 20dec2026): each index above the one before, so that the gaps between them are
+// exactly the rows a mask of the kept rows leaves unmarked.
+bool strictly_ascending(const Eigen::VectorXi& index) {
+    for (Eigen::Index k = 1; k < index.size(); ++k) {
+        if (index(k) <= index(k - 1)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 // Reuse the fit's team width, allowing work for at most one thread per block.
 int writeback_team(const HdfeRegressorV11& reg, int rows) {
@@ -2809,11 +3765,11 @@ ST_retcode run_akm_leave_out_set(const ParsedArgs& args) {
         if (SF_vdata(idx_worker, row, &z) || !(z < missval)) {
             throw_with_prefix("xhdfe plugin: ", "failed to read worker id");
         }
-        worker[i] = static_cast<int>(std::floor(z + 0.5));
+        worker[i] = xhdfe_akm::checked_id(z, "worker");
         if (SF_vdata(idx_firm, row, &z) || !(z < missval)) {
             throw_with_prefix("xhdfe plugin: ", "failed to read firm id");
         }
-        firm[i] = static_cast<int>(std::floor(z + 0.5));
+        firm[i] = xhdfe_akm::checked_id(z, "firm");
         if (has_fweight) {
             if (SF_vdata(idx_fw, row, &z) || !(z < missval)) {
                 throw_with_prefix("xhdfe plugin: ", "failed to read fweight");
@@ -2933,18 +3889,6 @@ ST_retcode run_akm_kss(const ParsedArgs& args) {
         }
         return z;
     };
-    auto read_id = [&](int var_idx, int obs_no, const char* label) {
-        const double z = read_numeric(var_idx, obs_no);
-        const double r = std::floor(z + 0.5);
-        if (std::abs(z - r) > 1e-6 ||
-            r < static_cast<double>(std::numeric_limits<int>::min()) ||
-            r > static_cast<double>(std::numeric_limits<int>::max())) {
-            throw_with_prefix("xhdfe plugin: ",
-                              std::string(label) + " must contain int32-range integer ids");
-        }
-        return static_cast<int>(r);
-    };
-
     Eigen::VectorXd y(n);
     Eigen::VectorXi worker(n);
     Eigen::VectorXi firm(n);
@@ -2959,8 +3903,8 @@ ST_retcode run_akm_kss(const ParsedArgs& args) {
     for (int i = 0; i < n; ++i) {
         const int row = obs.obs_no(i);
         y[i] = read_numeric(idx_y, row);
-        worker[i] = read_id(idx_worker, row, "worker");
-        firm[i] = read_id(idx_firm, row, "firm");
+        worker[i] = xhdfe_akm::checked_id(read_numeric(idx_worker, row), "worker");
+        firm[i] = xhdfe_akm::checked_id(read_numeric(idx_firm, row), "firm");
         if (has_fweight) {
             fw[i] = read_numeric(idx_fw, row);
         }
@@ -3689,12 +4633,43 @@ ST_retcode run_gelbach(const ParsedArgs& args) {
     return 0;
 }
 
-STDLL stata_call(int argc, char* argv[]) {
+// Defined at the end of this file, after <windows.h>.
+int pin_plugin_module() noexcept;
+
+struct StataThreadScope {
+#ifdef _OPENMP
+    int previous_threads = 0;
+    int previous_dynamic = 0;
+#endif
+
+    void prepare() noexcept {
+#ifdef _OPENMP
+        previous_threads = omp_get_max_threads();
+        previous_dynamic = omp_get_dynamic();
+#endif
+    }
+
+    bool finish() noexcept {
+#ifdef _OPENMP
+        if (previous_threads > 0 &&
+            (omp_get_max_threads() != previous_threads || omp_get_dynamic() != previous_dynamic)) {
+            omp_set_num_threads(previous_threads);
+            omp_set_dynamic(previous_dynamic);
+            return false;
+        }
+#endif
+        return true;
+    }
+};
+
+static ST_retcode run_call(int argc, char* argv[], bool& restart, StataThreadScope& scope) {
     const auto plugin_total_t0 = std::chrono::steady_clock::now();
+    pin_plugin_module();
     try {
         ParsedArgs args(argc, argv);
 
         if (auto task = args.get_optional("task")) {
+            if (task->rfind("ram_",0)==0) return ram::manage(args,*task);
             if (*task == "buildinfo") {
                 const auto rc = SF_macro_save(const_cast<char*>("_xhdfe_buildinfo_optsettings"), const_cast<char*>("1"));
                 if (rc != 0) return rc;
@@ -3704,6 +4679,21 @@ STDLL stata_call(int argc, char* argv[]) {
                 const auto schema_rc = SF_macro_save(const_cast<char*>("_xhdfe_buildinfo_opt_schema"),
                                                     const_cast<char*>("3"));
                 if (schema_rc != 0) return schema_rc;
+                const auto ssor_rc = SF_macro_save(const_cast<char*>("_xhdfe_buildinfo_ssor"),
+                                                   const_cast<char*>("2"));
+                if (ssor_rc != 0) return ssor_rc;
+                const auto auto_ssor_rc = SF_macro_save(const_cast<char*>("_xhdfe_buildinfo_ssor_auto"),
+                                                        const_cast<char*>("1"));
+                if (auto_ssor_rc != 0) return auto_ssor_rc;
+                const auto checked_rc = SF_macro_save(const_cast<char*>("_xhdfe_buildinfo_checked"),
+                                                      const_cast<char*>("1"));
+                if (checked_rc != 0) return checked_rc;
+                const auto cfg_rc = SF_macro_save(const_cast<char*>("_xhdfe_buildinfo_cfg_macro"),
+                                                  const_cast<char*>("1"));
+                if (cfg_rc != 0) return cfg_rc;
+                const auto prepare_rc = SF_macro_save(const_cast<char*>("_xhdfe_buildinfo_ram_prepare"),
+                                                      const_cast<char*>("1"));
+                if (prepare_rc != 0) return prepare_rc;
                 // Package I (2.43.0): the capability xhdfeakm, xhdfeconnected and xhdfegelbach check before a call:
                 // the three tasks below read runtime_environment (their compatibility() option).
                 const auto aux_rc = SF_macro_save(const_cast<char*>("_xhdfe_buildinfo_aux_compat"),
@@ -3749,6 +4739,7 @@ STDLL stata_call(int argc, char* argv[]) {
                 if (rc != 0) return rc;
             }
         }
+        if (args.has("runtime_config")) scope.prepare();
         PluginProfileLaps laps(plugin_total_t0);
         const auto m_optimisation = args.get_optional("m_optimisation");
         const auto m_optimisation_tuning = args.get_optional("m_optimisation_tuning");
@@ -3777,6 +4768,10 @@ STDLL stata_call(int argc, char* argv[]) {
                            opt::setting_source(joint_cuda_name, opt::Builtin));
             if (!joint_cuda_requested) opt::off(OptFeature::JointCuda);
         }
+        // Without that setting, the primary fit lets the CUDA tier choose the factor; an auxiliary fit (the first stage
+        // of an IV) does not. An ado that does not say which one this is keeps the choice off.
+        const bool joint_cuda_auto = report_schema >= 2 && !joint_cuda_setting &&
+            args.get_optional("primary_fit").value_or("0") == "1";
 
         const std::string bmat = args.get_required("b");
         const std::string Vmat = args.get_required("V");
@@ -3816,7 +4811,7 @@ STDLL stata_call(int argc, char* argv[]) {
         opts.max_iter = parse_int(args.get_required("max_iter"), "max_iter");
         opts.fit_intercept = parse_bool(args.get_required("fit_intercept"), "fit_intercept");
         opts.num_threads = parse_int(args.get_required("num_threads"), "num_threads");
-        ScopedPluginThreadRequest plugin_thread_request(opts.num_threads);
+        ScopedPluginThreadRequest plugin_thread_request(opts.num_threads, args.has("runtime_config"));
         opts.drop_singletons = parse_bool(args.get_required("drop_singletons"), "drop_singletons");
         opts.retain_fixed_effects = parse_bool(args.get_required("retain_fes"), "retain_fes");
         opts.refine_stored_residuals = store_resid;
@@ -3878,6 +4873,14 @@ STDLL stata_call(int argc, char* argv[]) {
                 throw_with_prefix("xhdfe plugin: ", "reduced_pcg_split must be on or off");
             }
         }
+        opts.reduced_pcg_joint_cuda_auto = joint_cuda_auto;
+        const auto ssor_option = args.get_optional("reduced_pcg_ssor");
+        if (ssor_option) {
+            if (*ssor_option != "on" && *ssor_option != "off")
+                throw_with_prefix("xhdfe plugin: ", "reduced_pcg_ssor must be on or off");
+            opts.reduced_pcg_ssor = *ssor_option == "on";
+        }
+        const bool ssor_auto_omitted = !ssor_option && args.get_optional("reduced_pcg_ssor_auto").value_or("0") == "1";
         // The product through the runs of consecutive periods in the CPU tier for this fit
         // (15dec2026): the ado passes reduced_pcg_runs when reducedpcgruns() or the Stata global
         // XHDFE_REDUCED_PCG_RUNS decided; otherwise optsettings(reduced_pcg_runs()) of the fit or
@@ -3900,11 +4903,21 @@ STDLL stata_call(int argc, char* argv[]) {
             runs_source = opt::setting_source(runs_name, opt::Builtin);
         }
         const bool runs_on = hdfe::detail::reduced_pcg_runs_effective(opts);
+        // The fit resolves the split request to On/Off before entering the
+        // core, so record the original provenance here.
+        const auto automatic_ssor_request = !ssor_auto_omitted ? hdfe::detail::AutomaticSsorRequest::Off :
+            opts.reduced_pcg == hdfe::ReducedPcgRequest::Default &&
+            opts.reduced_pcg_joint == hdfe::ReducedPcgRequest::Default &&
+            opts.reduced_pcg_split == hdfe::ReducedPcgRequest::Default &&
+            opts.reduced_pcg_runs == hdfe::ReducedPcgRequest::Default
+                ? hdfe::detail::AutomaticSsorRequest::DefaultAlternatives
+                : hdfe::detail::AutomaticSsorRequest::Omitted;
+        const hdfe::detail::ScopedAutomaticSsor automatic_ssor(automatic_ssor_request);
 
         // 2.37.1: the device PCG controller of the CUDA tier and the tiled normal equations for
         // this fit; the ado passes reduced_pcg_device / tiled_normal only when reducedpcgdevice() /
         // tilednormal() or the Stata globals XHDFE_READY_RESIDENT_TEST / XHDFE_ORIGINAL_NORMAL_TILED
-        // decided; otherwise the environment variables (else off) apply.
+        // decided; otherwise the environment variables apply, else each is on where it is eligible.
         if (auto val = args.get_optional("reduced_pcg_device")) {
             if (*val == "on") {
                 opts.reduced_pcg_device = hdfe::ReducedPcgRequest::On;
@@ -4091,7 +5104,7 @@ STDLL stata_call(int argc, char* argv[]) {
         if (group_mode && ninst > 0) {
             throw_with_prefix("xhdfe plugin: ", "group()/individual() mode does not support instruments");
         }
-        if (group_mode && nslope > 0) {
+        if (has_individual && nslope > 0) {
             throw_with_prefix("xhdfe plugin: ",
                               "group()/individual() mode does not support heterogeneous slopes");
         }
@@ -4105,12 +5118,12 @@ STDLL stata_call(int argc, char* argv[]) {
                 throw_with_prefix("xhdfe plugin: ", "savefe_out_count must be nonnegative");
             }
         }
-        const int nout = (store_resid ? 1 : 0) + (store_groupvar ? 1 : 0) + out_fes + 1;  // +1 esample
+        const std::int64_t nout = (store_resid ? 1LL : 0LL) + (store_groupvar ? 1 : 0) + out_fes + 1;  // +1 esample
         // With sample_marker the ado appends the estimation-sample marker after
         // every other variable; only the parallel input read uses it.
         const bool has_sample_marker = args.has("sample_marker");
 
-        const int expected_vars = 1 + p + nfe + nslope + nclust + (has_weight ? 1 : 0) + (group_mode ? 1 : 0) +
+        const std::int64_t expected_vars = 1LL + p + nfe + nslope + nclust + (has_weight ? 1 : 0) + (group_mode ? 1 : 0) +
                                   (has_individual ? 1 : 0) + ninst + nout + (has_sample_marker ? 1 : 0);
         const int have_vars = SF_nvars();
         if (have_vars != expected_vars) {
@@ -4150,12 +5163,13 @@ STDLL stata_call(int argc, char* argv[]) {
         ParallelReadPlan parallel_read = plan_parallel_read(
             args, idx_sample_marker, opts.num_threads, nfe,
             fused_read_variable_count(args, p, nfe, nslope, nclust, has_weight, ninst));
+        const bool automatic_sort = opts.num_threads == 0 && args.has("runtime_config");
         // A regressor with the fit's options and threading, which are complete
         // here, answers how many threads each pass of the read gets. Building it
         // allocates nothing large and touches no data; if it fails the read
         // stays serial and the fit reports any problem where it does today.
         std::optional<HdfeRegressorV11> read_thread_query;
-        if (parallel_read.allowed) {
+        if (parallel_read.allowed || automatic_sort) {
             try {
                 read_thread_query.emplace(opts, threading);
                 parallel_read.core = &*read_thread_query;
@@ -4165,7 +5179,27 @@ STDLL stata_call(int argc, char* argv[]) {
         }
         laps.lap("read_plan");
         const auto select_t0 = std::chrono::steady_clock::now();
-        const ObservationMap obs = select_observations_for_read(parallel_read);
+        // The caller has supplied either an all-ones marker (1) or the
+        // native if/in restriction (2). Retry before any estimate or write.
+        const int checked_read = args.has("checked_read")
+            ? parse_int(args.get_required("checked_read"), "checked_read") : 0;
+        auto request_markout = [&](const char* reason) -> ST_retcode {
+            maybe_save_local(args.get_optional("m_read_sample_retry_reason"), reason);
+            maybe_save_local(args.get_optional("m_read_sample_retry_stats"),
+                             std::to_string(parallel_read.read_requested_team) + "/" +
+                             std::to_string(parallel_read.read_used || parallel_read.read_fallback ? parallel_read.read_team : 0) +
+                             "/" + std::to_string(parallel_read.read_workers));
+            return SF_macro_save(const_cast<char*>("_xhdfe_read_retry"), const_cast<char*>("1"));
+        };
+        if (checked_read && (!parallel_read.allowed || !has_sample_marker || importance_weights ||
+                            group_mode || has_individual || nslope ||
+                            (checked_read != 1 && checked_read != 2) ||
+                            (checked_read == 1 && (SF_in1() != 1 || SF_in2() != SF_nobs()))))
+            return request_markout(!parallel_read.allowed ? parallel_read.read_reason : "checked_scope");
+        if (checked_read == 1) parallel_read.select_reason = "checked_whole_frame";
+        const ObservationMap obs = checked_read == 1
+            ? ObservationMap{1, SF_nobs(), true, {}}
+            : select_observations_for_read(parallel_read);
         plugin_cpu_profile_log_elapsed("select_observations", select_t0);
         if (plugin_cpu_profile_enabled()) {
             std::cerr << "plugin_profile label=select_observations_mode contiguous="
@@ -4174,6 +5208,8 @@ STDLL stata_call(int argc, char* argv[]) {
         }
         laps.restart();
         const int n = obs.n;
+        parallel_read.read_values = static_cast<long long>(n) * parallel_read.variables;
+        parallel_read.read_blocks = (static_cast<long long>(n) + kParallelReadBlockRows - 1) / kParallelReadBlockRows;
         if (n <= 0) {
             if (plugin_cpu_profile_enabled() && fused_read_enabled()) {
                 log_parallel_read_mode(parallel_read);
@@ -4181,10 +5217,64 @@ STDLL stata_call(int argc, char* argv[]) {
             return static_cast<ST_retcode>(2000);  // no observations
         }
 
+        if (automatic_sort) {
+            parallel_read.sort_limit = 1;
+            if (parallel_read.core) {
+                try {
+                    parallel_read.sort_limit = parallel_read.core->resolved_thread_count(n, nfe);
+                } catch (const std::exception&) {
+                    // The fit reports a failed resolution. Keep this preprocessing serial.
+                }
+            }
+        }
+
+#ifdef HDFE_USE_CUDA
+        // The first fit of the process on CUDA starts it beside its read (CudaStartBesideRead) when it asks for the device by
+        // name and is ordinary. In any other, CUDA starts at the first call of the fit, as before: so it does after a serial
+        // read, for a method or a model that the fit refuses before that call, and with a configured absorption cache, which
+        // may leave the device unused.
+        const char* cuda_warmup_refusal = [&]() -> const char* {
+            using hdfe::detail::GpuBackend;
+            if (!hdfe::detail::has_thread_gpu_backend_override() ||
+                hdfe::detail::thread_gpu_backend_override() != GpuBackend::Cuda) return "backend";
+            if (!hdfe::detail::cuda_warmup_pending()) return "started";
+            if (has_weight) return "weights";
+            if (ninst > 0) return "iv";
+            if (group_mode || has_individual) return "group";
+            if (nslope > 0) return "slopes";
+            if (nfe == 0) return "no_fe";
+            if (opts.absorption_method == AbsorptionMethod::Lsmr || opts.absorption_method == AbsorptionMethod::Mlsmr ||
+                opts.absorption_method == AbsorptionMethod::Schwarz) return "method";
+            const auto* controls = hdfe::detail::active_runtime_controls();
+            const auto setting = [&](const char* name) { return controls ? controls->find(name) : nullptr; };
+            const auto* cache = setting("XHDFE_ABSORPTION_CACHE");
+            const auto* cache_mode = setting("XHDFE_ABSORPTION_CACHE_MODE");
+            if (cache_mode ? cache_mode->value != "off" : cache && !cache->value.empty()) return "cache";
+            return stata_read_switch_enabled(kCudaWarmup) ? nullptr : "off";
+        }();
+        parallel_read.cuda.asked = cuda_warmup_refusal == nullptr;
+#endif
+
         const ST_double missval = SV_missval;
+        std::unique_ptr<hdfe::rcpu::Fit> resident;
+        if (args.has("ram_columns")) {
+            if (!runtime_controls || !args.has("primary_fit") || has_weight || group_mode || has_individual ||
+                ninst || nslope || !nfe || nclust>1 || store_fes || store_groupvar || opts.dkraay_bandwidth>=0 ||
+                opts.tolerance_mode!=ToleranceMode::ReghdfeComparable ||
+                args.get_required("gpu_backend")!="cpu" || args.get_required("alias_vars")!="0")
+                throw std::runtime_error("rcpu requires comparable CPU OLS with numeric additive effects");
+            resident=std::make_unique<hdfe::rcpu::Fit>();
+            int rc=ram::bind(*resident,args,obs,p,nfe,nclust,opts.drop_singletons,*runtime_controls);
+            if (rc==459) SF_error(const_cast<char*>("rcpu: stale frame or uncaptured input. Repeat xhdfeupload varlist, ram\n"));
+            if (rc) return rc;
+            if (resident->preparing && (!resident->geometry || !resident->projection ||
+                !resident->projection->subsets || nclust || store_resid || !opts.fit_intercept))
+                throw std::runtime_error("rcpu: preparation requires plain numeric columns and additive effects");
+        }
         auto read_numeric = [&](int var_idx, int obs_no) {
             ST_double z = 0.0;
-            const ST_retcode rc = SF_vdata(var_idx, obs_no, &z);
+            const ST_retcode rc = resident ? (z=resident->columns.at(var_idx)[obs_no-1],0)
+                                           : SF_vdata(var_idx, obs_no, &z);
             if (rc) {
                 throw_with_prefix("xhdfe plugin: ", "failed to read data (rc=" + std::to_string(rc) + ")");
             }
@@ -4194,7 +5284,8 @@ STDLL stata_call(int argc, char* argv[]) {
             return z;
         };
         auto read_categorical_numeric = [&](int var_idx, const char* what,
-                                            bool validate_individual_id = false) {
+                                            bool validate_individual_id = false,
+                                            bool group_preencoded = false) {
             Eigen::VectorXi ids(n);
             // Most FE/cluster variables already fit int32 exactly. Fill ids
             // directly in that case and only materialize the raw double column
@@ -4203,7 +5294,12 @@ STDLL stata_call(int argc, char* argv[]) {
             std::vector<double> raw;
             bool all_int = true;
             for (int i = 0; i < n; ++i) {
-                const double z = read_numeric(var_idx, obs.obs_no(i));
+                double z = read_numeric(var_idx, obs.obs_no(i));
+                if (group_preencoded) {
+                    // group() reaches the plugin as an int32 column. Preserve
+                    // its integer validation before applying categorical coding.
+                    z = to_int_checked(z, what);
+                }
                 if (validate_individual_id) {
                     if (z < 0.0) {
                         throw_with_prefix("xhdfe plugin: ",
@@ -4254,11 +5350,17 @@ STDLL stata_call(int argc, char* argv[]) {
                 keyed[static_cast<std::size_t>(j)] =
                     std::pair<double, int>(raw[static_cast<std::size_t>(j)], j);
             }
-            XHDFE_PARALLEL_SORT(keyed.begin(), keyed.end(),
-                                [](const std::pair<double, int>& a,
-                                   const std::pair<double, int>& b) {
-                                    return a.first < b.first;
-                                });
+            const auto less = [](const std::pair<double, int>& a,
+                                 const std::pair<double, int>& b) {
+                return a.first < b.first;
+            };
+            int sort_team = 0, sort_workers = 0;
+            sort_rank_keys(keyed.begin(), n, less, parallel_read, sort_team, sort_workers);
+            if (plugin_cpu_profile_enabled()) {
+                std::cerr << "plugin_profile label=wide_id_sort what=" << what << " var=" << var_idx
+                          << " path=column_reader sort_team=" << sort_team
+                          << " sort_workers=" << sort_workers << '\n';
+            }
             int next_id = -1;
             double prev = 0.0;
             for (const auto& kv : keyed) {
@@ -4280,24 +5382,126 @@ STDLL stata_call(int argc, char* argv[]) {
 
         laps.lap("read_setup");
         const auto read_total_t0 = std::chrono::steady_clock::now();
-        Eigen::VectorXd y(n);
-        Eigen::MatrixXd X(n, p);
+        const bool input_views=resident && ram::contiguous_inputs(*resident,obs,p);
+        Eigen::VectorXd y(input_views ? 0 : n);
+        Eigen::MatrixXd X(input_views ? 0 : n, p);
 
         // One pass over the observations for every numeric input (see
         // read_columns_fused). When it completes, the stages below take their
         // columns from here; otherwise they read as before and report.
+        struct FusedIdState {
+            bool ready = false;
+            int coded = 0;
+        };
         struct FusedInputs {
             bool done = false;
             bool parallel = false;  // done by read_inputs_parallel itself
             std::vector<Eigen::VectorXi> fes;
-            std::vector<char> fe_ready;
+            std::vector<FusedIdState> fe_ready;
+            hdfe::detail::FeReadFacts fe_facts;
             std::vector<Eigen::VectorXd> slopes;
             Eigen::VectorXd weights;
             std::vector<Eigen::VectorXi> clusters;
-            std::vector<char> cluster_ready;
+            std::vector<FusedIdState> cluster_ready;
             Eigen::MatrixXd instruments;
         } fused;
-        if (fused_read_enabled()) {
+#ifdef XHDFE_TIER_PRECODE
+        hdfe::detail::TierPrecode precode;
+        const char* precode_audit = std::getenv("XHDFE_TIER_PRECODE_AUDIT");
+        precode.audit = precode_audit && std::strcmp(precode_audit, "1") == 0;
+#endif
+        if (resident) {
+            // Stata supplied the marker. Only private FP64 buffers feed the
+            // estimator. Wide unordered labels retain its normal dense rank.
+            int workers=0, missing=0;
+            const auto& cols=resident->columns;
+            const int team=opts.num_threads>0 ? std::min(opts.num_threads,hdfe::detail::runtime_thread_capacity())
+                                             : (read_thread_query ? read_thread_query->resolved_thread_count(n,nfe) : 1);
+            if (input_views) {
+                // A covered request has the very same marked rows and the
+                // same FP64 words as the validated preparation. Check for
+                // missing values on the original upload before using views.
+                if (resident->preparing) {
+                    for (int j=1;j<=p+1;++j) {
+                        const double* src=cols[j];
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(team) schedule(static) reduction(|:missing)
+#endif
+                        for (int i=0;i<n;++i)
+                            missing |= !(src[i]<missval) || !hdfe::detail::ieee_finite(src[i]);
+                    }
+                }
+            } else {
+#ifdef _OPENMP
+#pragma omp parallel num_threads(team) reduction(+:workers) reduction(|:missing)
+#endif
+                {
+                    bool worked=false;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                    for (int i=0;i<n;++i) {
+                        worked=true;
+                        const int row=obs.obs_no(i)-1;
+                        for (int j=1;j<=p+1;++j) {
+                            const double z=cols[j][row];
+                            missing |= !(z<missval) || !hdfe::detail::ieee_finite(z);
+                            if (j==1) y[i]=z;
+                            else X(i,j-2)=z;
+                        }
+                    }
+                    workers+=worked;
+                }
+                resident->workers=workers;
+                resident->copied=static_cast<std::size_t>(n)*(p+1)*sizeof(double);
+            }
+            fused.fes.resize(nfe);
+            fused.fe_ready.resize(nfe);
+            fused.clusters.resize(nclust);
+            fused.cluster_ready.resize(nclust);
+            auto load_id=[&](int index,Eigen::VectorXi& dest,FusedIdState& ready) {
+                dest.resize(n);
+                const double* src=cols[index];
+                int wide=0,unsorted=0,bad=0,active=0;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(team) reduction(|:wide,unsorted,bad) reduction(+:active)
+#endif
+                {
+                    bool worked=false;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                    for (int i=0;i<n;++i) {
+                        worked=true;
+                        const double z=src[obs.obs_no(i)-1];
+                        if (!(z<missval) || !hdfe::detail::ieee_finite(z)) { bad=1; continue; }
+                        wide |= !exact_int32_id(z,dest[i]);
+                        unsorted |= i && z<src[obs.obs_no(i-1)-1];
+                    }
+                    active+=worked;
+                }
+                if (input_views) resident->workers=std::max(resident->workers,active);
+                missing |= bad;
+                if (!bad && wide && !unsorted) {
+                    int rank=0;
+                    dest[0]=0;
+                    for (int i=1;i<n;++i)
+                        dest[i]=(rank+=src[obs.obs_no(i)-1]!=src[obs.obs_no(i-1)-1]);
+                }
+                if (!bad && wide && unsorted) dest=read_categorical_numeric(index,"rcpu identifier");
+                ready={true,0};
+                resident->copied+=static_cast<std::size_t>(n)*sizeof(int);
+            };
+            if (!resident->structure_hit)
+                for (int d=0;d<nfe;++d) load_id(idx_fe_start+d,fused.fes[d],fused.fe_ready[d]);
+            if (nclust && (!args.has("cluster_fe_map") ||
+                parse_csv_ints_ordered(args.get_required("cluster_fe_map"),"cluster_fe_map").at(0)<0))
+                load_id(idx_clust_start,fused.clusters[0],fused.cluster_ready[0]);
+            if (missing && checked_read) return request_markout("ram_missing");
+            if (missing) throw std::runtime_error("rcpu: invalid marked sample");
+            fused.done=true;
+            parallel_read.read_reason="rcpu";
+        } else if (fused_read_enabled()) {
             opt::start(OptFeature::FusedRead);
             const auto read_fused_t0 = std::chrono::steady_clock::now();
             int fused_id_columns = 0;
@@ -4344,14 +5548,14 @@ STDLL stata_call(int argc, char* argv[]) {
                     std::vector<FusedDoubleColumn> doubles;
                     std::vector<FusedIdColumn> ids;
                     std::vector<Eigen::VectorXi*> id_storage;
-                    std::vector<char*> id_ready;
+                    std::vector<FusedIdState*> id_ready;
                     doubles.push_back({idx_y, y.data()});
                     for (int j = 0; j < p; ++j) {
                         doubles.push_back(
                             {idx_x_start + j, X.data() + static_cast<std::size_t>(j) * rows});
                     }
                     fused.fes.resize(static_cast<std::size_t>(nfe));
-                    fused.fe_ready.assign(static_cast<std::size_t>(nfe), 0);
+                    fused.fe_ready.resize(static_cast<std::size_t>(nfe));
                     for (int d = 0; d < nfe; ++d) {
                         const int dup = dup_map.empty() ? -1 : dup_map[static_cast<std::size_t>(d)];
                         if (dup >= 0) {
@@ -4363,7 +5567,7 @@ STDLL stata_call(int argc, char* argv[]) {
                         Eigen::VectorXi& column = fused.fes[static_cast<std::size_t>(d)];
                         column.resize(n);
                         ids.push_back({idx_fe_start + d, column.data(),
-                                       has_individual && d == individual_index, true});
+                                       has_individual && d == individual_index, true, 0, d});
                         id_storage.push_back(&column);
                         id_ready.push_back(&fused.fe_ready[static_cast<std::size_t>(d)]);
                     }
@@ -4378,7 +5582,7 @@ STDLL stata_call(int argc, char* argv[]) {
                         doubles.push_back({idx_weight, fused.weights.data()});
                     }
                     fused.clusters.resize(static_cast<std::size_t>(nclust));
-                    fused.cluster_ready.assign(static_cast<std::size_t>(nclust), 0);
+                    fused.cluster_ready.resize(static_cast<std::size_t>(nclust));
                     for (int d = 0; d < nclust; ++d) {
                         const int mapped =
                             cluster_map.empty() ? -1 : cluster_map[static_cast<std::size_t>(d)];
@@ -4407,8 +5611,48 @@ STDLL stata_call(int argc, char* argv[]) {
                     // discarded and the serial pass reads everything again.
                     // Only a success of the parallel pass itself lets the
                     // column stages read a wide column on the team.
+#ifdef XHDFE_TIER_PRECODE
+                    const char* precode_cache = runtime_value("XHDFE_ABSORPTION_CACHE_MODE");
+                    const auto cache_off = [](const char* mode, const char* path) {
+                        const char* value = runtime_value(mode);
+                        const char* target = runtime_value(path);
+                        return value ? std::strcmp(value, "off") == 0 : !target || !*target;
+                    };
+                    const bool precode_shape = checked_read == 1 && obs.contiguous && n == SF_nobs() &&
+                        p == 10 && nfe == 3 && nclust == 1 && ninst == 0 && nslope == 0 &&
+                        !has_weight && !group_mode && !has_individual && !store_resid && !store_fes && !store_groupvar &&
+                        opts.dkraay_bandwidth == -1 && opts.fit_intercept && opts.drop_singletons && !opts.retain_fixed_effects &&
+                        opts.se_type == StandardErrorType::Cluster && opts.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+                        opts.absorption_method == AbsorptionMethod::Auto &&
+                        opts.reduced_pcg == hdfe::ReducedPcgRequest::On && opts.reduced_pcg_joint == hdfe::ReducedPcgRequest::On &&
+                        opts.reduced_pcg_split == hdfe::ReducedPcgRequest::Off && !opts.reduced_pcg_ssor &&
+                        opts.reduced_pcg_runs != hdfe::ReducedPcgRequest::On && precode_cache && std::strcmp(precode_cache, "off") == 0 &&
+                        cache_off("XHDFE_FE_STRUCTURE_MODE", "XHDFE_FE_STRUCTURE_CACHE") &&
+                        cache_off("XHDFE_MOBILITY_MODE", "XHDFE_MOBILITY_PROFILE") &&
+                        hdfe::detail::effective_gpu_backend() == hdfe::detail::GpuBackend::Cpu &&
+                        cluster_map.size() == 1 && cluster_map[0] == 0 &&
+                        (dup_map.empty() || std::all_of(dup_map.begin(), dup_map.end(), [](int d) { return d < 0; }));
+                    const bool precode_scope = precode_shape && opts.num_threads > 1;
+#endif
+                    bool collect_facts = nfe > 0 && !group_mode && !has_individual &&
+                                         !opts.weights_are_frequencies;
+#ifdef XHDFE_TIER_PRECODE
+                    collect_facts = collect_facts && !precode_scope;
+#endif
                     const bool parallel_done =
-                        read_inputs_parallel(parallel_read, obs, doubles, ids);
+                        read_inputs_parallel(parallel_read, obs, doubles, ids,
+                                             collect_facts ? &fused.fe_facts : nullptr
+#ifdef XHDFE_TIER_PRECODE
+                                             , precode_scope ? &precode : nullptr
+#endif
+                                             );
+#ifdef XHDFE_TIER_PRECODE
+                    if (precode_shape && opts.num_threads == 0 && parallel_done && parallel_read.read_team > 1)
+                        opt::tuning("precode_requires_explicit", 1, opt::Automatic);
+#endif
+                    // The serial reader may defer an entire wide-ID column.
+                    // Only the parallel reader checks every value in this path.
+                    if (checked_read && !parallel_done) return false;
                     if (!parallel_done && !read_columns_fused(obs, doubles, ids)) {
                         return false;
                     }
@@ -4416,7 +5660,7 @@ STDLL stata_call(int argc, char* argv[]) {
                     fused_id_columns = static_cast<int>(ids.size());
                     for (std::size_t k = 0; k < ids.size(); ++k) {
                         if (ids[k].exact_int32) {
-                            *id_ready[k] = 1;
+                            *id_ready[k] = {true, ids[k].coded};
                         } else {
                             // Its column reader allocates what it needs.
                             *id_storage[k] = Eigen::VectorXi();
@@ -4433,6 +5677,10 @@ STDLL stata_call(int argc, char* argv[]) {
             }
             plugin_cpu_profile_log_elapsed("read_fused", read_fused_t0);
             if (plugin_cpu_profile_enabled()) {
+                if (parallel_read.read_used || parallel_read.read_fallback)
+                    parallel_read.read_profile.report(parallel_read.read_team, parallel_read.read_workers, n,
+                                                      parallel_read.read_values, parallel_read.read_blocks,
+                                                      parallel_read.read_used);
                 std::cerr << "plugin_profile label=read_fused_mode done=" << (fused.done ? 1 : 0)
                           << " id_columns=" << fused_id_columns
                           << " id_columns_left_to_column_reader=" << fused_id_columns_left << '\n';
@@ -4440,8 +5688,24 @@ STDLL stata_call(int argc, char* argv[]) {
             }
         }
 
+#ifdef HDFE_USE_CUDA
+        if (parallel_read.cuda.done) opt::setting_used(kCudaWarmup);
+        else if (parallel_read.cuda.asked) cuda_warmup_refusal = "read";
+        // A fit on the CPU neither writes the line nor reads the setting, which e(opt_setting_outcomes) would tell.
+        if (hdfe::detail::effective_gpu_backend() == hdfe::detail::GpuBackend::Cuda && plugin_cuda_profile_enabled())
+            std::fprintf(stderr, "cuda_profile label=warmup started=%d reason=%s devices_ms=%.3f context_ms=%.3f\n",
+                         parallel_read.cuda.done ? 1 : 0, cuda_warmup_refusal ? cuda_warmup_refusal : "none",
+                         parallel_read.cuda.clocks.devices_ms, parallel_read.cuda.clocks.context_ms);
+#endif
+        if (parallel_read.allowed && std::strcmp(parallel_read.read_reason, "not_reached") == 0)
+            parallel_read.read_reason = "fused_setup_or_scope";
+        if (!resident && checked_read && !(fused.done && fused.parallel)) return request_markout(parallel_read.read_reason);
+        if (checked_read && has_weight &&
+            !weights_as_marked(fused.weights, opts.weights_are_frequencies, parallel_read.read_team))
+            return request_markout("weight_values");
         const auto read_yx_t0 = std::chrono::steady_clock::now();
-        if (fused.done) opt::accept(OptFeature::FusedRead);
+        if (resident) opt::gate(OptFeature::FusedRead,false,"rcpu");
+        else if (fused.done) opt::accept(OptFeature::FusedRead);
         else if (fused_read_enabled()) opt::reject(OptFeature::FusedRead, "separate_columns", opt::Serial);
         else opt::off(OptFeature::FusedRead);
         if (!fused.done) {
@@ -4475,9 +5739,10 @@ STDLL stata_call(int argc, char* argv[]) {
             }
             individual_fe_read_index = dup;
         }
-        std::vector<Eigen::VectorXi> fes;
+        std::vector<Eigen::VectorXi> local_fes;
+        auto& fes=resident && resident->geometry ? resident->geometry->raw : local_fes;
         fes.reserve(static_cast<std::size_t>(nfe));
-        for (int d = 0; d < nfe; ++d) {
+        for (int d = resident && resident->structure_hit ? nfe : 0; d < nfe; ++d) {
             const int dup =
                 fe_dup_map.empty() ? -1 : fe_dup_map[static_cast<std::size_t>(d)];
             if (dup >= 0) {
@@ -4488,37 +5753,59 @@ STDLL stata_call(int argc, char* argv[]) {
                 // slope terms on one FE): reuse the coded ids instead of
                 // re-reading and re-coding the full column.
                 fes.push_back(fes[static_cast<std::size_t>(dup)]);
+                if (!fused.fe_facts.columns.empty()) {
+                    const auto* source = fused.fe_facts.match(static_cast<std::size_t>(dup),
+                                                              fes[dup].data(), n);
+                    if (source && fes.back().size() == n) {
+                        auto& copy = fused.fe_facts.columns[static_cast<std::size_t>(d)];
+                        copy = *source;
+                        copy.raw = fes.back().data();
+                    }
+                }
                 continue;
             }
             const int var_idx = idx_fe_start + d;
             const bool validate_individual = has_individual && d == individual_fe_read_index;
             Eigen::VectorXi v;
-            if (fused.done && fused.fe_ready[static_cast<std::size_t>(d)]) {
+            const auto state = fused.done ? fused.fe_ready[static_cast<std::size_t>(d)] : FusedIdState{};
+            auto* fact = fused.fe_facts.columns.empty() ? nullptr :
+                         &fused.fe_facts.columns[static_cast<std::size_t>(d)];
+            if (state.ready) {
                 v = std::move(fused.fes[static_cast<std::size_t>(d)]);
-            } else if (!(fused.done &&
-                         read_wide_id_on_team(parallel_read, fused.parallel, obs, var_idx,
-                                              validate_individual, "fes", v))) {
+            }
+            if ((!state.ready || state.coded) &&
+                !(fused.done && read_wide_id_on_team(parallel_read, fused.parallel, obs, var_idx,
+                                                     validate_individual, "fes", v, state.coded, fact))) {
                 // A column the fused pass left (wide) whose team read did
                 // not run or was discarded, or no fused pass: today's reader.
                 v = read_categorical_numeric(var_idx, "fes", validate_individual);
             }
             fes.push_back(std::move(v));
+            if (fact && !fact->matches(fes.back().data(), static_cast<int>(fes.back().size()))) *fact = {};
         }
         plugin_cpu_profile_log_elapsed("read_fes", read_fes_t0);
 
         std::vector<HeterogeneousSlopeTerm> slopes;
+        if (nslope == 0 && args.has("slope_owners"))
+            throw_with_prefix("xhdfe plugin: ", "slope_owners requires slopes");
         if (nslope > 0) {
             std::vector<int> slope_fe_map =
                 parse_csv_ints_ordered(args.get_required("slope_fe_map"), "slope_fe_map");
             std::vector<int> slope_intercepts =
                 parse_csv_ints_ordered(args.get_required("slope_intercepts"), "slope_intercepts");
-            if (static_cast<int>(slope_fe_map.size()) != nslope) {
+            if (slope_fe_map.size() != static_cast<std::size_t>(nslope)) {
                 throw_with_prefix("xhdfe plugin: ",
                                   "slope_fe_map length must equal nslope");
             }
-            if (static_cast<int>(slope_intercepts.size()) != nslope) {
+            if (slope_intercepts.size() != static_cast<std::size_t>(nslope)) {
                 throw_with_prefix("xhdfe plugin: ",
                                   "slope_intercepts length must equal nslope");
+            }
+            std::vector<int> owners;
+            if (const auto map = args.get_optional("slope_owners")) {
+                owners = parse_csv_ints_ordered(*map, "slope_owners");
+                if (owners.size() != slope_fe_map.size())
+                    throw_with_prefix("xhdfe plugin: ", "invalid slope_owners length");
             }
             const auto read_slopes_t0 = std::chrono::steady_clock::now();
             slopes.reserve(static_cast<std::size_t>(nslope));
@@ -4529,9 +5816,11 @@ STDLL stata_call(int argc, char* argv[]) {
                                       "slope_fe_map entry out of range");
                 }
                 const int include_intercept = slope_intercepts[static_cast<std::size_t>(d)];
-                if (include_intercept != 0 && include_intercept != 1) {
+                // 0 the slope only, 1 with its intercept, 2 the slope of a term whose intercept came with an
+                // earlier one (fe##c.(x z)).
+                if (include_intercept < 0 || include_intercept > 2) {
                     throw_with_prefix("xhdfe plugin: ",
-                                      "slope_intercepts entries must be 0 or 1");
+                                      "slope_intercepts entries must be 0, 1 or 2");
                 }
                 Eigen::VectorXd values;
                 const int var_idx = idx_slope_start + d;
@@ -4545,7 +5834,19 @@ STDLL stata_call(int argc, char* argv[]) {
                 }
                 HeterogeneousSlopeTerm term;
                 term.fe_index = mapped_fe;
-                term.include_intercept = include_intercept != 0;
+                term.include_intercept = include_intercept == 1;
+                term.shares_intercept = include_intercept == 2;
+                if (!owners.empty()) {
+                    const int owner = owners[d];
+                    if (term.shares_intercept
+                            ? owner < 0 || owner >= mapped_fe ||
+                              std::none_of(slopes.begin(), slopes.end(), [&](const auto& s) {
+                                  return s.fe_index == owner && s.include_intercept;
+                              })
+                            : owner != -1)
+                        throw_with_prefix("xhdfe plugin: ", "invalid shared slope owner");
+                    term.intercept_fe_index = owner;
+                }
                 term.values = std::move(values);
                 slopes.push_back(std::move(term));
             }
@@ -4569,6 +5870,14 @@ STDLL stata_call(int argc, char* argv[]) {
         }
         const Eigen::VectorXd* w_ptr = weights ? &(*weights) : nullptr;
 
+#ifdef HDFE_FIT_CLUSTER_VIEW
+        const Eigen::VectorXi* borrowed_cluster = nullptr;
+        hdfe::detail::BufferInput buffer_input;
+#ifdef XHDFE_TIER_BUFFERS
+        const char* buffer_audit = std::getenv("XHDFE_TIER_BUFFER_AUDIT");
+        buffer_input.audit = buffer_audit && std::strcmp(buffer_audit, "1") == 0;
+#endif
+#endif
         std::optional<std::vector<Eigen::VectorXi>> clusters;
         if (nclust > 0) {
             std::vector<int> cluster_fe_map;
@@ -4593,20 +5902,59 @@ STDLL stata_call(int argc, char* argv[]) {
                         throw_with_prefix("xhdfe plugin: ",
                                           "cluster_fe_map entry out of range");
                     }
+#ifdef HDFE_FIT_CLUSTER_VIEW
+                    if (nclust == 1 && !group_mode && !has_individual &&
+#ifdef XHDFE_TIER_BUFFERS
+                        mapped_fe == 0 && fused.done && fused.parallel && precode.matches(fes, n)
+#else
+                        n > 0 && args.has("runtime_config") && !omp_in_parallel() &&
+                        std::strcmp(XHDFE_STATA_BUILD_CPU, "native") == 0 &&
+                        opts.se_type == StandardErrorType::Cluster &&
+                        opts.tolerance_mode == ToleranceMode::ReghdfeComparable &&
+                        // On CUDA too since 29dec2026, where the fit asks for it (then it fails without a device, and does
+                        // not repeat on the CPU), but for a weighted fit that weightedcpuroute() sends to the CPU.
+                        (hdfe::detail::effective_gpu_backend() == hdfe::detail::GpuBackend::Cpu ||
+                         (gpu_backend_scope && !opts.weighted_cpu_route &&
+                          hdfe::detail::effective_gpu_backend() == hdfe::detail::GpuBackend::Cuda)) &&
+                        stata_read_switch_enabled(hdfe::detail::kClusterView)
+#endif
+                        ) {
+                        buffer_input.d = static_cast<std::size_t>(mapped_fe);
+                        borrowed_cluster = &fes[buffer_input.d];
+                        buffer_input.data = borrowed_cluster->data();
+                        buffer_input.n = borrowed_cluster->size();
+#ifdef HDFE_STATA_CLUSTER_VIEW
+                        const int formed = form_cluster_read_team(parallel_read, *borrowed_cluster);
+#endif
+                        if (plugin_cpu_profile_enabled() || buffer_input.audit)
+                            std::cerr << "plugin_profile label=cluster_view used=1 rows=" << n
+                                      << " same=" << (borrowed_cluster->data() == fes[buffer_input.d].data())
+#ifdef HDFE_STATA_CLUSTER_VIEW
+                                      << " dimension=" << buffer_input.d << " formed=" << formed
+#endif
+                                      << " bytes_avoided=" << static_cast<std::int64_t>(n) * sizeof(int) << '\n';
+                        continue;
+                    }
+#endif
                     c.push_back(copy_ids_on_read_team(parallel_read, fes[static_cast<std::size_t>(mapped_fe)]));
                     continue;
                 }
                 const int var_idx = idx_clust_start + d;
                 Eigen::VectorXi v;
-                if (fused.done && fused.cluster_ready[static_cast<std::size_t>(d)]) {
+                const auto state = fused.done ? fused.cluster_ready[static_cast<std::size_t>(d)] : FusedIdState{};
+                if (state.ready) {
                     v = std::move(fused.clusters[static_cast<std::size_t>(d)]);
-                } else if (!(fused.done &&
-                             read_wide_id_on_team(parallel_read, fused.parallel, obs, var_idx,
-                                                  false, "clusters", v))) {
+                }
+                if ((!state.ready || state.coded) &&
+                    !(fused.done && read_wide_id_on_team(parallel_read, fused.parallel, obs, var_idx,
+                                                         false, "clusters", v, state.coded))) {
                     v = read_categorical_numeric(var_idx, "clusters");
                 }
                 c.push_back(std::move(v));
             }
+#ifdef HDFE_FIT_CLUSTER_VIEW
+            if (!borrowed_cluster)
+#endif
             clusters = std::move(c);
             plugin_cpu_profile_log_elapsed("read_clusters", read_clusters_t0);
         }
@@ -4631,6 +5979,7 @@ STDLL stata_call(int argc, char* argv[]) {
             plugin_cpu_profile_log_elapsed("read_instruments", read_instruments_t0);
         }
         const Eigen::MatrixXd* inst_ptr = instruments ? &(*instruments) : nullptr;
+        if (resident) resident->materialise=hdfe::rcpu::elapsed(resident->begin);
         plugin_cpu_profile_log_elapsed("read_total", read_total_t0);
         laps.restart();
         if (plugin_cpu_profile_enabled()) {
@@ -4654,8 +6003,8 @@ STDLL stata_call(int argc, char* argv[]) {
                     mix(static_cast<std::uint64_t>(static_cast<std::uint32_t>(data[k])));
                 }
             };
-            mix_doubles(y.data(), y.size());
-            mix_doubles(X.data(), X.size());
+            mix_doubles(input_views ? resident->columns[1] : y.data(), n);
+            mix_doubles(input_views ? resident->columns[2] : X.data(), static_cast<Eigen::Index>(n)*p);
             for (const Eigen::VectorXi& ids : fes) {
                 mix_ints(ids.data(), ids.size());
             }
@@ -4665,6 +6014,10 @@ STDLL stata_call(int argc, char* argv[]) {
             if (weights) {
                 mix_doubles(weights->data(), weights->size());
             }
+#ifdef HDFE_FIT_CLUSTER_VIEW
+            if (borrowed_cluster) mix_ints(borrowed_cluster->data(), borrowed_cluster->size());
+            else
+#endif
             if (clusters) {
                 for (const Eigen::VectorXi& ids : *clusters) {
                     mix_ints(ids.data(), ids.size());
@@ -4710,6 +6063,7 @@ STDLL stata_call(int argc, char* argv[]) {
         const std::optional<std::string> s_tss_within = args.get_optional("s_tss_within");
         const std::optional<std::string> s_saturated = args.get_optional("s_saturated");
         const auto m_saturation_basis = args.get_optional("m_saturation_basis");
+        const auto s_tss_centred = args.get_optional("s_tss_centred");
         const std::optional<std::string> s_iterations = args.get_optional("s_iterations");
         const std::optional<std::string> s_converged = args.get_optional("s_converged");
         const std::optional<std::string> s_abs_residual =
@@ -4813,6 +6167,7 @@ STDLL stata_call(int argc, char* argv[]) {
         const std::optional<std::string> dof_table = args.get_optional("dof_table");
         const std::optional<std::string> omit_reason = args.get_optional("omit_reason");
         const std::optional<std::string> omit_priority = args.get_optional("omit_priority");
+        const std::optional<std::string> factor_indicators = args.get_optional("factor_indicators");
 
         if (omit_priority && !omit_priority->empty()) {
             opts.collinear_priority = read_matrix_vector_int(*omit_priority, "omit_priority");
@@ -4820,6 +6175,9 @@ STDLL stata_call(int argc, char* argv[]) {
         if (!opts.collinear_priority.empty() &&
             static_cast<int>(opts.collinear_priority.size()) < p) {
             throw_with_prefix("xhdfe plugin: ", "omit_priority length is smaller than p");
+        }
+        if (factor_indicators && !factor_indicators->empty()) {
+            opts.factor_indicators = read_matrix_vector_int(*factor_indicators, "factor_indicators");
         }
 
         const auto save_auto_routing_retry = [&](const hdfe::HdfeResults& result) {
@@ -4864,12 +6222,9 @@ STDLL stata_call(int argc, char* argv[]) {
             opt::configure(OptFeature::Pretouch, parallel_read.pretouch,
                            filed_source(parallel_read.pretouch_source));
             opt::tuning("parallel_read_min_values", parallel_read.min_values, opt::Automatic);
-            if (parallel_read.read_fallback && fused.done) log[OptFeature::Read].fallback = opt::Serial;
             if (!parallel_read.read_used && !parallel_read.read_fallback) {
                 if (log[OptFeature::Read].request == 0.0) opt::off(OptFeature::Read);
-                else opt::gate(OptFeature::Read, false, parallel_read.allowed ?
-                    (parallel_read.read_values < parallel_read.min_values ? "min_values" : "team_or_blocks") :
-                    parallel_read.reason);
+                else opt::gate(OptFeature::Read, false, parallel_read.read_reason, opt::Serial);
             }
             if (!parallel_read.pretouch) opt::off(OptFeature::Pretouch);
             else if (pretouch_stores() == 0) opt::gate(OptFeature::Pretouch, false, "no_parallel_buffers");
@@ -4885,9 +6240,29 @@ STDLL stata_call(int argc, char* argv[]) {
             opt::gate(OptFeature::Threads, reg.openmp_enabled(), "openmp_unavailable");
             const int actual_team = std::max(reg.threads_used(), parallel_read_threads_used(parallel_read));
             opt::tuning("fit_team_observed", reg.threads_used(), opt::Automatic);
+            opt::tuning("fit_workers_observed", reg.parallel_workers_active(), opt::Automatic);
+            opt::tuning("fit_team_resolved", reg.threads_effective(), opt::Automatic);
+            opt::tuning("fit_threads_explicit", opts.num_threads > 0, opt::Automatic);
+            // Keep the historical aggregate and expose the fused reader and selection separately.
             opt::tuning("read_team_observed", parallel_read_threads_used(parallel_read), opt::Automatic);
+            opt::tuning("fused_read_team_observed", parallel_read.read_used || parallel_read.read_fallback ?
+                        parallel_read.read_team : 0, opt::Automatic);
+            opt::tuning("read_workers_observed", parallel_read.read_workers, opt::Automatic);
+            opt::tuning("read_team_planned", parallel_read.read_requested_team, opt::Automatic);
+            opt::tuning("read_core_threads", parallel_read.read_core_threads, opt::Automatic);
+            opt::tuning("read_values_observed", parallel_read.read_values, opt::Automatic);
+            opt::tuning("read_blocks", parallel_read.read_blocks, opt::Automatic);
             opt::tuning("selection_team_observed", parallel_read.select_team, opt::Automatic);
+            opt::tuning("selection_workers_observed", parallel_read.select_workers, opt::Automatic);
+            opt::tuning("selection_team_planned", parallel_read.select_requested_team, opt::Automatic);
+            opt::tuning("selection_core_threads", parallel_read.select_core_threads, opt::Automatic);
+            opt::tuning("selection_count_team", parallel_read.select_count_team, opt::Automatic);
+            opt::tuning("selection_count_workers", parallel_read.select_count_workers, opt::Automatic);
+            opt::tuning("selection_fill_team", parallel_read.select_fill_team, opt::Automatic);
+            opt::tuning("selection_fill_workers", parallel_read.select_fill_workers, opt::Automatic);
             opt::tuning("selection_discarded", parallel_read.select_fallback, opt::Automatic);
+            opt::tuning("wide_reader_team_observed", parallel_read.wide_reader_team, opt::Automatic);
+            opt::tuning("wide_reader_workers_observed", parallel_read.wide_reader_workers, opt::Automatic);
             log[OptFeature::Threads].effective = actual_team;
             if (actual_team > 1) {
                 opt::start(OptFeature::Threads);
@@ -4981,7 +6356,7 @@ STDLL stata_call(int argc, char* argv[]) {
             }
             if (report_schema >= 2) {
                 auto& joint = log[OptFeature::JointCuda];
-                if (joint_cuda_requested && joint.eligible < 0 && joint.attempts == 0) {
+                if ((joint_cuda_requested || joint.source == opt::Automatic) && joint.eligible < 0 && joint.attempts == 0) {
                     opt::gate(OptFeature::JointCuda, false, has_weight ? "weights" :
                               opts.retain_fixed_effects ? "savefe" :
                               ninst > 0 ? "iv" : nslope > 0 ? "slopes" :
@@ -5013,10 +6388,15 @@ STDLL stata_call(int argc, char* argv[]) {
                                   "store_fes is not supported with group/individual fixed effects");
             }
 
-            Eigen::VectorXi group_ids(n);
-            for (int i = 0; i < n; ++i) {
-                group_ids(i) =
-                    to_int_checked(read_numeric(idx_group, obs.obs_no(i)), "group");
+            Eigen::VectorXi group_ids;
+            if (has_individual) {
+                group_ids = read_categorical_numeric(idx_group, "group", false, true);
+            } else {
+                group_ids.resize(n);
+                for (int i = 0; i < n; ++i) {
+                    group_ids(i) =
+                        to_int_checked(read_numeric(idx_group, obs.obs_no(i)), "group");
+                }
             }
 
             // Group-only mode: collapse to one row per group and run the standard estimator.
@@ -5084,6 +6464,24 @@ STDLL stata_call(int argc, char* argv[]) {
                     }
                 }
 
+                // Keep each term's metadata, including any shared intercept.
+                // Only its observation vector changes. With no repeats rep_row is the identity.
+                auto slopes_g = std::move(slopes);
+                for (auto& term : slopes_g) {
+                    if (G == n) continue;
+                    Eigen::VectorXd values(G);
+                    for (int g = 0; g < G; ++g) {
+                        values(g) = term.values(rep_row[static_cast<std::size_t>(g)]);
+                    }
+                    for (int i = 0; i < n; ++i) {
+                        if (term.values(i) != values(group_index[static_cast<std::size_t>(i)])) {
+                            throw_with_prefix("xhdfe plugin: ",
+                                              "slope variable is not constant within group()");
+                        }
+                    }
+                    term.values = std::move(values);
+                }
+
                 Eigen::VectorXd y_g(G);
                 Eigen::MatrixXd X_g(G, p);
                 std::vector<Eigen::VectorXi> fes_g;
@@ -5129,7 +6527,8 @@ STDLL stata_call(int argc, char* argv[]) {
                     // Package B: this call is the group() collapse of the plugin, marked
                     // for this call only (cleared on every exit, an exception included).
                     HdfeRegressorV11::GroupedCallMark grouped_call(reg);
-                    reg.fit(y_g, X_g, fes_g, wptr_g, cptr_g, nullptr, {});
+                    reg.fit(y_g, X_g, fes_g, wptr_g, cptr_g, nullptr, {},
+                            slopes_g.empty() ? nullptr : &slopes_g);
                 }
                 if (importance_weights) reg.apply_importance_weights(*wptr_g);
 
@@ -5224,14 +6623,20 @@ STDLL stata_call(int argc, char* argv[]) {
                 if (r.sample_index.size() != r.nobs) {
                     throw_with_prefix("xhdfe plugin: ", "unexpected sample_index size");
                 }
+                const int fe_columns = nslope > 0 ? out_fes : nfe;
                 std::vector<const double*> fe_ptrs;
                 if (store_fes) {
-                    if (static_cast<int>(r.fe_effects.size()) != nfe) {
+                    // With slopes, write the saved coefficients in the ado's column order.
+                    const auto& saved = nslope > 0 ? r.fe_save_effects : r.fe_effects;
+                    if (saved.size() != static_cast<std::size_t>(fe_columns)) {
                         throw_with_prefix("xhdfe plugin: ", "unexpected fe_effects size");
                     }
-                    fe_ptrs.reserve(static_cast<std::size_t>(nfe));
-                    for (int d = 0; d < nfe; ++d) {
-                        fe_ptrs.push_back(r.fe_effects[static_cast<std::size_t>(d)].data());
+                    fe_ptrs.reserve(static_cast<std::size_t>(fe_columns));
+                    for (const auto& column : saved) {
+                        if (nslope > 0 && column.size() != r.nobs) {
+                            throw_with_prefix("xhdfe plugin: ", "unexpected saved FE length");
+                        }
+                        fe_ptrs.push_back(column.data());
                     }
                 }
 
@@ -5268,7 +6673,7 @@ STDLL stata_call(int argc, char* argv[]) {
                         }
                     }
                     if (store_fes) {
-                        for (int d = 0; d < nfe; ++d) {
+                        for (int d = 0; d < fe_columns; ++d) {
                             const ST_retcode rc = SF_vstore(idx_fes_out_start + d, obs_no,
                                                             fe_ptrs[static_cast<std::size_t>(d)][i]);
                             if (rc) {
@@ -5295,13 +6700,38 @@ STDLL stata_call(int argc, char* argv[]) {
             if (importance_weights) reg.apply_importance_weights(*w_ptr);
             const hdfe::HdfeResults& r = reg.results();
 
+            double full_n = r.nobs_full_effective;
+            if (s_N_full && importance_weights && opts.se_type == StandardErrorType::Homoskedastic) {
+                // The long input includes repeated groups. Count the first eligible
+                // row of each group in data order, including groups dropped as singletons.
+                std::unordered_set<int> seen;
+#if LDBL_MANT_DIG == DBL_MANT_DIG
+                hdfe::detail::OlsWide full_sum;
+#else
+                long double full_sum = 0.0L;
+#endif
+                for (int i = 0; i < n; ++i) {
+                    if (seen.insert(group_ids(i)).second) {
+                        full_sum += (*w_ptr)(i);
+                    }
+                }
+#if LDBL_MANT_DIG == DBL_MANT_DIG
+                const double full_weight = full_sum.value();
+#else
+                const double full_weight = static_cast<double>(full_sum);
+#endif
+                if (!hdfe::detail::ieee_finite(full_weight))
+                    throw_with_prefix("xhdfe plugin: ", "group iweight total is outside the finite result range");
+                full_n = std::floor(full_weight);
+            }
+
             if (r.coefficients.size() > 0) {
                 store_row_vector(bmat, r.coefficients);
                 store_matrix(Vmat, r.covariance);
             }
 
             maybe_save_scalar(s_N, r.nobs_effective);
-            maybe_save_scalar(s_N_full, r.nobs_full_effective);
+            maybe_save_scalar(s_N_full, full_n);
             maybe_save_scalar(s_num_singletons, r.num_singletons_effective);
             maybe_save_scalar(s_df_r, r.df_resid);
             maybe_save_scalar(s_df_r_unadj, r.df_resid_unadj);
@@ -5334,6 +6764,7 @@ STDLL stata_call(int argc, char* argv[]) {
                                   r.krylov_max_condition_times_backward_error));
             save_auto_routing_retry(r);
             save_saturation_basis();
+            maybe_save_scalar(s_tss_centred, hdfe::detail::ieee_finite(r.tss_centred) ? r.tss_centred : SV_missval);
             maybe_save_scalar(s_slope_block_checked, r.slope_block_checked ? 1.0 : 0.0);
             maybe_save_scalar(s_slope_block_residual_rel, r.slope_block_residual_rel);
             maybe_save_scalar(s_slope_block_frobenius_rel, r.slope_block_frobenius_rel);
@@ -5417,12 +6848,61 @@ STDLL stata_call(int argc, char* argv[]) {
         // Standard HDFE mode (observation-level).
         laps.lap("fit_setup");
         const auto fit_standard_t0 = std::chrono::steady_clock::now();
-        reg.fit(y, X, fes, w_ptr, c_ptr, inst_ptr, endogenous_idx,
-                slopes.empty() ? nullptr : &slopes);
+#ifdef XHDFE_TIER_PRECODE
+        if (!fused.done || !fused.parallel || !precode.matches(fes, n)) precode.discard();
+        precode.owner = &reg;
+        const hdfe::detail::ScopedPrecode precode_scope(hdfe::detail::precode_input, precode.ready ? &precode : nullptr);
+#endif
+#ifdef XHDFE_TIER_BUFFERS
+        if (borrowed_cluster && !precode.matches(fes, n)) {
+            clusters.emplace();
+            clusters->push_back(copy_ids_on_read_team(parallel_read, *borrowed_cluster));
+            c_ptr = &*clusters;
+            borrowed_cluster = nullptr;
+        }
+#endif
+#ifdef HDFE_FIT_CLUSTER_VIEW
+        buffer_input.owner = &reg;
+        buffer_input.cluster = borrowed_cluster;
+        const hdfe::detail::ScopedBufferInput buffer_scope(borrowed_cluster ? &buffer_input : nullptr);
+#endif
+        {
+            fused.fe_facts.owner = &reg;
+            const hdfe::detail::ScopedFeReadFacts facts_scope(
+                fused.fe_facts.columns.empty() ? nullptr : &fused.fe_facts);
+            if (resident) {
+                resident->owner=&reg;
+                resident->begin=hdfe::rcpu::Clock::now();
+            }
+            hdfe::rcpu::Scope ram_scope(resident.get());
+            if (input_views) {
+                // The session owns this immutable snapshot throughout fit(),
+                // including singleton filtering, certificate checks and retries.
+                const Eigen::Map<const Eigen::VectorXd> y_view(resident->columns[1],n);
+                const Eigen::Map<const Eigen::MatrixXd> X_view(resident->columns[2],n,p);
+                reg.fit(y_view, X_view, fes, w_ptr, c_ptr, inst_ptr, endogenous_idx,
+                        slopes.empty() ? nullptr : &slopes);
+            } else {
+                reg.fit(y, X, fes, w_ptr, c_ptr, inst_ptr, endogenous_idx,
+                        slopes.empty() ? nullptr : &slopes);
+            }
+        }
+        if (resident && resident->preparing) {
+            if (SW_stopflag || SF_poll()) return 1;
+            ram::prepared(*resident);
+            return 0;
+        }
         if (importance_weights) reg.apply_importance_weights(*w_ptr);
         plugin_cpu_profile_log_elapsed("fit_standard", fit_standard_t0);
         laps.restart();
         const hdfe::HdfeResults& r = reg.results();
+#ifdef XHDFE_TIER_BUFFERS
+        // C1 (credit overhead, 20dec2026): every standard fit under the audit switch, so that a residual move
+        // outside the borrowed buffers is audited too.
+        if (buffer_input.audit)
+            std::cerr << "plugin_profile label=residual_publication rows=" << r.residuals.size()
+                      << " digest=" << hdfe::detail::residual_digest(r.residuals) << '\n';
+#endif
 
         if (r.coefficients.size() > 0) {
             store_row_vector(bmat, r.coefficients);
@@ -5509,7 +6989,11 @@ STDLL stata_call(int argc, char* argv[]) {
         }
 
         std::vector<uint8_t> keep;
-        if (esample_prefilled && r.nobs < n) {
+        // C5 (credit overhead, 20dec2026): when only e(sample) is written back, serially, the rows to
+        // clear are the gaps of a strictly ascending sample_index, without a mask of the kept rows.
+        const bool gaps_scope = esample_prefilled && r.nobs < n && !store_resid && !store_groupvar &&
+                                !store_fes && writeback_team(reg, r.nobs) <= 1;
+        if (esample_prefilled && r.nobs < n && !gaps_scope) {
             keep.assign(static_cast<std::size_t>(n), 0);
         }
 
@@ -5587,14 +7071,34 @@ STDLL stata_call(int argc, char* argv[]) {
 
         // When the ado prefills e(sample)=1 for the candidate sample, clear dropped observations
         // only. This avoids O(nobs) SF_vstore calls on large panels when singletons are dropped.
-        if (!keep.empty()) {
-            const auto clear_row = [&](int i) {
-                const int obs_no = obs.obs_no(i);
-                const ST_retcode rc = SF_vstore(idx_esample_out, obs_no, 0.0);
-                if (rc) {
-                    throw_with_prefix("xhdfe plugin: ", "failed to clear e(sample)");
+        const auto clear_row = [&](int i) {
+            const int obs_no = obs.obs_no(i);
+            const ST_retcode rc = SF_vstore(idx_esample_out, obs_no, 0.0);
+            if (rc) {
+                throw_with_prefix("xhdfe plugin: ", "failed to clear e(sample)");
+            }
+        };
+        // C5: the loop above checked every index against [0, n); the order is checked before any store.
+        const bool clear_gaps = gaps_scope && strictly_ascending(r.sample_index);
+        if (gaps_scope && !clear_gaps) {
+            keep.assign(static_cast<std::size_t>(n), 0);
+            for (int i = 0; i < r.nobs; ++i) {
+                keep[static_cast<std::size_t>(r.sample_index(i))] = 1;
+            }
+        }
+        if (clear_gaps) {
+            int next = 0;
+            for (int i = 0; i < r.nobs; ++i) {
+                const int row = r.sample_index(i);
+                for (; next < row; ++next) {
+                    clear_row(next);
                 }
-            };
+                next = row + 1;
+            }
+            for (; next < n; ++next) {
+                clear_row(next);
+            }
+        } else if (!keep.empty()) {
             std::optional<std::vector<int>> dropped_rows;
             if (writeback_observer && n - r.nobs <= kWritebackMaxBufferedRows) {
                 try {
@@ -5628,8 +7132,18 @@ STDLL stata_call(int argc, char* argv[]) {
             std::max(parallel_read_threads_used(parallel_read), writeback_threads),
             std::max(parallel_read_workers_active(parallel_read), writeback_workers));
         plugin_cpu_profile_log_elapsed("writeback_standard", writeback_standard_t0);
+        if (resident) {
+            if (!r.converged || !r.precision_certified || (resident->projection && !resident->projection->team))
+                throw std::runtime_error("rcpu: incomplete fit");
+            resident->publish=hdfe::rcpu::elapsed(writeback_standard_t0);
+            if (SW_stopflag || SF_poll()) return 1;
+            ram::stage(std::move(resident));
+        }
         plugin_cpu_profile_log_elapsed("plugin_total", plugin_total_t0);
 
+        return static_cast<ST_retcode>(0);
+    } catch (const ParallelReadRestart&) {
+        restart = true;
         return static_cast<ST_retcode>(0);
     } catch (const hdfe::detail::CudaSchurLibraryError& error) {
         std::string message = error.message_for("Stata") + '\n';
@@ -5647,7 +7161,28 @@ STDLL stata_call(int argc, char* argv[]) {
         if (msg.empty() || msg.back() != '\n') {
             msg.push_back('\n');
         }
+        // A fit refused by its own checks, or whose saved effects could not be recovered, is not an error of the call.
         const bool numerical_failure =
+            dynamic_cast<const hdfe::detail::N1Failure*>(&e) != nullptr ||
+            msg.find("Fixed-effect recovery produced non-finite coefficients") != std::string::npos ||
+            msg.find("Requested GPU backend did not converge during fixed-effect recovery") != std::string::npos ||
+            msg.find("2x2 recovered FE residual exceeds the finite output range") != std::string::npos ||
+            msg.find("2x2 FE recovery geometry changed") != std::string::npos ||
+            msg.find("2x2 FE recovery mean exceeds the finite output range") != std::string::npos ||
+            msg.find("Multiway covariance PSD projection did not converge") != std::string::npos ||
+            msg.find("Intercept covariance PSD repair did not converge") != std::string::npos ||
+            msg.find("Intercept covariance PSD reference exceeded numeric range") != std::string::npos ||
+            msg.find("missed the bounded xhdfe-fast repair target") != std::string::npos ||
+            msg.find("converged fit produced invalid ") != std::string::npos ||
+            msg.find("The CUDA joint attempt exhausted maxiter()") != std::string::npos ||
+            msg.find("iweight covariance scaling overflowed") != std::string::npos ||
+            msg.find("iweight covariance overflowed") != std::string::npos ||
+            msg.find("iweight fit statistics overflowed") != std::string::npos ||
+            msg.find("OLS inference numerical range could not be preserved") != std::string::npos ||
+            msg.find("OLS rank precision is not attainable") != std::string::npos ||
+            msg.find("OLS rank calculation exceeded its numerical range") != std::string::npos ||
+            msg.find("OLS rank check received non-finite values") != std::string::npos ||
+            msg.find("Failed to factorize X'X") != std::string::npos ||
             msg.find(": did not converge;") != std::string::npos ||
             msg.find(": precision certification failed;") != std::string::npos ||
             msg.find(": heterogeneous-slope acceptance criteria not met after continuation;") !=
@@ -5672,3 +7207,65 @@ STDLL stata_call(int argc, char* argv[]) {
         return static_cast<ST_retcode>(198);
     }
 }
+
+static ST_retcode guarded_call(int argc, char* argv[], bool& restart) {
+    StataThreadScope scope;
+    ST_retcode rc = 498;
+    try {
+        rc = run_call(argc, argv, restart, scope);
+    } catch (...) {
+        restart = false;
+        SF_error(const_cast<char*>("xhdfe plugin: exception while handling a fit error\n"));
+    }
+    if (!scope.finish()) {
+        restart = false;
+        SF_error(const_cast<char*>("xhdfe plugin: OpenMP thread controls were not restored\n"));
+        return 498;
+    }
+    return rc;
+}
+
+STDLL stata_call(int argc, char* argv[]) {
+    bool restart = false;
+    ST_retcode rc = guarded_call(argc, argv, restart);
+    if (restart) {
+        restart = false;
+        rc = guarded_call(argc, argv, restart);  // no pass is parallel any more
+        if (restart) {
+            SF_error(const_cast<char*>("xhdfe plugin: two reads of the data differ\n"));
+            return static_cast<ST_retcode>(498);
+        }
+    }
+    return rc;
+}
+
+// Windows: keep this DLL mapped until the process ends. The plugin links its
+// OpenMP runtime statically, and its idle worker threads outlive a parallel
+// region. When Stata unloads the plugin (discard, clear all, program drop),
+// Windows unmaps the code those threads are parked in; each reload then
+// leaves another team of orphans, and any wake-up would run unmapped code.
+// The 2.43 release and the Ubuntu MinGW build leaked nine threads per reload
+// (21dec2026). Pinning on the first call keeps the threads valid. A reload
+// from the same path then reuses the mapped image; the ado's version check
+// still guards a changed plugin, and a different path loads a new image.
+// Failure to pin changes nothing else.
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+int pin_plugin_module() noexcept {
+    static const int pinned = [] {
+        HMODULE module = nullptr;
+        return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                  reinterpret_cast<LPCWSTR>(&pin_plugin_module), &module) ? 1 : 0;
+    }();
+    return pinned;
+}
+#else
+int pin_plugin_module() noexcept { return -1; }
+#endif

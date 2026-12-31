@@ -2,14 +2,22 @@
 
 **Linear regression with high-dimensional fixed effects in Stata, Python and R on one C++ core.**
 
-`Version 2.43.0` · `License: MIT` · `Stata + Python + R` · `Optional CUDA GPU`
+`Version 2.47.0` · `License: MIT` · `Stata + Python + R` · `Optional CUDA GPU`
+
+**31 December 2026.** Stata can prepare a block of columns once for several
+regressions with the same fixed effects. The experimental RAM route uses the
+CPU plugin. The VRAM route requires a separate build of the SM90 library on
+Linux. See the [Stata help](stata/xhdfeupload.sthlp) and the
+[build instructions](stata/README.md).
 
 [Installation and examples](#choose-your-language) ·
 [Performance tuning](#performance-tuning) ·
 [Benchmarks](#benchmarks) ·
 [Stata runtime settings](#stata-runtime-settings) ·
 [Working paper](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7271338) ·
-[Release notes](docs/releases/RELEASE_NOTES_2.43.0.20261217.md) ·
+[Release notes](docs/releases/RELEASE_NOTES_2.47.0.20261231.md) ·
+[2.47.0 validation](docs/releases/VALIDATION_2.47.0.20261231.md) ·
+[2.43.0 release notes](docs/releases/RELEASE_NOTES_2.43.0.20261217.md) ·
 [2.43.0 validation](docs/releases/VALIDATION_2.43.0.20261217.md)
 
 The installation commands below point to the public distribution. Check the
@@ -53,7 +61,7 @@ in Python, or `packageVersion("xhdfe")` in R.
 `xhdfe` focuses on linear OLS and 2SLS. These packages provide options for
 other estimators, inference or execution workflows.
 
-| Package | Capabilities outside xhdfe 2.43.0 | Documentation |
+| Package | Capabilities outside xhdfe 2.47.0 | Documentation |
 | --- | --- | --- |
 | `reghdfe` 6.14.1 and the Stata ecosystem | `reghdfe, parallel(#)` runs separate Stata processes using `parallel`. `ivreghdfe` 1.1.4 provides LIML and two-step GMM with absorbed effects. `ppmlhdfe` provides Poisson PML with separation checks. | [reghdfe help](https://scorreia.com/help/reghdfe.html) · [ivreghdfe](https://github.com/sergiocorreia/ivreghdfe#comparison-with-other-commands) · [ppmlhdfe help](https://scorreia.com/help/ppmlhdfe.html) |
 | Johannes F. Schmieder's `fereg` 0.6.8 (Stata) | `feppml` for Poisson PML, `memory(low)` and `poolsize(#)` for low-memory work blocks, and explicit combinatorial multigrid (CMG) preconditioning. `solver(cg, reduce(eliminate) precondition(cmg))` is an experimental route for two categorical intercept effects. | [Tagged README](https://github.com/johannes-schmieder/fereg/blob/v0.6.8/README.md) |
@@ -81,9 +89,9 @@ models. [PyFixest backends](https://pyfixest.org/changelog.html) · [Julia GPU m
 - **Optional GPU** — Request CUDA in Stata, Python or R. Check `e(gpu_used)`,
   `gpu_used_` or `gpu_used` for actual device use. Stata reports its documented
   CPU routes with separate status codes. [GPU guide](docs/gpu.md)
-- **Repeated CUDA regressions on one captured frame** — `xhdfeupload` in
-  Stata, experimental, for Linux with an `sm_90` device. Its CUDA library is
-  built from source. See
+- **Repeated regressions on one captured frame** — the experimental
+  `xhdfeupload` command in Stata supports RAM on the CPU and VRAM on
+  Linux with an `sm_90` device. Build the resident CUDA library from source. See
   [the Stata section](#optional-frame-upload-for-repeated-cuda-regressions).
 - **AKM / worker-firm post-estimation** — plug-in, AGSU, and KSS leave-out
   variance decompositions; exact or Johnson-Lindenstrauss leverages; component
@@ -130,7 +138,7 @@ The installed commands are:
 | `xhdfegelbachetable` | Publication-oriented Gelbach tables (`help xhdfegelbachetable`). |
 | `xhdfegelbachcoefplot` | Identity-preserving Gelbach waterfall plot (`help xhdfegelbachcoefplot`). |
 | `xhdfegpu` | Builds conventional CPU/CUDA plugins on Linux and reports their build targets (`help xhdfegpu`). |
-| `xhdfeupload` | Captures columns of the current frame in CUDA memory for repeated regressions. Experimental; Linux with an `sm_90` device, and its CUDA library is built from source (`help xhdfeupload`). |
+| `xhdfeupload` | Captures columns of the current frame in RAM or CUDA VRAM and can prepare their projection for repeated regressions. Experimental (`help xhdfeupload`). |
 
 To install only the standalone partial-out tool:
 
@@ -191,25 +199,40 @@ foreach field in request source eligible attempts rejected used reason fallback 
 }
 ```
 
-The catalogue defines 163 runtime settings. Schema 3 (`e(opt_diag_version)`
+The catalogue defines 194 runtime settings. Schema 3 (`e(opt_diag_version)`
 equal to 3) publishes 94 named rows and distinguishes an ineligible path
 from a rejected attempt. Consult `e(opt_used)` for paths that contributed and
 `e(opt_outcomes)` for the compact decisions. The matrix and macros are
 available with traces off. [Stata help](stata/xhdfe.sthlp)
 
-The hybrid setting `reduced_pcg_joint_cuda(on)` is off by default. It allows
-a CPU joint factor inside the conventional CUDA reduced-system tier for
-eligible unweighted OLS in `reghdfe-comparable` mode. The fit needs three
-absorbed effects, more than eight projection columns including the outcome,
-and no saved effects or heterogeneous slopes. The joint factor and the
-confirmed residual stopping rule must be enabled. Admission, the remaining
-iteration budget and the precision certificate still apply. Read
-`e(reduced_pcg_joint_cpu_used)` to verify a contribution to the accepted
-projection. The optional `reducedpcgdevice(on)` controls the recurrence
-within the conventional CUDA tier on supporting plugins. Frame upload and
+A fit on CUDA can use a joint factor computed on the CPU inside the
+conventional CUDA reduced-system tier. It applies to eligible unweighted OLS
+in `reghdfe-comparable` mode with two to four absorbed effects, at least one
+regressor, and no saved effects or heterogeneous slopes. The joint factor and
+the confirmed residual stopping rule must be enabled. Without a setting, the
+factor waits for a stall: the tier starts again with it only if the first
+attempt, with the diagonal, stalls, and this costs nothing to `maxiter()`.
+`optsettings(reduced_pcg_joint_cuda(off))` switches the factor off on CUDA.
+With `on`, the probe of the iterations decides in the first attempt, as on the
+CPU, and a failed attempt leaves the remaining iteration budget to the
+fallback; three effects with four to six regressors are not eligible for it.
+Admission and the precision certificate apply in both cases.
+Read `e(reduced_pcg_joint_cpu_used)` to verify a contribution to the accepted
+projection. On supporting plugins the iterations of that tier stay on the
+device in fits with three absorbed effects and four to six regressors, with the same
+results; `reducedpcgdevice(off)` runs them from the host. Frame upload and
 `rgpu` use a separate resident estimator.
 
 #### Optional frame upload for repeated CUDA regressions
+
+For eligible unweighted OLS models with additive effects, `xhdfeupload` can
+prepare the columns listed in `project()` against `absorb()` before the first
+fit. In RAM use `ram` at capture and `rcpu optsettings(rcpu_subsets(on))`
+at estimation. In VRAM use `vram` at capture and
+`rgpu gpubackend(cuda) optsettings(rgpu_projection_cache(on))` with sample
+posting at estimation. Match the ordered effects, sample and solver settings.
+Check `e(rcpu_prepared_hit)` or `e(rgpu_prepared_hit)` for reuse. The
+[upload help](stata/xhdfeupload.sthlp) gives examples for both routes.
 
 After preparing the active frame, pass its model, fixed-effect and cluster
 columns to `xhdfeupload` and run `xhdfe` as usual. Eligible unweighted OLS
@@ -222,7 +245,8 @@ This experimental route requires Linux x86-64, a CUDA `sm_90` device and
 Stata's Python integration with NumPy, CuPy and matching CUDA libraries.
 Build `xhdfe_rgpu_absorb_sm90_v2.so` from the source archive with
 `stata/tools/build-rgpu-absorb.sh` and place it beside `xhdfeupload.ado`.
-The public release supplies the source for this library. If the resident
+The source archive supplies the library source. The online installer omits
+this library and the optional ABI-1 and ABI-2 bindings. If the resident
 environment is unavailable, the upload reports the reason and continues
 with CPU estimation.
 
@@ -600,6 +624,35 @@ components, and whether the fit needs slopes, weights, IV or saved effects.
 These features determine which requests are candidates. A timing comparison
 needs the same model, sample, covariance estimator and precision target.
 
+### Worker–firm panels with low mobility
+
+For a long panel with many stayers, try the CPU solver on the same estimation
+sample. The example assumes numeric worker, firm and period identifiers.
+
+```stata
+xhdfe y x1 x2, absorb(worker firm year) vce(cluster worker) ///
+    gpubackend(cpu) tolerancemode(reghdfe-comparable) reducedpcgssor(on)
+display e(reduced_pcg_ssor_used)
+display "`e(reduced_pcg_ssor_status)'"
+display e(checked_read)
+```
+
+`reducedpcgssor(on)` is a request for this fit. The solver uses graph
+colouring, a positive diagonal incomplete factor and the Eisenstat trick.
+It checks convergence against the original reduced system. If the
+graph is unsuitable, the ordinary solver remains available. Without the
+option, Stata and Python consider this solver for large panels with few
+movers, also with weights, more than three effects or saved effects.
+`reducedpcgssor(off)` disables it. R uses the ordinary solver.
+
+`checkedread(auto)` lets the Stata plugin check for missing input values
+while reading eligible numeric models, also with weights, instruments or
+saved results. This optimisation is independent of SSOR. Use `checkedread(on)` to allow a native `if` or `in` restriction,
+or `checkedread(off)` to use the usual sample marking throughout.
+For timing comparisons, alternate the order of the commands. A preceding
+GPU fit, worker placement and other activity on a shared machine can
+change the result.
+
 ### Compare two requests in Stata 2.41.0
 
 The public Grunfeld data illustrate how to change only the joint-factor request.
@@ -669,20 +722,20 @@ requests keep the required model and output fixed. See the [Stata help](stata/xh
 
 | Rule and conditions | Starting request or comparison |
 | --- | --- |
-| **R0.** Ordinary, unweighted CPU OLS with two to five categorical FEs and no slopes or grouping | Start with `absorptionmethod(auto) reducedpcg(on) reducedpcgjoint(on) reducedpcgfine(auto)` in Comparable mode with automatic convergence. The reduced tier eliminates the FE with the most levels. Check the rules for saved effects, cache use and mobility profiles if the fit requires them. |
+| **R0.** Ordinary CPU OLS or IV, with or without weights, with two or more categorical FEs and no slopes or grouping | Start with `absorptionmethod(auto) reducedpcg(on) reducedpcgjoint(on) reducedpcgfine(auto)` in Comparable mode with automatic convergence. The reduced tier eliminates the FE with the most levels. Check the rules for saved effects, cache use and mobility profiles if the fit requires them. |
 | **R1.** R0 with slow reduced iterations and an affordable joint factor | Keep `reducedpcgjoint(on)` as the reference and compare `off`. Long chains or sparse links can slow iteration. Factor dimension, fill, work and memory determine whether the joint factor pays. |
-| **R2.** R0 with three FEs, one transposed remaining effect and one of 2–64 levels after elimination | Compare `reducedpcgsplit(on)` with `off` at a fixed joint setting. Split can run with the joint factor disabled or after a definitive refusal without a factor. It requires the confirmed residual stopping rule and must pass cost and memory checks. |
-| **R2a.** R0 with three FEs, one remaining effect of 65–256 levels after elimination (months, for example), another above 256, and units that stay at least eight consecutive periods in one of its levels on average | `reducedpcgruns(on)` is the default. Compare `off`, which restores the earlier order of the sums and its last digits: the rule that admits the runs measures no time. It asks for a joint factor refused for its work and many iterations ahead. `reduced_pcg_runs` in `e(opt_outcomes)` shows whether the runs acted. |
+| **R2.** R0 without weights, with three FEs, one transposed remaining effect and one of 2–64 levels after elimination | Compare `reducedpcgsplit(on)` with `off` at a fixed joint setting. Split can run with the joint factor disabled or after a definitive refusal without a factor. It requires the confirmed residual stopping rule and must pass cost and memory checks. |
+| **R2a.** R0 without weights, with three FEs, one remaining effect of 65–256 levels after elimination (months, for example), another above 256, and units that stay at least eight consecutive periods in one of its levels on average | `reducedpcgruns(on)` is the default. Compare `off`, which restores the earlier order of the sums and its last digits: the rule that admits the runs measures no time. It asks for a joint factor refused for its work and many iterations ahead. `reduced_pcg_runs` in `e(opt_outcomes)` shows whether the runs acted. |
 | **R3.** R0 with a large segment pass and enough memory for finer blocks | Start at `reducedpcgfine(auto)`. Compare factors such as `1`, `4` and `8` where the effective partitions differ. |
 | **R4.** Parallel Stata reading is a material part of command time | Compare `readpretouch(off)` and `on` for the same thread team. It changes which threads first touch the read buffers. |
-| **R5.** The original normal-equation check runs for unweighted CUDA OLS in Comparable mode, without slopes or retained effects | Compare `tilednormal(on)` with `off` on a build that supports x87 tiling. |
+| **R5.** The original normal-equation check runs for unweighted CUDA OLS in Comparable mode, without slopes or retained effects | `tilednormal(on)` is the default on a build that supports x87 tiling. Compare `off`, which gives the same results. |
 | **R6.** Unweighted OLS with heterogeneous slopes and a supported FE shape | With two ordinary FEs and one slope with its intercept, compare CPU `slopesolver(auto)`, `schur` and `direct`. With two slope dimensions on the same identifiers and at least one intercept, compare `schur` and, on CPU, `network` and `direct`. Check slope rank and use the reduced tier with automatic absorption and convergence in Comparable mode. Exclude instruments, saved effects, a saved group variable, caches and mobility profiles. CUDA Schur requires the CUDA reduced tier. |
 | **R7.** Long-format `group()` and `individual()` designs | Use `absorptionmethod(auto)` on CPU and compare explicit `lsmr` where appropriate. This model has a dedicated membership operator. Measure CUDA on its own route. |
 | **R8.** Repeated fits on the same transformed inputs and sample with the same solver contract | Compare a named `absorptioncache()` with `absorptioncachemode(auto)`. Measure the initial write and later hits. A change to the outcome or regressors can invalidate a hit. |
 | **R9.** Repeated fits with the same FE structure and sample but different outcome or regressors | Compare a named `fescache()` with `fecachemode(auto)`. Reuse covers the FE structure and singleton filter. Check eligibility for slopes and grouped fits. |
 | **R10.** Enough independent work and memory bandwidth for multiple threads | Compare explicit `numthreads()` settings. Record Stata's processor setting and the native team's observed size separately. |
 | **R11.** FE recovery is required | Preserve `savefe` or `savefes()` when measuring. Recovery changes the workload and can change solver eligibility. |
-| **R12.** Eligible CUDA model with enough work and device memory | Compare `gpubackend(cuda)` with CPU and test `reducedpcgcuda(on)` on eligible conventional CUDA fits. `reducedpcgdevice(on)` requires a plugin built with the experimental device-controller API. Measure repeated resident `xhdfeupload` fits with their own transfer and timing boundary. |
+| **R12.** Eligible CUDA model with enough work and device memory | Compare `gpubackend(cuda)` with CPU and test `reducedpcgcuda(on)` on eligible conventional CUDA fits. `reducedpcgdevice(on)` is the default on a plugin built with the device-controller API, for three FEs and four to six regressors; compare `off`. Measure repeated resident `xhdfeupload` fits with their own transfer and timing boundary. |
 
 A short time effect is only one part of R2. Count its observed levels **after**
 estimation-sample exclusions and check which dimension the tier eliminates.
@@ -810,6 +863,46 @@ observed after fitting.
 </details>
 
 ## Benchmarks
+
+### Comparação de desempenho — Ready
+
+**30 de dezembro de 2026**
+
+**Base de dados:** `main_95_21_ready.parquet`<br>
+**Observações:** 46 156 187<br>
+**Efeitos fixos:** 5 074 679 trabalhadores, 610 089 empresas e 26 anos<br>
+**Erros-padrão:** agrupados por trabalhador<br>
+**Hardware:** 24 threads nativas e NVIDIA H100 NVL
+
+| Estimador | Versão | Ambiente | Processamento | Optimização | Tempo (s) |
+| --- | --- | --- | --- | --- | ---: |
+| reghdfe | 6.14.1 | Stata | CPU | — | 1 068,24 |
+| fixest | 0.14.2 | R | CPU | — | 340,34 |
+| FixedEffectModels.jl | 2.2.1 | Julia | CPU | — | 241,22 |
+| PyFixest | 0.70.0 | Python | CPU | — | 59,18 |
+| fereg (Schmieder) | 0.6.8 | Stata | CPU | — | 22,59 |
+| fixreg (Liu) | 0.6.4 | Stata | CPU | — | 3,99 |
+| xhdfe | 2.46.0 RAM4 b2 | Stata | CPU | Sem RAM | 3,06 |
+| **xhdfe** | **2.46.0 RAM4 b2** | **Stata** | **CPU** | **Com RAM** | **1,75** |
+| PyFixest | 0.70.0 | Python | GPU | CUDA FP64 | 39,44 |
+| FixedEffectModels.jl | 2.2.1 | Julia | GPU | CUDA FP64 | 24,41 |
+| xhdfe | 2.46.0 RAM4 b2 | Stata | GPU | Sem VRAM | 2,73 |
+| **xhdfe** | **2.46.0 RAM4 b2** | **Stata** | **GPU** | **Com VRAM** | **1,25** |
+
+The 30 December comparison used a private experimental build of xhdfe 2.46.0
+RAM4 b2 compiled for the native Linux host, and fixreg 0.6.4. The portable
+release binaries were not timed in this comparison. The Stata `rmsg` clock
+covered each fit. The bold rows time the first fit of this specification
+after preparing eight columns. Preparation took an additional 3.006 s in RAM
+or 5.114 s in VRAM, once per block. Adding preparation to one fit gives
+approximately 4.76 s in RAM and 6.36 s in VRAM using the displayed times.
+These sums exclude the intervening models. Initial data loading was outside
+the clock. The other estimators show the fastest validated times from
+separate November runs. Native `reghdfe` used the 16 processors licensed
+for Stata/MP. See the [VRAM build instructions](stata/README.md#optional-resident-upload)
+and the [validation scope](docs/releases/VALIDATION_2.47.0.20261231.md).
+
+### Three-run benchmark protocol
 
 These results combine two measurement blocks on the same host, with the same
 inputs and timing boundary. The 10 December 2026 block measured xhdfe 2.41.0 on
@@ -948,8 +1041,10 @@ median uses three completed clocks.
 
 ### Validation and accuracy
 
+The [2.47.0 validation note](docs/releases/VALIDATION_2.47.0.20261231.md)
+distinguishes local Linux measurements from the checks on portable artefacts.
 The [2.43.0 validation note](docs/releases/VALIDATION_2.43.0.20261217.md)
-records the checks, results and scope of this release.
+covers the preceding public release.
 
 The default `reghdfe-comparable` mode is evaluated against independent
 finite-sample oracles and `reghdfe` on the designs covered by the validation
@@ -962,7 +1057,8 @@ The 25 November 2026 validation covers the new slope solver, savefe cache and CP
 [2.35.0 validation](docs/releases/VALIDATION_2.35.0.20261125.md)
 
 The 22 November 2026 validation documents the earlier 2.34.2 and 2.34.1
-comparison. The [benchmarks](#benchmarks) above measure xhdfe 2.41.0.
+comparison. The [three-run benchmarks](#three-run-benchmark-protocol)
+above measure xhdfe 2.41.0.
 [2.34.2 validation](docs/releases/VALIDATION_2.34.2.20261122.md) ·
 [Certification scope](docs/certification/) · [Disclaimer](https://github.com/reisportela/xhdfe-xfe/blob/v2.41.0.20261208/DISCLAIMER.md)
 
@@ -1023,6 +1119,8 @@ Jacobi-preconditioned conjugate gradients. Which effect is eliminated, the
 range of two to five effects, the joint treatment of up to eight columns per
 pass, the limit of 1,500 iterations for that stage and the form of its stall
 test (the residual must halve within each window of iterations) follow `fereg`.
+Since 2.44.0 xhdfe also applies it on the CPU to more than five effects and to
+weighted fits.
 As Schmieder (2026) notes, the elimination is the block reduction of Somaini and
 Wolak (2016), and iterative solutions have precedents in Abowd, Creecy and
 Kramarz (2002) and in Mittag (2019). `xhdfe` does not implement what Schmieder
@@ -1057,6 +1155,13 @@ factor that the reduced-system tier builds on slow iterations, in the versions
 after 2.35.1, follows the same package in the idea of a factor decided by an
 early probe, in the probe's iterations and in its hard budgets.
 
+For the experimental CPU revision of 17 December 2026, we drew on
+[Leo Liu's implementation in `fixreg` 0.6.2](https://github.com/leoliu0/fixreg/blob/3c429415155b6a096435ac785b69ffcddca581f0/crates/fixreg-core/src/precond/eisenstat.rs).
+His use of graph colouring to parallelise SSOR sweeps and the Eisenstat trick
+to combine them with the matrix product guided our design for the reduced
+firm–year system. We implemented these ideas in C++ using `xhdfe`'s existing
+split operator and retained its stopping rule and final accuracy checks.
+
 The numerical methods that `xhdfe` exposes are established ones and are cited
 as such in the [References](#references): partialling out by the
 Frisch–Waugh–Lovell theorem, alternating projections as applied to fixed
@@ -1082,7 +1187,7 @@ If you use `xhdfe` in academic work, please cite it (see
 [`CITATION.cff`](CITATION.cff)):
 
 > Portela, Miguel, and Tiago Tavares. 2026. *xhdfe: High-dimensional fixed
-> effects regression via a C++ backend.* Version 2.43.0.
+> effects regression via a C++ backend.* Version 2.47.0.
 > https://github.com/reisportela/xhdfe-xfe
 
 > Portela, Miguel, and Tiago Tavares. *xhdfe: Fast High-Dimensional
@@ -1114,6 +1219,11 @@ R package's offline build dependency; see
 We are grateful to Paulo Guimarães for encouraging us to develop `xhdfe` and
 for his support throughout its development. We also thank him and Nelson
 Areal for discussions and workshop collaboration on earlier versions.
+
+We thank Leo Liu for making [`fixreg`](https://github.com/leoliu0/fixreg)
+available. His work on preconditioning and
+[combining sample selection with data input in Stata](https://github.com/leoliu0/fixreg/blob/3c429415155b6a096435ac785b69ffcddca581f0/crates/fixreg-stata/src/spi.rs#L378)
+informed the [experimental CPU revision of `xhdfe`](#algorithmic-and-software-provenance).
 
 Miguel Portela thanks the [Banco de Portugal Microdata Research Laboratory
 (BPLIM)](https://bplim.bportugal.pt/) for its support and for the favourable

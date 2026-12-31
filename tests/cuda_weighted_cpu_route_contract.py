@@ -18,10 +18,12 @@ Cases (--only):
   x 2/3/4 effects x comparable/strict, saved effects, instruments, slopes (strict + slopes: the same error before
   estimation), zero weights, the weighted path-like two-effect graph the device refused, saved effects with
   instruments and with slopes, weighted group() fits without individual() with two and three effects in both
-  modes, and the strict rows with the CPU's method recorded: the absolute check is claimed only for a sweep method
-  (an explicit gauss-seidel strict cell), never for the weighted 2x2 direct projection (a control cell).
+  modes (strict with three effects may be refused by its check of the means, as in the published 2.43.0; the routed call
+  then gives the same refusal), and the strict rows with the CPU's method recorded: the absolute check is claimed only for
+  a sweep method (an explicit gauss-seidel strict cell), never for the weighted 2x2 direct projection (a control cell).
 * retry: the weighted CPU retry fires in the CPU arm (eligible, fired, status 2, MLSMR) and the routed arm repeats
-  it exactly: the discriminating identity, which also catches a 7 published too early.
+  it exactly: the discriminating identity, which also catches a 7 published too early (in the former scope, where
+  the reduced tier does not serve weighted fits first).
 * boundaries: one effect, no weights, all ones, fes=[a, a], fast, group() without individual() (routed) and with
   two distinct individuals per group (the device: converged, GPU used, code 1).
 * errors: the CPU-only module keeps today's unavailable error; explicit lsmr/mlsmr keep theirs; an explicit schwarz
@@ -46,8 +48,9 @@ Cases (--only):
   switch-0 device cells are recorded, not graded. The weighted group() fits (exact duplicate rows per group) are
   graded on their coefficients against the oracle of the ungrouped data.
 * nochange: fits the predicate does not route (unweighted, one effect, xhdfe-fast, an unweighted group(), and every
-  fit with the CPU backend) are bit for bit the reference modules' on the CPU backend (the CPU-only and the CUDA builds), and the
-  unrouted device fits agree with the reference CUDA module (A/A beside A/B, AB_PROCESSES per side).
+  fit with the CPU backend) are bit for bit the reference modules' on the CPU backend (the CPU-only and the CUDA builds),
+  with the changes of 24dec2026 off, and the unrouted device fits agree with the reference CUDA module (A/A beside
+  A/B, AB_PROCESSES per side).
 * default (--default-module, CUDA on and XHDFE_GPU_BACKEND_DEFAULT=cuda): with a device an unrequested weighted
   two-effect fit is routed (7); without a visible device (CUDA_VISIBLE_DEVICES empty) today's behaviour of fit
   stays (the CPU fallback, status 2); the unweighted fits are recorded (the reduced tier, which reads the request
@@ -76,6 +79,11 @@ ROOT = HERE.parent
 AP = HERE / 'analytic_precision'
 sys.path.insert(0, str(AP))
 from cuda_fast_restart_contract import cuda_device_visible, gpu_apps  # noqa: E402
+sys.path.insert(0, str(HERE))
+from later_switches import LATER  # noqa: E402
+
+# The former CPU scope: the retry fires in it, and it is the one of the reference modules.
+FORMER = dict(LATER, XHDFE_COMPARABLE_FULL_SCOPE='0')
 
 TOL = 1e-8
 LIMIT_B, LIMIT_SE = 1e-8, 1e-7
@@ -310,6 +318,7 @@ def record(reg, spec, error=None):
                    fe_recovery=[bool(reg.fe_recovery_converged_), int(reg.fe_recovery_iterations_)],
                    method=str(reg.absorption_method_used).replace('AbsorptionMethod.', ''),
                    tier_status=int(reg.reduced_pcg_status_), tier_reason=str(reg.reduced_pcg_reason_),
+                   cache_hit=bool(reg.reduced_pcg_cache_hit_),
                    retry=[bool(reg.auto_routing_retry_eligible_), bool(reg.auto_routing_retry_fired_),
                           int(reg.auto_routing_retry_status_), int(reg.auto_routing_retry_primary_method_),
                           int(reg.auto_routing_retry_primary_iterations_), int(reg.auto_routing_retry_iterations_)],
@@ -645,20 +654,22 @@ def main():
                     p.append(f"the gauss-seidel strict cell did not end on a sweep method: {(k or {}).get('method')}")
             if c['name'].endswith('slopes_strict') and not (k or {}).get('refused'):
                 p.append('strict with slopes was not refused before estimation')
-            if not c['name'].endswith('slopes_strict') and (k or {}).get('refused'):
+            allowed = c['name'].endswith('slopes_strict')
+            if not allowed and (k or {}).get('refused'):
                 p.append(f"the CPU call refused: {(k or {}).get('error', '')[:200]}")
             row('identity', c['name'], p, **extra)
     # ---- the weighted CPU retry fires, and the routed call repeats it
     if 'retry' in want:
         # The saved-effects projection of 16nov (E1) runs the comparable route from its sweep, where the weighted
         # CPU retry fires on cov240k with three effects (run 1: eligible, fired, status 2, Gauss-Seidel primary
-        # of 380 iterations, MLSMR retry of 9); the plain fits go to MLSMR at once and do not reach it.
+        # of 380 iterations, MLSMR retry of 9); the plain fits go to MLSMR at once and do not reach it. Since 24dec2026
+        # the reduced tier serves these weighted fits first, so both arms run in the former scope.
         cells = [spec('retry_aw_3fe_savefe', weights='aw', nfe=3, retain_fes=True),
                  spec('retry_fw_3fe_savefe', weights='fw', nfe=3, retain_fes=True),
                  spec('retry_aw_2fe', weights='aw', nfe=2), spec('retry_aw_pathlike', data='pathlike', nfe=2,
                                                                  weights='aw', se='robust')]
-        routed = by_name(runner.run(module, 'retry_routed', cells, backend='cuda', route=True))
-        cpu = by_name(runner.run(module, 'retry_cpu', cells, backend='cpu'))
+        routed = by_name(runner.run(module, 'retry_routed', cells, backend='cuda', route=True, env=FORMER))
+        cpu = by_name(runner.run(module, 'retry_cpu', cells, backend='cpu', env=FORMER))
         fired = [c['name'] for c in cells if (cpu.get(c['name']) or {}).get('retry', [False, False])[1]]
         for c in cells:
             row('retry', c['name'], compare(routed.get(c['name']), cpu.get(c['name'])),
@@ -845,14 +856,13 @@ def main():
                                    backend='cpu', env=env))
             w, h, c = r.get(f'c_write_{nfe}', {}), r.get(f'c_hit_{nfe}', {}), k.get(f'c_cpu_hit_{nfe}', {})
             p = []
-            if w.get('tier_reason') == 'cache':
+            if w.get('cache_hit') is not False:
                 p.append('the first routed fit hit an entry (expected a write)')
-            if h.get('tier_reason') != 'cache' or h.get('gpu_status_code') != ROUTE:
-                p.append(f"routed hit: reason {h.get('tier_reason')} code {h.get('gpu_status_code')}")
-            if c.get('tier_reason') != 'cache' or c.get('gpu_status_code') != 0:
-                p.append(f"CPU call on the routed entry: reason {c.get('tier_reason')} code {c.get('gpu_status_code')}")
-            if h.get('b_hex') != c.get('b_hex') or h.get('V_sha') != c.get('V_sha'):
-                p.append('the routed hit and the CPU hit differ')
+            if not h.get('cache_hit') or not c.get('cache_hit'):
+                p.append(f"no hit: routed {h.get('cache_hit')}, CPU call on the routed entry {c.get('cache_hit')}")
+            p += compare(h, c)
+            p += [f'{key}: the reader differs from the writer' for key in ('b_hex', 'V_sha', 'se_hex', 'e_sha', 'rss_hex')
+                  if not w.get(key) or w.get(key) != h.get(key)]
             if not cache.is_file():
                 p.append('no cache file written')
             row('caches', f'absorption_cache_{nfe}fe', p)
@@ -986,8 +996,8 @@ def main():
             if mod is None or ref is None:
                 labels.append(f'NOT_EXERCISED: nochange on the CPU backend of the {tag} (a module is missing)')
                 continue
-            a = by_name(runner.run(mod.resolve(), f'nochange_{tag}_new', cpu_cells, backend='cpu'))
-            b = by_name(runner.run(ref.resolve(), f'nochange_{tag}_ref', cpu_cells, backend='cpu'))
+            a = by_name(runner.run(mod.resolve(), f'nochange_{tag}_new', cpu_cells, backend='cpu', env=FORMER))
+            b = by_name(runner.run(ref.resolve(), f'nochange_{tag}_ref', cpu_cells, backend='cpu', env=FORMER))
             for c in cpu_cells:
                 fa, fb = a.get(c['name']) or {}, b.get(c['name']) or {}
                 p = [f'{k}: new {str(fa.get(k))[:100]} ref {str(fb.get(k))[:100]}' for k in keys

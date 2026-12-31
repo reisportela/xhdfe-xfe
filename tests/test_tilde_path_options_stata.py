@@ -37,6 +37,12 @@ generate double y = 0.5*x1 - 0.3*x2 + 0.01*worker + 0.02*firm + rnormal()
 FIT = "xhdfe y x1 x2, absorb(worker firm) gpubackend(cpu) numthreads(2)"
 PARTIAL = "xfepout y x1 x2, absorb(worker firm) gpubackend(cpu) numthreads(2)"
 ROWS = ("fe_structure_cache", "absorption_cache", "mobility_profile")
+# This test uses |difference| <= 1e-9*max(1, |reference|) for each row of each column across two absorption methods.
+# The Comparable precision contract specifies that bound for coefficients. One method gives the same bits here.
+LIMIT = "1e-9"
+# What _datasignature returns for the three columns of the 4,000 rows, when they are there.
+SIGNATURE = re.compile(r"4000:3\(\d+\):\d+:\d+")
+SENTINEL = b"written by the test\n"
 
 
 def hexes(label):
@@ -163,14 +169,26 @@ class TildePathOptionTests(unittest.TestCase):
             + f"capture noisily {PARTIAL} generate(t_) {request}\n" + 'display "RC " _rc\n'
             + "capture confirm variable t_y t_x1 t_x2\n"
             + 'if (_rc == 0) {\n    quietly count if t_y != n_y | t_x1 != n_x1 | t_x2 != n_x2\n'
-            + '    display "DISCORD " r(N)\n}\n',
+            + '    display "DISCORD " r(N)\n    quietly count if '
+            + " | ".join(f"abs(t_{v} - n_{v}) > {LIMIT}*max(1, abs(n_{v}))" for v in ("y", "x1", "x2"))
+            + '\n    display "BEYOND " r(N)\n    quietly _datasignature t_y t_x1 t_x2\n'
+            + '    display "SIGNATURE " r(datasignature)\n}\n',
         )
-        match = re.search(r"^DISCORD (\d+)$", log, re.MULTILINE)
-        return self.parse(log)[2], int(match.group(1)) if match else None
+        found = dict(re.findall(r"^(DISCORD|BEYOND|SIGNATURE) (\S+)$", log, re.MULTILINE))
+        return self.parse(log)[2], found.get("DISCORD"), found.get("BEYOND"), found.get("SIGNATURE")
 
     def assert_written(self, path):
         self.assertTrue(path.is_file(), f"no file at {path}")
         self.assertGreater(path.stat().st_size, 0, f"empty file at {path}")
+
+    def plant_sentinel(self, *paths):
+        """In write mode the second session writes the profile again: only then does the sentinel give way to one."""
+        for path in paths:
+            path.write_bytes(SENTINEL)
+
+    def assert_rewritten(self, *paths):
+        for path in paths:
+            self.assertTrue(path.read_bytes().startswith(b"xhdfe_mobility_profile_v"), f"{path} was not written again")
 
     def assert_no_literal_tilde(self):
         # Kept as a guard: neither the old nor the new ado has been seen to create such a folder.
@@ -179,10 +197,14 @@ class TildePathOptionTests(unittest.TestCase):
     def check_xhdfe(self, tilde_request, tilde_file, control_request, control_file, reads):
         sessions = {}
         for phase in ("1", "2"):
+            if phase == "2" and not reads:
+                self.plant_sentinel(tilde_file, control_file)
             for kind, request in (("tilde", tilde_request), ("absolute", control_request)):
                 sessions[kind, phase] = self.fit(f"{kind}_{phase}", request)
                 if phase == "1":
                     self.assert_written(tilde_file if kind == "tilde" else control_file)
+        if not reads:
+            self.assert_rewritten(tilde_file, control_file)
         for phase in ("1", "2"):
             tilde, absolute = sessions["tilde", phase], sessions["absolute", phase]
             self.assertEqual(tilde[2], 0, f"the ~ request failed in session {phase}")
@@ -198,16 +220,27 @@ class TildePathOptionTests(unittest.TestCase):
             self.assertEqual(used, "1", f"the second fit did not read the {reads} file")
         self.assert_no_literal_tilde()
 
-    def check_xfepout(self, tilde_request, tilde_file, control_request, control_file):
+    def check_xfepout(self, tilde_request, tilde_file, control_request, control_file, profile=False):
+        """The ~ request and the absolute one leave the same columns, bit for bit. So does the call without files, unless a
+        profile is asked for: that leaves out the reduced system, to which a call without files goes first since 25dec2026,
+        and the columns of the two methods agree within LIMIT. A profile is written again in the second session."""
         for phase in ("1", "2"):
-            rc, discord = self.partial(f"tilde_{phase}", tilde_request)
-            self.assertEqual((rc, discord), (0, 0), f"session {phase}: rc {rc}, rows differing from no cache {discord}")
-            if phase == "1":
-                self.assert_written(tilde_file)
-        rc, discord = self.partial("absolute_1", control_request)
-        self.assertEqual((rc, discord), (0, 0))
-        self.assert_written(control_file)
-        sys.stderr.write(f"\n    {tilde_file.name}: {tilde_file.stat().st_size} bytes, equal to no cache\n")
+            signatures = {}
+            if phase == "2" and profile:
+                self.plant_sentinel(tilde_file, control_file)
+            for kind, request, path in (("tilde", tilde_request, tilde_file), ("absolute", control_request, control_file)):
+                rc, discord, beyond, signatures[kind] = self.partial(f"{kind}_{phase}", request)
+                self.assertEqual((rc, beyond if profile else discord), (0, "0"),
+                                 f"{kind}, session {phase}: rc {rc}, rows differing from no file {discord}, beyond the limit {beyond}")
+                self.assertIsNotNone(signatures[kind], f"{kind}, session {phase}: no signature of the columns")
+                self.assertRegex(signatures[kind], SIGNATURE, f"{kind}, session {phase}: invalid signature of the columns")
+                if phase == "1":
+                    self.assert_written(path)
+            self.assertEqual(signatures["tilde"], signatures["absolute"], f"session {phase}: ~ and the absolute path differ")
+        if profile:
+            self.assert_rewritten(tilde_file, control_file)
+        sys.stderr.write(f"\n    {tilde_file.name}: {tilde_file.stat().st_size} bytes | ~ as the absolute path | rows "
+                         f"differing from no file {discord}, beyond {LIMIT} {beyond}\n")
         self.assert_no_literal_tilde()
 
     def test_xhdfe_festructurecache(self):
@@ -264,7 +297,7 @@ class TildePathOptionTests(unittest.TestCase):
     def test_xfepout_mobility_profile(self):
         self.check_xfepout(f'mobfile("~/{FOLDER}/mob.txt") mobilityprofile', self.home / FOLDER / "mob.txt",
                            f'mobfile("{self.home}/{FOLDER}/control_mob.txt") mobilityprofile',
-                           self.home / FOLDER / "control_mob.txt")
+                           self.home / FOLDER / "control_mob.txt", profile=True)
 
 
 if __name__ == "__main__":

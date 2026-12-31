@@ -37,15 +37,16 @@ last line is PASS or the count):
   4. (round 09 B, round 11) the fits the tier cannot take share entries between factor requests: in the fast mode, in a
      weighted comparable fit, in an unweighted IV fit and with a forced solver (XHDFE_USE_KRYLOV=1), an entry
      written at the request 1 is read at "auto" and at 8, and an entry written at "auto" is read at 1, each
-     with the writer's bits. With --published-module the ambiguous v5 fast and three-effect weighted
-     entries miss both ways. The migration fixture covers v5 compatibility for the proven families.
+     with the writer's bits (the IV fit under XHDFE_COMPARABLE_FULL_SCOPE=0 and the weighted one under
+     XHDFE_REDUCED_PCG_WEIGHTS=0: by default the tier takes both since 23dec2026, and an entry written at 8 is
+     a miss at 1 and a hit at 8). With --published-module
+     the ambiguous v5 fast and three-effect weighted entries miss both ways. The migration fixture covers v5 compatibility for the proven families.
      The parity floor off is not reachable from
      Python (only slope fits, which use no cache, turn it off) and is covered by inspection;
-  5. (round 09 B) a fit with saved effects whose E1 projection the tier publishes keeps the partition in
+  5. (round 09 B) a fit with saved effects that the tier serves keeps the partition in
      its key: its entry written at 8 is a miss at 1 (the reader's fresh bits) and a hit at 8. What the hit
      gives after G1: the writer's b, V, residuals, each saved effect and recovery diagnostics by bytes.
-     The writer's residuals, b and V equal those of the fit without saved effects (E1's property on
-     the fresh path). Both pass the reconstruction criterion at the FE tolerance.
+     The writer's residuals, b and V equal those of the fit without saved effects. Both pass the reconstruction criterion at the FE tolerance.
 """
 from __future__ import annotations
 
@@ -350,7 +351,8 @@ def main() -> int:
         # 4. the fits the tier cannot take share the key across factor requests
         published = Path(args.published_module).resolve() if args.published_module else None
         for kind in ("fast", "weighted", "iv", "krylov"):
-            env_kind = {"XHDFE_USE_KRYLOV": "1"} if kind == "krylov" else None
+            env_kind = {"krylov": {"XHDFE_USE_KRYLOV": "1"}, "iv": {"XHDFE_COMPARABLE_FULL_SCOPE": "0"},
+                        "weighted": {"XHDFE_REDUCED_PCG_WEIGHTS": "0"}}.get(kind)
             child_kind = "main" if kind == "krylov" else kind
             base = run(script, module, out, f"{kind}_fresh_1", "1", kind=child_kind, env_extra=env_kind)
             for w, readers in (("1", ("auto", "8")), ("auto", ("1",))):
@@ -368,11 +370,12 @@ def main() -> int:
                 cache = out / f"{kind}_published.cache"
                 wp = run(script, published, out, f"{kind}_published_write", "1", cache, "write", kind=kind,
                          published=True)
-                rd = run(script, module, out, f"{kind}_read_published_by_auto", "auto", cache, "read", kind=kind)
+                rd = run(script, module, out, f"{kind}_read_published_by_auto", "auto", cache, "read", env_kind,
+                         kind=kind)
                 check(cache.exists() and not rd["hit"] and rd["digest"] == base["digest"],
                       f"{kind}: the old ambiguous entry is a miss with the reader's fresh bits")
                 cache = out / f"{kind}_new_for_published.cache"
-                wn = run(script, module, out, f"{kind}_new_write_auto", "auto", cache, "write", kind=kind)
+                wn = run(script, module, out, f"{kind}_new_write_auto", "auto", cache, "write", env_kind, kind=kind)
                 rp = run(script, published, out, f"{kind}_published_read", "1", cache, "read", kind=kind,
                          published=True)
                 check(cache.exists() and not rp["hit"] and rp["digest"] == wp["digest"],
@@ -380,19 +383,28 @@ def main() -> int:
         print("  4: fast, weighted, IV and forced-solver fits: entries shared across requests" +
               (", with misses of the ambiguous families across versions" if published is not None else
                " (no --published-module: no check against 2.34.2)"))
+        for kind in ("iv", "weighted"):
+            own1 = run(script, module, out, f"{kind}_tier_fresh_1", "1", kind=kind)
+            cache = out / f"{kind}_tier_w8.cache"
+            own8 = run(script, module, out, f"{kind}_tier_write_8", "8", cache, "write", kind=kind)
+            by1 = run(script, module, out, f"{kind}_tier_read_8_by_1", "1", cache, "read", kind=kind)
+            by8 = run(script, module, out, f"{kind}_tier_read_8_by_8", "8", cache, "read", kind=kind)
+            check(cache.exists() and own8["status"] == 1 and not by1["hit"] and by1["digest"] == own1["digest"] and
+                  by8["hit"] and by8["digest"] == own8["digest"],
+                  f"{kind} by default: served by the tier (status {own8['status']}), the entry of 8 read at 1: hit "
+                  f"{by1['hit']} (must miss), fresh bits {by1['digest'] == own1['digest']}; at 8: hit {by8['hit']}, "
+                  f"writer's bits {by8['digest'] == own8['digest']}")
         # 5. saved effects through the tier keep the partition in their key (what the hit gives: round 11)
         s1 = run(script, module, out, "savefe_fresh_1", "1", kind="savefe")
         cache = out / "savefe_w8.cache"
         w8 = run(script, module, out, "savefe_write_8", "8", cache, "write", kind="savefe")
         r1 = run(script, module, out, "savefe_read_8_by_1", "1", cache, "read", kind="savefe")
         r8 = run(script, module, out, "savefe_read_8_by_8", "8", cache, "read", kind="savefe")
-        # E1 (the savefe projection) does not take the joint factor of 2.37.0: its fit without saved
-        # effects is the one without the factor (1dec2026, Astra round 03; the pairing of
-        # tests/reduced_pcg_trace_final_contract.py).
-        p8 = run(script, module, out, "savefe_plain_8", "8", kind="savefe_plain",
-                 env_extra={"XHDFE_REDUCED_PCG_JOINT": "0"})
+        # Since 23dec2026 the tier serves the fit with saved effects itself, joint factor included
+        # (tests/savefe_tier_effects_contract.py), so its pair is the plain fit as it runs by default.
+        p8 = run(script, module, out, "savefe_plain_8", "8", kind="savefe_plain")
         check(cache.exists() and w8["status"] == 1 and w8["used"] >= 1,
-              f"saved effects at 8: entry written {cache.exists()}, E1's projection through the tier (status "
+              f"saved effects at 8: entry written {cache.exists()}, served by the tier (status "
               f"{w8['status']}, factor {w8['used']})")
         check(not r1["hit"] and r1["digest"] == s1["digest"],
               f"saved effects: the entry of 8 read at 1: hit {r1['hit']} (must miss), own fresh bits "
@@ -413,7 +425,7 @@ def main() -> int:
         check(all(caught), f"saved effects: the bound fails a reader moved beyond it (b, V): {caught}")
         check(w8.get("res_digest") == p8.get("res_digest") and w8.get("b_digest") == p8.get("b_digest") and
               w8.get("V_digest") == p8.get("V_digest"),
-              f"saved effects: the writer's residuals, b and V equal the fit without saved effects bit for bit (E1): "
+              f"saved effects: the writer's residuals, b and V equal the fit without saved effects bit for bit: "
               f"residuals {w8.get('res_digest') == p8.get('res_digest')}, b {w8.get('b_digest') == p8.get('b_digest')}, "
               f"V {w8.get('V_digest') == p8.get('V_digest')}")
         check(r8.get("recon_relative") == w8.get("recon_relative") and

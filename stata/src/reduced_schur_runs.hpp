@@ -748,6 +748,9 @@ enum class RunsFail : int {
 // (written before each product), and the structure while the recurrence uses it (the adapter releases it after
 // solve(), before the certificate).
 struct RunsState {
+    bool interval2 = false;
+    IntervalReport intervals;
+    bool used() const noexcept { return applied || intervals.compressed_products > 0; }
     // The static admission (the adapter): the first condition that failed, or "none".
     const char* scope = "none";
     // The late admission (runs_admit), at most once per attempt.
@@ -1027,6 +1030,10 @@ inline Decline run_group_runs(const Problem& p, const Config& cfg, const Geometr
     const std::size_t mw = static_cast<std::size_t>(m) * W;
     double* stats = work.stats.data();
     const AheadHints hints = position_hints(g, work.prefetch_cells, static_cast<std::size_t>(W));
+#if RPCG_RHS_GROUPS
+    if (!rhs_groups::run(p, cfg, g, team, work, rep, col0, width, W, rhs_bounds, col, origin, hints,
+                         "runs")) {
+#endif
     team.run(rparts, [&](int b) {
         double* acc = x + static_cast<std::size_t>(b) * mw;
         std::fill(acc, acc + mw, 0.0);
@@ -1034,9 +1041,8 @@ inline Decline run_group_runs(const Problem& p, const Config& cfg, const Geometr
         for (int s = 0; s < kStats * W; ++s) st[s] = 0.0;
         // The level mean as hi + delta, so the deviations sum to zero at the
         // precision of the deviations, not of the mean (rhs_segment).
-        for (int l = rhs_bounds[static_cast<std::size_t>(b)]; l < rhs_bounds[static_cast<std::size_t>(b) + 1U]; ++l)
-            rhs_segment<W>(p, g, l, col, width, origin, vbar + static_cast<std::size_t>(l) * W,
-                           corr + static_cast<std::size_t>(l) * W, acc, st, &hints);
+        rhs_part<W>(p, cfg, g, rhs_bounds[static_cast<std::size_t>(b)], rhs_bounds[static_cast<std::size_t>(b) + 1U], col, width,
+                    origin, vbar, corr, acc, st, &hints);
         std::memcpy(stats + static_cast<std::size_t>(b) * kStats * W, st, sizeof(st));
     });
     {
@@ -1051,6 +1057,9 @@ inline Decline run_group_runs(const Problem& p, const Config& cfg, const Geometr
             }
         });
     }
+#if RPCG_RHS_GROUPS
+    }
+#endif
     Lane lane[W];
     int k = 0;
     bool iterating = false;
@@ -1119,6 +1128,13 @@ inline Decline run_group_runs(const Problem& p, const Config& cfg, const Geometr
             }
         }
     }
+#if RPCG_REDUCED_ORIGIN
+    if (work.origin_plan) {
+        bool live[W];
+        for (int w = 0; w < W; ++w) live[w] = lane[w].active;
+        work.origin_plan->begin_group<W>(g, gv, col0, width, live);
+    }
+#endif
     rep.rhs_seconds += seconds_since(t0);
 
     // Lockstep PCG from x = 0: r = g, p = M+ r; the lanes never mix.
@@ -1143,7 +1159,7 @@ inline Decline run_group_runs(const Problem& p, const Config& cfg, const Geometr
         Lane& ln = lane[w];
         if (!ln.active) continue;
         ln.rho = tot[0 * W + w];
-        ln.s2 = ln.w2;
+        ln.s2 = work.origin_energy(ln.w2, w);
         if (!finite(ln.rho) || !finite(tot[1 * W + w])) {
             rep.decline_column = ln.column;
             return finish(Decline::NonFinite);
@@ -1219,7 +1235,13 @@ inline Decline run_group_runs(const Problem& p, const Config& cfg, const Geometr
         if (injected != Decline::None) return finish(injected);
         if (compressed) {
             const auto runs_t0 = std::chrono::steady_clock::now();
+#if RPCG_REDUCED_ORIGIN
+            const double* direction = work.origin_plan ? work.origin_plan->right<W>(g, pv) : pv;
+            apply_runs<W>(*cfg.runs->runs, g, team, direction, q, *cfg.runs->work);
+            if (work.origin_plan) work.origin_plan->left<W>(g, q);
+#else
             apply_runs<W>(*cfg.runs->runs, g, team, pv, q, *cfg.runs->work);
+#endif
             runs_curvature<W>(*cfg.runs->runs, team, work.units.data(), pv, q, tot);
             cfg.runs->compressed_seconds += seconds_since(runs_t0);
         } else {
@@ -1257,7 +1279,8 @@ inline Decline run_group_runs(const Problem& p, const Config& cfg, const Geometr
                 r[base + w] = rv;
                 acc[0 * W + w] += minv[i] * rv * rv;
                 acc[1 * W + w] += rv * rv;
-                acc[2 * W + w] += diag[i] * xv * xv;
+                const double physical = work.original_value(i, w, xv);
+                acc[2 * W + w] += diag[i] * physical * physical;
             }
         });
         ++k;
@@ -1311,7 +1334,8 @@ inline Decline run_group_runs(const Problem& p, const Config& cfg, const Geometr
                     const double xv = x[base + w];
                     acc[0 * W + w] += minv[i] * rv * rv;
                     acc[1 * W + w] += rv * rv;
-                    acc[2 * W + w] += diag[i] * xv * xv;
+                    const double physical = work.original_value(i, w, xv);
+                    acc[2 * W + w] += diag[i] * physical * physical;
                     acc[3 * W + w] += xv * gv[base + w];
                     acc[4 * W + w] += xv * rv;
                 }
@@ -1330,7 +1354,7 @@ inline Decline run_group_runs(const Problem& p, const Config& cfg, const Geometr
                 ln.beta = rho_new / rho_old[w];
                 ln.rho = rho_new;
                 if (!ln.formed) {
-                    ln.s2 = ln.w2 - (fresh[3 * W + w] + fresh[4 * W + w]);
+                    ln.s2 = work.origin_energy(ln.w2, w) - (fresh[3 * W + w] + fresh[4 * W + w]);
                     if (!(ln.s2 > cfg.floor_factor * kEps * ln.w2)) enter_formed[w] = true;
                 }
                 // Near the span of the effects both energy formulas cancel:
@@ -1342,7 +1366,7 @@ inline Decline run_group_runs(const Problem& p, const Config& cfg, const Geometr
             }
             if (any_formed) {
                 double sq[W];
-                formed_residual_sq<W>(p, g, team, work, x, vbar, corr, T, col, formed_mask, sq);
+                formed_residual_sq<W>(p, g, team, work, work.original_vector<W>(g, x), vbar, corr, T, col, formed_mask, sq);
                 for (int w = 0; w < W; ++w) {
                     if (!formed_mask[w]) continue;
                     Lane& ln = lane[w];
@@ -1436,6 +1460,10 @@ inline Decline run_group_runs(const Problem& p, const Config& cfg, const Geometr
     rep.iterate_seconds += seconds_since(t_iterate);
     iterating = false;
 
+#if RPCG_REDUCED_ORIGIN
+    if (work.origin_plan) work.origin_plan->restore<W>(x, col0);
+#endif
+
     // a1 = mean over each level of e of (v - D2 x) = hi + (delta - mean(D2 x)),
     // on every segment; hi stays in vbar, the small part replaces delta.
     t0 = std::chrono::steady_clock::now();
@@ -1465,9 +1493,10 @@ inline Decline run_group_runs(const Problem& p, const Config& cfg, const Geometr
     team.run(parts, [&](int b) {
         const int i0 = static_cast<int>(part_begin(n, b, parts));
         const int i1 = static_cast<int>(part_begin(n, b + 1, parts));
-        residual_rows<W>(p, g, i0, i1, x, vbar, corr, col, res, width, nullptr, nullptr, &rows_ahead);
+        residual_part<W>(p, cfg, g, i0, i1, x, vbar, corr, col, res, width, &rows_ahead);
     });
     rep.residual_seconds += seconds_since(t0);
+    store_effects<W>(p, g, team, x, vbar, corr, col0, width);
 
     report_lanes();
     return Decline::None;

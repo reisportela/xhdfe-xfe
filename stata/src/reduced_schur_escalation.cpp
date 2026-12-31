@@ -22,7 +22,17 @@
 // compiled with -ffast-math.
 
 #include "reduced_schur_escalation.hpp"
+#if RPCG_REDUCED_ORIGIN
+#include <cfenv>
+#include <cstdio>
+#include <xmmintrin.h>
+#endif
 #include "fit_optimisation_log.hpp"
+#if RPCG_PAIRED_STATE
+#include <iostream>
+#include <stdexcept>
+#include <xmmintrin.h>
+#endif
 
 #include "hdfe/deterministic_parallel.hpp"
 
@@ -34,12 +44,14 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <new>
 #include <utility>
 
 #include <Eigen/OrderingMethods>
 #include <Eigen/SparseCholesky>
 #include <Eigen/SparseCore>
+#include "bounded_amd.hpp"
 
 namespace hdfe {
 namespace reduced_pcg {
@@ -63,6 +75,27 @@ u64 sadd(u64 a, u64 b) noexcept { return a > kU64Max - b ? kU64Max : a + b; }
 u64 smul(u64 a, u64 b) noexcept { return (a != 0 && b > kU64Max / a) ? kU64Max : a * b; }
 u64 uv(long long v) noexcept { return v > 0 ? static_cast<u64>(v) : 0; }
 
+// Pure byte counts. The forecast must never call admit(): that records
+// the step, changes the ledger and can notify an observer.
+u64 step_bytes(u64 retained, u64 kept, u64 transient) noexcept {
+    return sadd(sadd(retained, kept), sadd(transient, kSlack));
+}
+
+struct OrderMemory {
+    u64 kept;
+    u64 transient;
+};
+
+OrderMemory order_memory(u64 live, u64 full) noexcept {
+    // Degree, sub, sizes/cursor, nodes, seen, C with AMD's elbow room,
+    // AMD's eight work vectors and its permutation.
+    const u64 amd_entries = sadd(sadd(full, full / 5), smul(2, live));
+    const u64 next = sadd(live, 1);
+    const u64 transient = sadd(sadd(smul(4 + 4 + 8 + 4 + 1, live), smul(8, next)),
+                               sadd(smul(16, amd_entries), sadd(smul(64, next), smul(8, next))));
+    return {smul(8, live), transient};
+}
+
 // ceil(log2(v + 1)): the smallest b with 2^b >= v + 1.
 u64 log2_ceil_plus1(u64 v) noexcept {
     if (v == kU64Max) return 64;
@@ -83,6 +116,9 @@ using AmdMatrix = Eigen::SparseMatrix<double, Eigen::ColMajor, std::int64_t>;
 // Eigen's simplicial LDL' fed with a matrix we already permuted: the preordered analysis and
 // factorisation of SimplicialCholeskyBase, which read the upper triangle of `ap` (column k,
 // rows i <= k) and copy nothing; no ordering inside (the permutation stays empty).
+#if RPCG_REDUCED_ORIGIN
+#include "reduced_schur_window_ldlt.hpp"
+#else
 class PreorderedLdlt : public Eigen::SimplicialLDLT<CholMatrix, Eigen::Upper, Eigen::NaturalOrdering<int>> {
 public:
     void analyze(const CholMatrix& ap) { this->analyzePattern_preordered(ap, true); }
@@ -94,29 +130,85 @@ public:
         this->m_parent.resize(0);
         this->m_nonZerosPerCol.resize(0);
     }
+    // A factor computed into this object's storage (reduced_schur_border.hpp).
+    CholMatrix& storage() { return this->m_matrix; }
+    Eigen::VectorXd& pivots() { return this->m_diag; }
+    void adopt(bool ok) {
+        this->m_info = ok ? Eigen::Success : Eigen::NumericalIssue;
+        this->Eigen::SparseSolverBase<Eigen::SimplicialLDLT<CholMatrix, Eigen::Upper, Eigen::NaturalOrdering<int>>>::m_isInitialized = true;
+        this->m_analysisIsOk = true;
+        this->m_factorizationIsOk = true;
+    }
 };
+#endif
+
+inline int bits_set(u64 x) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcountll(x);
+#else
+    int count = 0;
+    for (; x != 0; x &= x - 1) ++count;
+    return count;
+#endif
+}
+
+inline int first_bit(u64 x) noexcept {  // x != 0
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(x);
+#else
+    int at = 0;
+    for (; (x & 1U) == 0; x >>= 1) ++at;
+    return at;
+#endif
+}
+
+// resize starts the lifetime of every int. Default-initialisation leaves
+// the first write to probe_segments or the tail fill. Keep the standard
+// allocator's storage, alignment and size limits.
+template <class T>
+struct ProbeAllocator : std::allocator<T> {
+    template <class U> struct rebind { using other = ProbeAllocator<U>; };
+    ProbeAllocator() noexcept = default;
+    template <class U> ProbeAllocator(const ProbeAllocator<U>&) noexcept {}
+    void construct(int* p) noexcept { ::new (static_cast<void*>(p)) int; }
+};
+using ProbeTable = std::vector<int, ProbeAllocator<int>>;
+static_assert(sizeof(ProbeTable) == sizeof(std::vector<int>));
 
 // The probe's private area (note, section 1, step 0; correction 2): per operator segment the
 // reduced levels present with their counts (increasing), and the distinct cross pairs of two
 // different effects (big index, small index, count), increasing; the transpose level ->
 // operator segments, increasing. The geometry is only read.
 struct ProbeData {
-    std::vector<int> u_idx, u_cnt;
+    ProbeTable u_idx, u_cnt;
     std::vector<i64> u_ptr;
-    std::vector<int> x_big, x_small, x_cnt;
+    ProbeTable x_big, x_small, x_cnt;
     std::vector<i64> x_ptr;
     std::vector<i64> tr_ptr;
-    std::vector<int> tr_seg;
+    ProbeTable tr_seg;
+    // Weighted fits (weigh_probe): the weights of the entries u and x and of the operator segments, in two words.
+    std::vector<internal::DoubleDouble> u_mass, x_mass, s_mass;
     void clear() {
-        std::vector<int>().swap(u_idx);
-        std::vector<int>().swap(u_cnt);
+        std::vector<internal::DoubleDouble>().swap(u_mass);
+        std::vector<internal::DoubleDouble>().swap(x_mass);
+        std::vector<internal::DoubleDouble>().swap(s_mass);
+        ProbeTable().swap(u_idx);
+        ProbeTable().swap(u_cnt);
         std::vector<i64>().swap(u_ptr);
-        std::vector<int>().swap(x_big);
-        std::vector<int>().swap(x_small);
-        std::vector<int>().swap(x_cnt);
+        ProbeTable().swap(x_big);
+        ProbeTable().swap(x_small);
+        ProbeTable().swap(x_cnt);
         std::vector<i64>().swap(x_ptr);
         std::vector<i64>().swap(tr_ptr);
-        std::vector<int>().swap(tr_seg);
+        ProbeTable().swap(tr_seg);
+    }
+
+    void zero_tails(i64 du, i64 dx) {
+        std::fill(u_idx.begin() + static_cast<std::ptrdiff_t>(du), u_idx.end(), 0);
+        std::fill(u_cnt.begin() + static_cast<std::ptrdiff_t>(du), u_cnt.end(), 0);
+        std::fill(x_big.begin() + static_cast<std::ptrdiff_t>(dx), x_big.end(), 0);
+        std::fill(x_small.begin() + static_cast<std::ptrdiff_t>(dx), x_small.end(), 0);
+        std::fill(x_cnt.begin() + static_cast<std::ptrdiff_t>(dx), x_cnt.end(), 0);
     }
 };
 
@@ -208,58 +300,93 @@ struct Cross {
 // The probe's segment loop (note, section 1, step 0) on the operator segments [t0, t1): per segment the reduced
 // levels present with their counts (increasing) and the distinct cross pairs of two different effects (big index,
 // small index, count; increasing), written from the cursors du and dx, which it advances; u_ptr[t + 1] and
-// x_ptr[t + 1] receive the cursors after segment t, and `pairs` its dl (dl - 1) / 2. `items` and `cross` have room
-// for the widest segment, so they never grow here. The body is the serial loop of f8bef61b2.
-RPCG_STEP_KERNEL void probe_segments(const internal::Geometry& g, int t0, int t1,
-                                     std::vector<std::pair<int, int>>& items, std::vector<Cross>& cross, ProbeData& d,
-                                     i64& du, i64& dx, i64& pairs) {
+// x_ptr[t + 1] receive the cursors after segment t, and `pairs` its dl (dl - 1) / 2. The levels of two effects never
+// interleave, so each effect is read apart, and one whose levels already increase from cell to cell (the years of a
+// sorted panel) is not sorted. `items` and `cross` have room for the widest segment, so they never grow here. The
+// arrays are those of the serial loop of f8bef61b2.
+RPCG_STEP_KERNEL void probe_segments(const internal::Geometry& g, int t0, int t1, std::vector<u64>& items,
+                                     std::vector<Cross>& cross, ProbeData& d, i64& du, i64& dx, i64& pairs) {
     const int nb = g.nb;
+    const int* mult = g.mult;
+    const auto rising = [](const int* code, int c0, int c1) {
+        for (int c = c0 + 1; c < c1; ++c)
+            if (code[c - 1] >= code[c]) return false;
+        return true;
+    };
     for (int t = t0; t < t1; ++t) {
         const int l = g.op_seg[static_cast<std::size_t>(t)];
         const int c0 = g.cell_ptr[l], c1 = g.cell_ptr[l + 1];
-        items.clear();
+        const i64 d0 = du;
         for (int j = 0; j < nb; ++j) {
             const int off = g.offset[static_cast<std::size_t>(j)];
             const int* code = g.cc[static_cast<std::size_t>(j)];
-            for (int c = c0; c < c1; ++c) items.emplace_back(off + code[c], g.mult != nullptr ? g.mult[c] : 1);
-        }
-        std::sort(items.begin(), items.end(),
-                  [](const std::pair<int, int>& a, const std::pair<int, int>& b) { return a.first < b.first; });
-        const i64 d0 = du;
-        for (std::size_t a = 0; a < items.size();) {
-            const int idx = items[a].first;
-            i64 cnt = 0;
-            while (a < items.size() && items[a].first == idx) cnt += items[a++].second;
-            d.u_idx[static_cast<std::size_t>(du)] = idx;
-            d.u_cnt[static_cast<std::size_t>(du)] = static_cast<int>(cnt);  // at most n_l < 2^31
-            ++du;
+            if (rising(code, c0, c1)) {
+                for (int c = c0; c < c1; ++c, ++du) {
+                    d.u_idx[static_cast<std::size_t>(du)] = off + code[c];
+                    d.u_cnt[static_cast<std::size_t>(du)] = mult != nullptr ? mult[c] : 1;
+                }
+                continue;
+            }
+            items.clear();
+            for (int c = c0; c < c1; ++c)
+                items.push_back(static_cast<u64>(off + code[c]) << 32 | static_cast<u64>(mult != nullptr ? mult[c] : 1));
+            std::sort(items.begin(), items.end());
+            for (std::size_t a = 0; a < items.size(); ++du) {
+                const u64 idx = items[a] >> 32;
+                i64 cnt = 0;
+                while (a < items.size() && items[a] >> 32 == idx) cnt += static_cast<i64>(items[a++] & 0xffffffffU);
+                d.u_idx[static_cast<std::size_t>(du)] = static_cast<int>(idx);
+                d.u_cnt[static_cast<std::size_t>(du)] = static_cast<int>(cnt);  // at most n_l < 2^31
+            }
         }
         const i64 dl = du - d0;
         pairs += dl * (dl - 1) / 2;
         d.u_ptr[static_cast<std::size_t>(t) + 1U] = du;
-        if (nb >= 2) {
-            cross.clear();
-            for (int j2 = 1; j2 < nb; ++j2) {
-                const int off2 = g.offset[static_cast<std::size_t>(j2)];
-                const int* code2 = g.cc[static_cast<std::size_t>(j2)];
-                for (int j1 = 0; j1 < j2; ++j1) {
-                    const int off1 = g.offset[static_cast<std::size_t>(j1)];
-                    const int* code1 = g.cc[static_cast<std::size_t>(j1)];
-                    for (int c = c0; c < c1; ++c)
-                        cross.push_back(Cross{off2 + code2[c], off1 + code1[c], g.mult != nullptr ? g.mult[c] : 1});
-                }
-            }
-            std::sort(cross.begin(), cross.end(), [](const Cross& a, const Cross& b) {
-                return a.big != b.big ? a.big < b.big : a.small < b.small;
-            });
-            for (std::size_t a = 0; a < cross.size();) {
-                const int big = cross[a].big, small = cross[a].small;
-                i64 cnt = 0;
-                while (a < cross.size() && cross[a].big == big && cross[a].small == small) cnt += cross[a++].cnt;
+        for (int j2 = 1; j2 < nb; ++j2) {
+            const int off2 = g.offset[static_cast<std::size_t>(j2)];
+            const int* code2 = g.cc[static_cast<std::size_t>(j2)];
+            const auto put = [&](int big, int small, i64 cnt) {
                 d.x_big[static_cast<std::size_t>(dx)] = big;
                 d.x_small[static_cast<std::size_t>(dx)] = small;
                 d.x_cnt[static_cast<std::size_t>(dx)] = static_cast<int>(cnt);
                 ++dx;
+            };
+            if (rising(code2, c0, c1)) {
+                for (int c = c0; c < c1; ++c)
+                    for (int j1 = 0; j1 < j2; ++j1)
+                        put(off2 + code2[c], g.offset[static_cast<std::size_t>(j1)] + g.cc[static_cast<std::size_t>(j1)][c],
+                            mult != nullptr ? mult[c] : 1);
+            } else if (mult == nullptr) {
+                items.clear();
+                for (int j1 = 0; j1 < j2; ++j1) {
+                    const int off1 = g.offset[static_cast<std::size_t>(j1)];
+                    const int* code1 = g.cc[static_cast<std::size_t>(j1)];
+                    for (int c = c0; c < c1; ++c)
+                        items.push_back(static_cast<u64>(off2 + code2[c]) << 32 | static_cast<u64>(off1 + code1[c]));
+                }
+                std::sort(items.begin(), items.end());
+                for (std::size_t a = 0; a < items.size();) {
+                    const u64 key = items[a];
+                    const std::size_t from = a;
+                    while (a < items.size() && items[a] == key) ++a;
+                    put(static_cast<int>(key >> 32), static_cast<int>(key & 0xffffffffU), static_cast<i64>(a - from));
+                }
+            } else {
+                cross.clear();
+                for (int j1 = 0; j1 < j2; ++j1) {
+                    const int off1 = g.offset[static_cast<std::size_t>(j1)];
+                    const int* code1 = g.cc[static_cast<std::size_t>(j1)];
+                    for (int c = c0; c < c1; ++c) cross.push_back(Cross{off2 + code2[c], off1 + code1[c], mult[c]});
+                }
+                std::sort(cross.begin(), cross.end(), [](const Cross& a, const Cross& b) {
+                    return a.big != b.big ? a.big < b.big : a.small < b.small;
+                });
+                for (std::size_t a = 0; a < cross.size();) {
+                    const int big = cross[a].big, small = cross[a].small;
+                    i64 cnt = 0;
+                    while (a < cross.size() && cross[a].big == big && cross[a].small == small) cnt += cross[a++].cnt;
+                    put(big, small, cnt);
+                }
             }
         }
         d.x_ptr[static_cast<std::size_t>(t) + 1U] = dx;
@@ -306,7 +433,7 @@ struct StepTeam {
 // 128 bytes). The slots of two workers are at least 128 bytes apart by explicit padding, not by an over-aligned type
 // (as ValuesArea).
 struct ProbeArea {
-    std::vector<std::pair<int, int>> items;
+    std::vector<u64> items;
     std::vector<Cross> cross;
     int ready = 0;        // initialised by its worker, which then ran at least one unit
     int team = 0;         // the size of the team that worker ran in
@@ -324,7 +451,7 @@ struct PatternArea {
     char pad[128];
 };
 
-constexpr u64 kProbePadItems = 16;   // pairs of ints: 128 bytes
+constexpr u64 kProbePadItems = 16;   // 64-bit words: 128 bytes
 constexpr u64 kProbePadCross = 11;   // triples of ints: 132 bytes
 constexpr u64 kPatternPadInts = 32;  // 128 bytes
 
@@ -418,7 +545,7 @@ void close_report(StepTeam& team, const Area* area, int workers, int units, u64 
 #if defined(XHDFE_JOINT_TEAM_TEST_HOOKS)
 // Tests only (the probe's negative control): the parts' ranges placed in the opposite order of the parts, the
 // pointers left as the serial loop's.
-void reverse_ranges(std::vector<int>& v, const std::vector<i64>& ptr, const std::vector<int>& bounds, int parts,
+void reverse_ranges(ProbeTable& v, const std::vector<i64>& ptr, const std::vector<int>& bounds, int parts,
                     i64 total) {
     std::vector<int> out(static_cast<std::size_t>(total));
     i64 at = 0;
@@ -439,8 +566,8 @@ void reverse_ranges(std::vector<int>& v, const std::vector<i64>& ptr, const std:
 // its place: nb and xper times the cells before it, so that two ranges never meet (dmax and xmax are those bounds
 // summed). Then, in series: the pointers and the pairs, from each segment's counts, by the serial loop's operations
 // and order; each range moved down to its final place, in increasing order of the parts (it starts at or below its
-// bound, so a move never reaches a range not yet moved); and the vectors' tails zeroed, as the serial reservation
-// leaves them. Every area is reserved before the region, out of `team.room`: fewer workers when the room is short,
+// bound, so a move never reaches a range not yet moved), then the vectors' tails zeroed as in the serial path.
+// Every area is reserved before the region, out of `team.room`: fewer workers when the room is short,
 // the serial path (false, the outputs untouched) below two; nothing is reserved inside the region, and the areas are
 // freed before the caller's transpose. Never a nested region: inside an active one, in series.
 bool probe_on_team(const internal::Geometry& g, const Shape& shape, ProbeData& d, i64& du, i64& dx, i64& pairs,
@@ -490,7 +617,7 @@ bool probe_on_team(const internal::Geometry& g, const Shape& shape, ProbeData& d
             slot.items.reserve(items_room);
             slot.cross.reserve(cross_room);
         } catch (const std::exception&) {  // std::bad_alloc, or std::length_error above max_size()
-            std::vector<std::pair<int, int>>().swap(slot.items);
+            std::vector<u64>().swap(slot.items);
             std::vector<Cross>().swap(slot.cross);
             break;
         }
@@ -565,7 +692,7 @@ bool probe_on_team(const internal::Geometry& g, const Shape& shape, ProbeData& d
         }
     }
     // Each range moved down to its final place, in increasing order of the parts.
-    const auto move_down = [](std::vector<int>& v, i64 to, i64 from, i64 count) {
+    const auto move_down = [](ProbeTable& v, i64 to, i64 from, i64 count) {
         if (count > 0 && to != from)
             std::memmove(v.data() + to, v.data() + from, static_cast<std::size_t>(count) * sizeof(int));
     };
@@ -582,12 +709,7 @@ bool probe_on_team(const internal::Geometry& g, const Shape& shape, ProbeData& d
         move_down(d.x_small, fx, sx, nx);
         move_down(d.x_cnt, fx, sx, nx);
     }
-    // The tails, zero as the serial reservation leaves them.
-    std::fill(d.u_idx.begin() + static_cast<std::ptrdiff_t>(du), d.u_idx.end(), 0);
-    std::fill(d.u_cnt.begin() + static_cast<std::ptrdiff_t>(du), d.u_cnt.end(), 0);
-    std::fill(d.x_big.begin() + static_cast<std::ptrdiff_t>(dx), d.x_big.end(), 0);
-    std::fill(d.x_small.begin() + static_cast<std::ptrdiff_t>(dx), d.x_small.end(), 0);
-    std::fill(d.x_cnt.begin() + static_cast<std::ptrdiff_t>(dx), d.x_cnt.end(), 0);
+    d.zero_tails(du, dx);
 #if defined(XHDFE_JOINT_TEAM_TEST_HOOKS)
     if (test_hooks::joint_team().reverse_blocks) {
         reverse_ranges(d.u_idx, d.u_ptr, bounds, parts, du);
@@ -701,7 +823,7 @@ bool transpose_on_team(const internal::Geometry& g, ProbeData& d, i64 du, StepTe
     } catch (const std::exception&) {  // std::bad_alloc, or std::length_error above max_size()
         r.limit = "alloc";
         std::vector<i64>().swap(d.tr_ptr);
-        std::vector<int>().swap(d.tr_seg);
+        ProbeTable().swap(d.tr_seg);
         return false;
     }
     // The intervals: interval p starts at the first segment whose entries before it reach its share.
@@ -813,11 +935,12 @@ void run_probe(const internal::Geometry& g, const Shape& shape, ProbeData& d, Si
     const auto loop_start = std::chrono::steady_clock::now();
     i64 du = 0, dx = 0, pairs = 0;
     if (team == nullptr || !probe_on_team(g, shape, d, du, dx, pairs, *team)) {
-        std::vector<std::pair<int, int>> items;
+        std::vector<u64> items;
         items.reserve(static_cast<std::size_t>(shape.widest * nb));
         std::vector<Cross> cross;
         cross.reserve(static_cast<std::size_t>(shape.widest * shape.xper));
         probe_segments(g, 0, L_op, items, cross, d, du, dx, pairs);
+        d.zero_tails(du, dx);
     }
     sizes.sum_d = du;
     sizes.sum_x = dx;
@@ -938,16 +1061,22 @@ bool pattern_on_team(const internal::Geometry& g, const ProbeData& d, const std:
     return true;
 }
 
+struct ShortPlan;  // reduced_schur_short.hpp
+bool short_counts(const internal::Geometry& g, const ProbeData& d, const std::vector<int>& live,
+                  const Constants& constants, UpperCsc& a, ShortPlan& p, StepTeam& team);
+
 // Pattern pass (note, section 1, step 1): by rows j of the reduced matrix, the distinct live
 // k < j sharing an operator segment; column j of the upper triangle holds them and j.
 // Returns false when the triangle would not fit Eigen's int indices. G2: the counts on the fit's team when `team`
 // allows it (pattern_on_team), otherwise in series, both with pattern_counts into a.p[lj + 1]; then the column
 // pointers, max_t and sort_units in series, by the serial pass's operations and order.
 bool run_pattern(const internal::Geometry& g, const ProbeData& d, const std::vector<int>& live, int mlive,
-                 UpperCsc& a, long long& max_t, u64& sort_units, StepTeam* team = nullptr) {
+                 UpperCsc& a, long long& max_t, u64& sort_units, StepTeam* team = nullptr, ShortPlan* plan = nullptr,
+                 const Constants* constants = nullptr) {
     a.n = mlive;
     a.p.assign(static_cast<std::size_t>(mlive) + 1U, 0);
-    if (team == nullptr || !pattern_on_team(g, d, live, a, *team)) {
+    const bool planned = team != nullptr && plan != nullptr && short_counts(g, d, live, *constants, a, *plan, *team);
+    if (!planned && (team == nullptr || !pattern_on_team(g, d, live, a, *team))) {
         std::vector<int> mark(static_cast<std::size_t>(mlive), -1);
         pattern_counts(d, live.data(), 0, g.m, mark.data(), a.p.data() + 1);
     }
@@ -1047,17 +1176,127 @@ RPCG_VALUES_KERNEL void values_columns(const internal::Geometry& g, const ProbeD
     }
 }
 
+// Weighted fits: the weights behind the counts of the probe (g.cw), added cell by cell into the entries it found.
+// Each segment writes only its own entries, so the parts of the team never meet. `cross`: also those of the pairs x.
+void weigh_probe(const internal::Geometry& g, ProbeData& d, int threads, const Hooks& hooks, bool cross) {
+    const std::size_t segments = static_cast<std::size_t>(g.L_op);
+    d.u_mass.assign(static_cast<std::size_t>(d.u_ptr[segments]), internal::DoubleDouble{});
+    d.x_mass.assign(cross ? static_cast<std::size_t>(d.x_ptr[segments]) : 0U, internal::DoubleDouble{});
+    d.s_mass.assign(segments, internal::DoubleDouble{});
+    const int parts = std::max(1, step_parts(g.L_op));
+    auto part = [&](int b) {
+        const int t1 = static_cast<int>(internal::part_begin(g.L_op, b + 1, parts));
+        for (int t = static_cast<int>(internal::part_begin(g.L_op, b, parts)); t < t1; ++t) {
+            const int l = g.op_seg[static_cast<std::size_t>(t)];
+            const int c0 = g.cell_ptr[l], c1 = g.cell_ptr[l + 1];
+            for (int c = c0; c < c1; ++c) internal::dd_add(d.s_mass[static_cast<std::size_t>(t)], g.cw[c], 0.0);
+            const int* ub = d.u_idx.data() + d.u_ptr[static_cast<std::size_t>(t)];
+            const int* ue = d.u_idx.data() + d.u_ptr[static_cast<std::size_t>(t) + 1U];
+            for (int j2 = 0; j2 < g.nb; ++j2) {
+                const int off2 = g.offset[static_cast<std::size_t>(j2)];
+                const int* code2 = g.cc[static_cast<std::size_t>(j2)];
+                for (int c = c0; c < c1; ++c)
+                    internal::dd_add(d.u_mass[static_cast<std::size_t>(std::lower_bound(ub, ue, off2 + code2[c]) - d.u_idx.data())],
+                                     g.cw[c], 0.0);
+                for (int j1 = 0; cross && j1 < j2; ++j1) {
+                    const int off1 = g.offset[static_cast<std::size_t>(j1)];
+                    const int* code1 = g.cc[static_cast<std::size_t>(j1)];
+                    const int* xb = d.x_big.data() + d.x_ptr[static_cast<std::size_t>(t)];
+                    const int* xe = d.x_big.data() + d.x_ptr[static_cast<std::size_t>(t) + 1U];
+                    for (int c = c0; c < c1; ++c) {
+                        const auto big = std::equal_range(xb, xe, off2 + code2[c]);
+                        const int* sb = d.x_small.data() + (big.first - d.x_big.data());
+                        const int* se = d.x_small.data() + (big.second - d.x_big.data());
+                        const int* at = std::lower_bound(sb, se, off1 + code1[c]);
+                        internal::dd_add(d.x_mass[static_cast<std::size_t>(at - d.x_small.data())], g.cw[c], 0.0);
+                    }
+                }
+            }
+        }
+    };
+    if (threads < 2 || step_in_region()) {
+        for (int b = 0; b < parts; ++b) part(b);
+        return;
+    }
+    const internal::Team crew(threads, hooks, parts);
+    crew.run(parts, part);
+}
+
+// values_columns with weights. The term of a segment is (W_l w_jk - w_j w_k) / W_l; with the four weights of the pair's
+// table, a = w_jk, b = w_j - a, c = w_k - a and the rest, it is (a rest - b c) / W_l, where nothing cancels but the two
+// products themselves: b, c and the rest come from sums in two words. The scaled matrix is then as close to a positive
+// semidefinite one as with counts, whatever the range of the weights.
+RPCG_VALUES_KERNEL void values_columns_weighted(const internal::Geometry& g, const ProbeData& d, const int* live,
+                                                const double* rho, double diagonal, int j0, int j1, double* spa,
+                                                int* mark, int* touched, const long long* ap, int* ai, double* ax) {
+    static_cast<void>(g);
+    for (int j = j0; j < j1; ++j) {
+        const int lj = live[static_cast<std::size_t>(j)];
+        if (lj < 0) continue;
+        std::size_t nt = 0;
+        for (i64 e = d.tr_ptr[static_cast<std::size_t>(j)]; e < d.tr_ptr[static_cast<std::size_t>(j) + 1U]; ++e) {
+            const std::size_t s = static_cast<std::size_t>(d.tr_seg[static_cast<std::size_t>(e)]);
+            const internal::DoubleDouble& whole = d.s_mass[s];
+            const int* ub = d.u_idx.data() + d.u_ptr[s];
+            const int* ue = d.u_idx.data() + d.u_ptr[s + 1U];
+            const int* uj = std::lower_bound(ub, ue, j);
+            const internal::DoubleDouble* mass = d.u_mass.data() + d.u_ptr[s];
+            const internal::DoubleDouble& wj = mass[uj - ub];
+            const int* xb = d.x_big.data() + d.x_ptr[s];
+            const auto pairs = std::equal_range(xb, d.x_big.data() + d.x_ptr[s + 1U], j);
+            i64 xp = pairs.first - d.x_big.data();
+            const i64 xq = pairs.second - d.x_big.data();
+            for (const int* it = ub; it < uj; ++it) {
+                const int k = *it;
+                while (xp < xq && d.x_small[static_cast<std::size_t>(xp)] < k) ++xp;
+                const int lk = live[static_cast<std::size_t>(k)];
+                if (lk < 0) continue;
+                const internal::DoubleDouble& wk = mass[it - ub];
+                double term;
+                if (xp < xq && d.x_small[static_cast<std::size_t>(xp)] == k) {
+                    const internal::DoubleDouble& both = d.x_mass[static_cast<std::size_t>(xp)];
+                    internal::DoubleDouble rest = whole;
+                    internal::dd_add(rest, -wj.hi, -wj.lo);
+                    internal::dd_add(rest, -wk.hi, -wk.lo);
+                    internal::dd_add(rest, both.hi, both.lo);
+                    term = (both.hi / whole.hi) * rest.hi -
+                           (internal::mass_difference(wj, both) / whole.hi) * internal::mass_difference(wk, both);
+                } else {
+                    term = -(wj.hi / whole.hi) * wk.hi;
+                }
+                if (mark[static_cast<std::size_t>(lk)] != lj) {
+                    mark[static_cast<std::size_t>(lk)] = lj;
+                    touched[nt++] = lk;
+                }
+                spa[static_cast<std::size_t>(lk)] += term;
+            }
+        }
+        std::sort(touched, touched + nt);
+        std::size_t out = static_cast<std::size_t>(ap[static_cast<std::size_t>(lj)]);
+        const double rj = rho[static_cast<std::size_t>(lj)];
+        for (std::size_t q = 0; q < nt; ++q) {
+            const int lk = touched[q];
+            ai[out] = lk;
+            ax[out] = (spa[static_cast<std::size_t>(lk)] * rj) * rho[static_cast<std::size_t>(lk)];
+            spa[static_cast<std::size_t>(lk)] = 0.0;
+            ++out;
+        }
+        ai[out] = lj;
+        ax[out] = diagonal;
+    }
+}
+
 // G1: the fit's team for the values pass and what the pass did with it. The three counts of the
 // team are kept apart (round 1 of the Astra review, 5 December 2026): the areas reserved, the team
 // the region formed (the runtime may form fewer threads than the areas: a thread limit, a nested
-// level) and the workers that computed a live column.
+// level) and the workers that took a live column.
 struct ValuesTeam {
     int threads = 1;   // the fit's team (1: in series)
     Hooks hooks;       // its observer (threads_used)
     u64 room = 0;      // bytes for the team: what the budget left after the step, the step's transient included
     int areas = 0;     // out: the workers' areas the room admitted and reserved (0: in series)
     int team = 1;      // out: the team the region formed (1: in series)
-    int workers = 1;   // out: the workers that computed at least one live column (1: in series)
+    int workers = 1;   // out: the workers that took at least one live column (1: in series)
     int units = 0;     // out: the parts handed out, each with at least one live column (0: in series)
     u64 bytes = 0;     // out: what the team's areas, weights and bounds took (0: in series)
 };
@@ -1109,7 +1348,8 @@ u64 values_worker_bytes(u64 live, u64 max_t) {
 // fewer workers when the room is short, the serial path (false) below two; nothing is
 // reserved inside the region. Never a nested region: inside an active one, in series.
 bool values_on_team(const internal::Geometry& g, const ProbeData& d, const std::vector<int>& live,
-                    const std::vector<double>& rho, double diagonal, long long max_t, UpperCsc& a, ValuesTeam& team) {
+                    const std::vector<double>& rho, double diagonal, long long max_t, UpperCsc& a, ValuesTeam& team,
+                    bool skip_numeric) {
     team.areas = 0;
     team.team = 1;
     team.workers = 1;
@@ -1210,6 +1450,7 @@ bool values_on_team(const internal::Geometry& g, const ProbeData& d, const std::
     int* ai = a.i.data();
     double* ax = a.x.data();
     ValuesArea* area = areas.data();
+    const auto kernel = g.cw != nullptr ? values_columns_weighted : values_columns;
     crew.run(units, [&](int unit) {
         const int part = order[static_cast<std::size_t>(unit)];
         const int j0 = bounds[static_cast<std::size_t>(part)], j1 = bounds[static_cast<std::size_t>(part) + 1U];
@@ -1220,8 +1461,8 @@ bool values_on_team(const internal::Geometry& g, const ProbeData& d, const std::
             own.team = values_region_team();
             own.ready = 1;
         }
-        values_columns(g, d, lv, rh, diagonal, j0, j1, own.spa.data(), own.mark.data(), own.touched.data(), ap, ai,
-                       ax);
+        if (!skip_numeric)
+            kernel(g, d, lv, rh, diagonal, j0, j1, own.spa.data(), own.mark.data(), own.touched.data(), ap, ai, ax);
     });
     int used = 0, formed = 1;
     for (int k = 0; k < workers; ++k) {
@@ -1236,26 +1477,70 @@ bool values_on_team(const internal::Geometry& g, const ProbeData& d, const std::
     return true;
 }
 
+#include "reduced_schur_short.hpp"
+
 // The values pass: on the fit's team when `team` allows it, otherwise in series (the unit level's
-// assemble() passes none), both with values_columns.
-void run_values(const internal::Geometry& g, const ProbeData& d, const std::vector<int>& live,
+// assemble() passes none), both with values_columns; the columns of the short
+// effects by blocks when `plan` holds them.
+void run_values(const internal::Geometry& g, ProbeData& d, const std::vector<int>& live,
                 const std::vector<double>& rho, double delta, long long max_t, UpperCsc& a,
-                ValuesTeam* team = nullptr) {
+                ValuesTeam* team = nullptr, ShortPlan* plan = nullptr, bool skip_numeric = false) {
     const int mlive = a.n;
     const std::size_t nnz = static_cast<std::size_t>(a.p[static_cast<std::size_t>(mlive)]);
     a.i.resize(nnz);
     a.x.resize(nnz);
     const double diagonal = 1.0 + delta;
-    if (team != nullptr && values_on_team(g, d, live, rho, diagonal, max_t, a, *team)) return;
+    const int threads = team != nullptr ? team->threads : 1;
+    const Hooks hooks = team != nullptr ? team->hooks : Hooks{};
+    if (team != nullptr && plan != nullptr && plan->ready) {
+        const bool cross = g.nb > 2;
+        if (g.cw != nullptr) weigh_probe(g, d, threads, hooks, cross);
+        if (short_values(g, d, live, rho, diagonal, max_t, a, *plan, *team)) return;
+        plan->clear();
+        if (g.cw != nullptr && !cross) weigh_probe(g, d, threads, hooks, true);
+    } else if (g.cw != nullptr) {
+        weigh_probe(g, d, threads, hooks, true);
+    }
+    if (team != nullptr && values_on_team(g, d, live, rho, diagonal, max_t, a, *team, skip_numeric)) return;
     std::vector<double> spa(static_cast<std::size_t>(mlive), 0.0);
     std::vector<int> mark(static_cast<std::size_t>(mlive), -1);
     std::vector<int> touched(static_cast<std::size_t>(max_t));
-    values_columns(g, d, live.data(), rho.data(), diagonal, 0, g.m, spa.data(), mark.data(), touched.data(),
-                   a.p.data(), a.i.data(), a.x.data());
+    if (skip_numeric) return;
+    (g.cw != nullptr ? values_columns_weighted : values_columns)(
+        g, d, live.data(), rho.data(), diagonal, 0, g.m, spa.data(), mark.data(), touched.data(), a.p.data(),
+        a.i.data(), a.x.data());
 }
 
 // The upper triangle of P A P' in Eigen's matrix, rows increasing in every column.
-void permute_upper(const UpperCsc& a, const std::vector<int>& new_of_live, CholMatrix& ap) {
+#if RPCG_BAND_ASSEMBLY
+#include "band_geometry.hpp"
+#if RPCG_GROUNDED_BAND
+#include "grounded_values.hpp"
+#if RPCG_KERNEL_RIDGE
+#include "kernel_projection.hpp"
+#endif
+#endif
+
+bool explicit_joint_passes() {
+    constexpr const char* names[] = {
+        "XHDFE_REDUCED_PCG_JOINT_PROBE_PARALLEL", "XHDFE_REDUCED_PCG_JOINT_PATTERN_PARALLEL",
+        "XHDFE_REDUCED_PCG_JOINT_TRANSPOSE_PARALLEL", "XHDFE_REDUCED_PCG_JOINT_VALUES_PARALLEL",
+    };
+    for (const char* name : names)
+        if (detail::runtime_value(name) != nullptr) return true;
+    return false;
+}
+#endif
+
+#if RPCG_REDUCED_ORIGIN
+#include "reduced_schur_wide_order.hpp"
+#endif
+
+void permute_upper(const UpperCsc& a, const std::vector<int>& new_of_live, CholMatrix& ap
+#if RPCG_REDUCED_ORIGIN
+                   , int threads, const Hooks* hooks, u64 transient, SymbolicReport* report
+#endif
+                   ) {
     const int n = a.n;
     const i64 nnz = a.p[static_cast<std::size_t>(n)];
     ap.resize(n, n);
@@ -1288,9 +1573,16 @@ void permute_upper(const UpperCsc& a, const std::vector<int>& new_of_live, CholM
             X[at] = a.x[static_cast<std::size_t>(q)];
         }
     }
+#if RPCG_REDUCED_ORIGIN
+    std::vector<unsigned char> completed;
+    if (report && hooks) completed = symbolic_columns::order(n, P, I, X, threads, *hooks, transient, *report);
+#endif
     std::vector<std::pair<int, double>> column;
     column.reserve(static_cast<std::size_t>(widest));
     for (int c = 0; c < n; ++c) {
+#if RPCG_REDUCED_ORIGIN
+        if (!completed.empty() && completed[c] == 1) continue;
+#endif
         column.clear();
         for (int q = P[c]; q < P[c + 1]; ++q) column.emplace_back(I[q], X[q]);
         std::sort(column.begin(), column.end(),
@@ -1340,9 +1632,88 @@ int leaf(int i, int j, const std::vector<int>& first, std::vector<int>& maxfirst
     return q;
 }
 
+// The column counts (Factor::counts) and the elimination tree of the matrix whose upper triangle is (p, i).
+std::vector<long long> counts_and_tree(int n, const int* p, const int* i, std::vector<int>& parent) {
+    // Elimination tree from the upper view (column k, rows i < k).
+    parent.assign(static_cast<std::size_t>(n), -1);
+    std::vector<int> ancestor(static_cast<std::size_t>(n), -1);
+    for (int k = 0; k < n; ++k)
+        for (int q = p[k]; q < p[k + 1]; ++q) {
+            int r = i[q];
+            while (r != -1 && r < k) {
+                const int next = ancestor[static_cast<std::size_t>(r)];
+                ancestor[static_cast<std::size_t>(r)] = k;
+                if (next == -1) parent[static_cast<std::size_t>(r)] = k;
+                r = next;
+            }
+        }
+    // Postorder.
+    std::vector<int> post(static_cast<std::size_t>(n), 0);
+    {
+        std::vector<int> head(static_cast<std::size_t>(n), -1), next(static_cast<std::size_t>(n), -1),
+            stack(static_cast<std::size_t>(n), 0);
+        for (int j = n - 1; j >= 0; --j) {
+            const int pj = parent[static_cast<std::size_t>(j)];
+            if (pj == -1) continue;
+            next[static_cast<std::size_t>(j)] = head[static_cast<std::size_t>(pj)];
+            head[static_cast<std::size_t>(pj)] = j;
+        }
+        int k = 0;
+        for (int j = 0; j < n; ++j)
+            if (parent[static_cast<std::size_t>(j)] == -1) k = tree_dfs(j, k, head, next, post, stack);
+    }
+    // The strictly lower view of the same matrix (its transpose): column c, rows k > c.
+    std::vector<int> lp(static_cast<std::size_t>(n) + 1U, 0);
+    for (int k = 0; k < n; ++k)
+        for (int q = p[k]; q < p[k + 1]; ++q)
+            if (i[q] < k) ++lp[static_cast<std::size_t>(i[q]) + 1U];
+    for (int c = 0; c < n; ++c) lp[static_cast<std::size_t>(c) + 1U] += lp[static_cast<std::size_t>(c)];
+    std::vector<int> li(static_cast<std::size_t>(lp[static_cast<std::size_t>(n)]));
+    {
+        std::vector<int> cursor(lp.begin(), lp.end() - 1);
+        for (int k = 0; k < n; ++k)
+            for (int q = p[k]; q < p[k + 1]; ++q)
+                if (i[q] < k) li[static_cast<std::size_t>(cursor[static_cast<std::size_t>(i[q])]++)] = k;
+    }
+    // Column counts (Gilbert, Ng and Peyton; CSparse's cs_counts).
+    std::vector<int> maxfirst(static_cast<std::size_t>(n), -1), prevleaf(static_cast<std::size_t>(n), -1),
+        first(static_cast<std::size_t>(n), -1);
+    std::vector<long long> count(static_cast<std::size_t>(n), 0);
+    for (int k = 0; k < n; ++k) {
+        int j = post[static_cast<std::size_t>(k)];
+        count[static_cast<std::size_t>(j)] = first[static_cast<std::size_t>(j)] == -1 ? 1 : 0;
+        for (; j != -1 && first[static_cast<std::size_t>(j)] == -1; j = parent[static_cast<std::size_t>(j)])
+            first[static_cast<std::size_t>(j)] = k;
+    }
+    for (int c = 0; c < n; ++c) ancestor[static_cast<std::size_t>(c)] = c;
+    for (int k = 0; k < n; ++k) {
+        const int j = post[static_cast<std::size_t>(k)];
+        const int pj = parent[static_cast<std::size_t>(j)];
+        if (pj != -1) --count[static_cast<std::size_t>(pj)];
+        for (int q = lp[static_cast<std::size_t>(j)]; q < lp[static_cast<std::size_t>(j) + 1U]; ++q) {
+            int jleaf = 0;
+            const int lca = leaf(li[static_cast<std::size_t>(q)], j, first, maxfirst, prevleaf, ancestor, jleaf);
+            if (jleaf >= 1) ++count[static_cast<std::size_t>(j)];
+            if (jleaf == 2) --count[static_cast<std::size_t>(lca)];
+        }
+        if (pj != -1) ancestor[static_cast<std::size_t>(j)] = pj;
+    }
+    for (int j = 0; j < n; ++j) {
+        const int pj = parent[static_cast<std::size_t>(j)];
+        if (pj != -1) count[static_cast<std::size_t>(pj)] += count[static_cast<std::size_t>(j)];
+    }
+    return count;
+}
+
+#if !RPCG_REDUCED_ORIGIN
+#include "reduced_schur_border.hpp"
+#endif
+
 // The order of the factor: Eigen's AMD (64-bit indices) on the induced subgraph of the nodes
 // that are not dense, then the dense ones in increasing order.
-std::vector<int> order_nodes(const UpperCsc& a, int* dense_out, long long* threshold_out) {
+std::vector<int> order_nodes(const UpperCsc& a, int* dense_out, long long* threshold_out,
+                             double work_limit, bool& work_refused, long long* dense_entries = nullptr) {
+    work_refused = false;
     const int n = a.n;
     std::vector<int> degree(static_cast<std::size_t>(n), 0);
     for (int j = 0; j < n; ++j)
@@ -1357,8 +1728,12 @@ std::vector<int> order_nodes(const UpperCsc& a, int* dense_out, long long* thres
     std::vector<int> sub(static_cast<std::size_t>(n), -1);
     int ns = 0, dense = 0;
     for (int j = 0; j < n; ++j) {
-        if (degree[static_cast<std::size_t>(j)] > threshold) ++dense;
-        else sub[static_cast<std::size_t>(j)] = ns++;
+        if (degree[static_cast<std::size_t>(j)] > threshold) {
+            ++dense;
+            if (dense_entries != nullptr) *dense_entries += degree[static_cast<std::size_t>(j)];
+        } else {
+            sub[static_cast<std::size_t>(j)] = ns++;
+        }
     }
     if (dense_out != nullptr) *dense_out = dense;
     if (threshold_out != nullptr) *threshold_out = threshold;
@@ -1414,7 +1789,14 @@ std::vector<int> order_nodes(const UpperCsc& a, int* dense_out, long long* thres
             }
         }
         Eigen::PermutationMatrix<Eigen::Dynamic, Eigen::Dynamic, std::int64_t> perm;
-        Eigen::internal::minimum_degree_ordering(C, perm);
+        if (work_limit > 0.0) {
+            if (!Eigen::internal::bounded_degree_ordering(C, perm, work_limit)) {
+                work_refused = true;
+                return {};
+            }
+        } else {
+            Eigen::internal::minimum_degree_ordering(C, perm);
+        }
         std::vector<int> nodes(static_cast<std::size_t>(ns));
         for (int j = 0; j < n; ++j)
             if (sub[static_cast<std::size_t>(j)] >= 0) nodes[static_cast<std::size_t>(sub[static_cast<std::size_t>(j)])] = j;
@@ -1445,6 +1827,9 @@ struct Factor::Impl {
     int live = 0;
     std::vector<int> reduced_of_live;   // empty: the identity (an injected matrix)
     std::vector<double> rho;            // empty: 1
+#if RPCG_KERNEL_RIDGE
+    KernelProjection kernel;
+#endif
     std::vector<int> live_of_new;
     std::vector<int> new_of_live;
     std::vector<long long> counts;      // ours, with the diagonal
@@ -1516,8 +1901,56 @@ RPCG_EXACT_FP void solve_lanes(const CholMatrix& Lm, const Eigen::VectorXd& D, i
     }
 }
 
+#if RPCG_KERNEL_RIDGE
+template <int W>
+RPCG_EXACT_FP void apply_kernel_lanes(Factor::Impl& f, const double* r, double* z, const bool* lanes) {
+    RPCG_EXACT_FP_BODY
+    const KernelProjection& plan = f.kernel;
+    long double input[kBandCalendar][W] = {}, output[kBandCalendar][W] = {};
+    kernel_coefficients<W, false>(plan, r, lanes, input);
+    double* y = f.y.data();
+    for (int k = 0; k < f.live; ++k) {
+        const int j = f.live_of_new[k];
+        const int i = f.reduced_of_live.empty() ? j : f.reduced_of_live[j];
+        const std::size_t src = static_cast<std::size_t>(i) * W, dst = static_cast<std::size_t>(k) * W;
+        const long double diagonal = plan.diagonal[i];
+        for (int w = 0; w < W; ++w) {
+            double value = 0.0;
+            if (lanes[w] && f.rho[j] != 0.0) {
+                const long double centered = static_cast<long double>(r[src + w]) - diagonal * kernel_row(plan, i, w, input);
+                value = static_cast<double>(centered * f.rho[j]);
+            }
+            y[dst + w] = value;
+        }
+    }
+    solve_lanes<W>(f.ldlt.lower_matrix(), f.ldlt.diagonal(), f.live, y);
+    std::fill(z, z + static_cast<std::size_t>(f.m) * W, 0.0);
+    for (int k = 0; k < f.live; ++k) {
+        const int j = f.live_of_new[k];
+        const int i = f.reduced_of_live.empty() ? j : f.reduced_of_live[j];
+        for (int w = 0; w < W; ++w)
+            z[static_cast<std::size_t>(i) * W + w] = f.rho[j] * y[static_cast<std::size_t>(k) * W + w];
+    }
+    kernel_coefficients<W, true>(plan, z, lanes, output);
+    for (int j = 0; j <= plan.classes; ++j)
+        for (int w = 0; w < W; ++w)
+            output[j][w] = plan.inverse_delta * input[j][w] - output[j][w];
+    for (int i = 0; i < f.m; ++i) {
+        const std::size_t base = static_cast<std::size_t>(i) * W;
+        for (int w = 0; w < W; ++w)
+            if (lanes[w]) z[base + w] = static_cast<double>(z[base + w] + kernel_row(plan, i, w, output));
+    }
+}
+#endif
+
 template <int W>
 RPCG_EXACT_FP void apply_lanes(Factor::Impl& f, const double* r, double* z, const bool* lanes) {
+#if RPCG_KERNEL_RIDGE
+    if (f.kernel.classes > 0) {
+        apply_kernel_lanes<W>(f, r, z, lanes);
+        return;
+    }
+#endif
     RPCG_EXACT_FP_BODY
     const int n = f.live;
     double* y = f.y.data();
@@ -1558,6 +1991,12 @@ void Factor::apply(const double* r, double* z, int W, const bool* lanes) noexcep
         case 1: apply_lanes<1>(f, r, z, lanes); break;
         case 2: apply_lanes<2>(f, r, z, lanes); break;
         case 4: apply_lanes<4>(f, r, z, lanes); break;
+#if RPCG_FIXED_LOOPS
+        case 3: apply_lanes<3>(f, r, z, lanes); break;
+        case 5: apply_lanes<5>(f, r, z, lanes); break;
+        case 6: apply_lanes<6>(f, r, z, lanes); break;
+        case 7: apply_lanes<7>(f, r, z, lanes); break;
+#endif
         default: apply_lanes<8>(f, r, z, lanes); break;
     }
 }
@@ -1585,81 +2024,16 @@ void Factor::solve_live(const double* b, double* y) const {
 // Unit level.
 
 std::vector<long long> column_counts(int n, const int* p, const int* i) {
-    // Elimination tree from the upper view (column k, rows i < k).
-    std::vector<int> parent(static_cast<std::size_t>(n), -1), ancestor(static_cast<std::size_t>(n), -1);
-    for (int k = 0; k < n; ++k)
-        for (int q = p[k]; q < p[k + 1]; ++q) {
-            int r = i[q];
-            while (r != -1 && r < k) {
-                const int next = ancestor[static_cast<std::size_t>(r)];
-                ancestor[static_cast<std::size_t>(r)] = k;
-                if (next == -1) parent[static_cast<std::size_t>(r)] = k;
-                r = next;
-            }
-        }
-    // Postorder.
-    std::vector<int> post(static_cast<std::size_t>(n), 0);
-    {
-        std::vector<int> head(static_cast<std::size_t>(n), -1), next(static_cast<std::size_t>(n), -1),
-            stack(static_cast<std::size_t>(n), 0);
-        for (int j = n - 1; j >= 0; --j) {
-            const int pj = parent[static_cast<std::size_t>(j)];
-            if (pj == -1) continue;
-            next[static_cast<std::size_t>(j)] = head[static_cast<std::size_t>(pj)];
-            head[static_cast<std::size_t>(pj)] = j;
-        }
-        int k = 0;
-        for (int j = 0; j < n; ++j)
-            if (parent[static_cast<std::size_t>(j)] == -1) k = tree_dfs(j, k, head, next, post, stack);
-    }
-    // The strictly lower view of the same matrix (its transpose): column c, rows k > c.
-    std::vector<int> lp(static_cast<std::size_t>(n) + 1U, 0);
-    for (int k = 0; k < n; ++k)
-        for (int q = p[k]; q < p[k + 1]; ++q)
-            if (i[q] < k) ++lp[static_cast<std::size_t>(i[q]) + 1U];
-    for (int c = 0; c < n; ++c) lp[static_cast<std::size_t>(c) + 1U] += lp[static_cast<std::size_t>(c)];
-    std::vector<int> li(static_cast<std::size_t>(lp[static_cast<std::size_t>(n)]));
-    {
-        std::vector<int> cursor(lp.begin(), lp.end() - 1);
-        for (int k = 0; k < n; ++k)
-            for (int q = p[k]; q < p[k + 1]; ++q)
-                if (i[q] < k) li[static_cast<std::size_t>(cursor[static_cast<std::size_t>(i[q])]++)] = k;
-    }
-    // Column counts (Gilbert, Ng and Peyton; CSparse's cs_counts).
-    std::vector<int> maxfirst(static_cast<std::size_t>(n), -1), prevleaf(static_cast<std::size_t>(n), -1),
-        first(static_cast<std::size_t>(n), -1);
-    std::vector<long long> count(static_cast<std::size_t>(n), 0);
-    for (int k = 0; k < n; ++k) {
-        int j = post[static_cast<std::size_t>(k)];
-        count[static_cast<std::size_t>(j)] = first[static_cast<std::size_t>(j)] == -1 ? 1 : 0;
-        for (; j != -1 && first[static_cast<std::size_t>(j)] == -1; j = parent[static_cast<std::size_t>(j)])
-            first[static_cast<std::size_t>(j)] = k;
-    }
-    for (int c = 0; c < n; ++c) ancestor[static_cast<std::size_t>(c)] = c;
-    for (int k = 0; k < n; ++k) {
-        const int j = post[static_cast<std::size_t>(k)];
-        const int pj = parent[static_cast<std::size_t>(j)];
-        if (pj != -1) --count[static_cast<std::size_t>(pj)];
-        for (int q = lp[static_cast<std::size_t>(j)]; q < lp[static_cast<std::size_t>(j) + 1U]; ++q) {
-            int jleaf = 0;
-            const int lca = leaf(li[static_cast<std::size_t>(q)], j, first, maxfirst, prevleaf, ancestor, jleaf);
-            if (jleaf >= 1) ++count[static_cast<std::size_t>(j)];
-            if (jleaf == 2) --count[static_cast<std::size_t>(lca)];
-        }
-        if (pj != -1) ancestor[static_cast<std::size_t>(j)] = pj;
-    }
-    for (int j = 0; j < n; ++j) {
-        const int pj = parent[static_cast<std::size_t>(j)];
-        if (pj != -1) count[static_cast<std::size_t>(pj)] += count[static_cast<std::size_t>(j)];
-    }
-    return count;
+    std::vector<int> parent;
+    return counts_and_tree(n, p, i, parent);
 }
 
 std::vector<int> order_with_dense_last(const UpperCsc& a, int* dense, long long* threshold) {
-    return order_nodes(a, dense, threshold);
+    bool work_refused = false;
+    return order_nodes(a, dense, threshold, 0.0, work_refused);
 }
 
-Assembly assemble(const internal::Geometry& g, double delta) {
+Assembly assemble(const internal::Geometry& g, double delta, const Constants* constants, int threads, const Hooks& hooks) {
     Assembly out;
     const Shape shape = shape_of(g);
     live_maps(g, out.live_of_reduced, out.reduced_of_live, out.rho);
@@ -1667,11 +2041,20 @@ Assembly assemble(const internal::Geometry& g, double delta) {
     run_probe(g, shape, d, out.sizes);
     long long max_t = 0;
     u64 sort_units = 0;
-    if (!run_pattern(g, d, out.live_of_reduced, shape.live, out.a, max_t, sort_units)) {
+    ShortPlan plan;
+    StepTeam pattern;
+    ValuesTeam values;
+    pattern.threads = values.threads = threads;
+    pattern.hooks = values.hooks = hooks;
+    pattern.room = values.room = kU64Max;
+    const bool as_built = constants != nullptr;
+    if (!run_pattern(g, d, out.live_of_reduced, shape.live, out.a, max_t, sort_units, as_built ? &pattern : nullptr,
+                     as_built ? &plan : nullptr, constants)) {
         out.a = UpperCsc();
         return out;
     }
-    run_values(g, d, out.live_of_reduced, out.rho, delta, max_t, out.a);
+    out.short_columns = plan.ready;
+    run_values(g, d, out.live_of_reduced, out.rho, delta, max_t, out.a, as_built ? &values : nullptr, as_built ? &plan : nullptr);
     out.sizes.m = g.m;
     out.sizes.live = shape.live;
     out.sizes.upper = out.a.p[static_cast<std::size_t>(out.a.n)];
@@ -1702,25 +2085,35 @@ ProbePattern probe_and_pattern(const internal::Geometry& g, int threads, const H
     out.fits = run_pattern(g, d, live_of_reduced, shape.live, a, out.max_t, out.sort_units, &pattern);
     out.pattern = pattern.report;
     out.p = std::move(a.p);
-    out.u_idx = std::move(d.u_idx);
-    out.u_cnt = std::move(d.u_cnt);
+    // Only this test entry point exports the complete tables, including
+    // their zero tails. Release each private buffer as soon as it is copied.
+    const auto publish = [](std::vector<int>& out, ProbeTable& table) {
+        out.assign(table.begin(), table.end());
+        ProbeTable().swap(table);
+    };
+    publish(out.u_idx, d.u_idx);
+    publish(out.u_cnt, d.u_cnt);
     out.u_ptr = std::move(d.u_ptr);
-    out.x_big = std::move(d.x_big);
-    out.x_small = std::move(d.x_small);
-    out.x_cnt = std::move(d.x_cnt);
+    publish(out.x_big, d.x_big);
+    publish(out.x_small, d.x_small);
+    publish(out.x_cnt, d.x_cnt);
     out.x_ptr = std::move(d.x_ptr);
     out.tr_ptr = std::move(d.tr_ptr);
-    out.tr_seg = std::move(d.tr_seg);
+    publish(out.tr_seg, d.tr_seg);
     return out;
 }
 
 // The steps after the assembly, shared by the fit's build and the unit tests' injected
 // matrices. `admit(step, kept, transient, work, sizes)` is called before a step runs, with the
 // sizes known so far, and may refuse it; `release(step)` reports that a step freed its input.
-template <class Admit, class Release>
+// `fits(kept, transient)`: whether the numeric step would be admitted in memory with these bytes. The team
+// (`window_threads` workers reporting to `window_hooks`) changes no bit.
+template <class Admit, class Release, class Fits>
 FactorResult factor_steps(const UpperCsc& a, const std::vector<int>* given_order, Factor& factor, Admit&& admit,
-                          Release&& release, int lanes, const Constants& constants, const EscalationRequest* request,
-                          std::vector<StepRecord>* records) {
+                          Release&& release, Fits&& fits, int lanes, const Constants& constants, double order_work_limit,
+                          const EscalationRequest* request,
+                          std::vector<StepRecord>* records, int window_threads = 1, const Hooks* window_hooks = nullptr,
+                          bool numeric_skipped = false) {
     FactorResult result;
     Factor::Impl& f = factor.internals();
     const int n = a.n;
@@ -1745,23 +2138,30 @@ FactorResult factor_steps(const UpperCsc& a, const std::vector<int>* given_order
         return request != nullptr && request->fail_at == static_cast<int>(step);
     };
 
+    long long dense_entries = 0;  // in the rows of the dense nodes, each pair of them twice
+
     // Order.
     if (forced(EscalationStep::Order)) return stop(EscalationStep::Order, "forced");
     {
-        // degree, sub, sizes/cursor (8), nodes, seen, C (outer, entries with AMD's elbow room),
-        // AMD's workspace 8 (n + 1) indices and its permutation.
-        const u64 amd_entries = sadd(sadd(full, full / 5), smul(2, un));
-        const u64 transient = sadd(sadd(smul(4 + 4 + 8 + 4 + 1, un), smul(8, un + 1)),
-                                   sadd(smul(16, amd_entries), sadd(smul(64, un + 1), smul(8, un + 1))));
-        if (!admit(EscalationStep::Order, smul(8, un), transient,
+        const auto memory = order_memory(un, full);
+        if (!admit(EscalationStep::Order, memory.kept, memory.transient,
                    static_cast<u64>(std::ceil(constants.c_ord * static_cast<double>(full))), result.sizes))
             return stop(EscalationStep::Order, "admission");
     }
+    // A forecast and the actual admission must agree. Never pass a partial
+    // triangle to the ordering even if that invariant is broken.
+    if (numeric_skipped) return stop(EscalationStep::Order, "incomplete_values");
     auto t0 = std::chrono::steady_clock::now();
     if (given_order != nullptr) {
         f.live_of_new = *given_order;
     } else {
-        f.live_of_new = order_nodes(a, &result.sizes.dense, &result.sizes.dense_threshold);
+        bool work_refused = false;
+        f.live_of_new = order_nodes(a, &result.sizes.dense, &result.sizes.dense_threshold,
+                                    order_work_limit, work_refused, &dense_entries);
+        if (work_refused) {
+            record(EscalationStep::Order, seconds_since(t0));
+            return stop(EscalationStep::Order, "order_work");
+        }
     }
     if (static_cast<int>(f.live_of_new.size()) != n) return stop(EscalationStep::Order, "order");
     f.new_of_live.assign(static_cast<std::size_t>(n), -1);
@@ -1771,22 +2171,47 @@ FactorResult factor_steps(const UpperCsc& a, const std::vector<int>* given_order
         f.new_of_live[static_cast<std::size_t>(j)] = k;
     }
     record(EscalationStep::Order, seconds_since(t0));
+#if RPCG_BAND_ASSEMBLY
+    if (given_order != nullptr) release(EscalationStep::Order);
+#endif
 
     // Symbolic: the permuted triangle Eigen receives, and our column counts on it.
     if (forced(EscalationStep::Symbolic)) return stop(EscalationStep::Symbolic, "forced");
     CholMatrix ap;
+    const u64 symbolic_transient = sadd(sadd(smul(4, un + 1), smul(16, un)),
+                                       sadd(sadd(smul(4, un + 1), smul(4, upper)), smul(36, un)));
     {
         // ap (outer, entries) and our counts kept; cursor, the column sort, the lower view
         // (pointers, rows) and the tree's 9 int arrays transient.
         const u64 kept = sadd(sadd(smul(4, un + 1), smul(12, upper)), smul(8, un));
-        const u64 transient = sadd(sadd(smul(4, un + 1), smul(16, un)),
-                                   sadd(sadd(smul(4, un + 1), smul(4, upper)), smul(36, un)));
-        if (!admit(EscalationStep::Symbolic, kept, transient, sadd(full, smul(4, un)), result.sizes))
+        if (!admit(EscalationStep::Symbolic, kept, symbolic_transient, sadd(full, smul(4, un)), result.sizes))
             return stop(EscalationStep::Symbolic, "admission");
     }
     t0 = std::chrono::steady_clock::now();
-    permute_upper(a, f.new_of_live, ap);
+#if RPCG_REDUCED_ORIGIN
+    const bool origin_scope = request && request->origin_factor && given_order == nullptr && window_hooks;
+    SymbolicReport symbolic_report;
+    permute_upper(a, f.new_of_live, ap, window_threads, window_hooks, symbolic_transient,
+                  origin_scope ? &symbolic_report : nullptr);
+    if (origin_scope && request->origin_trace)
+        std::fprintf(stderr, "xhdfe reduced_pcg event=symbolic_columns used=%d reason=%s n=%d candidates=%d sorted=%d bytes=%llu reserved=%llu\n",
+            static_cast<int>(symbolic_report.sorted > 0), symbolic_report.reason, n, symbolic_report.candidates, symbolic_report.sorted,
+            static_cast<unsigned long long>(symbolic_report.bytes), static_cast<unsigned long long>(symbolic_transient));
     f.counts = column_counts(n, ap.outerIndexPtr(), ap.innerIndexPtr());
+#else
+    // The dense nodes as a border, factored by blocks, when they are few and their rows full enough.
+    Border border;
+    const int dense = result.sizes.dense;
+    bool bordered = constants.dense_border && dense >= kBorderMinNodes && dense <= kBorderMaxNodes &&
+                    n - dense >= constants.border_min_tail &&
+                    static_cast<long long>(n) * dense <= kBorderMaxSpace * dense_entries;
+    if (bordered) {
+        border_symbolic(a, f.new_of_live, dense, border, f.counts);
+    } else {
+        permute_upper(a, f.new_of_live, ap);
+        f.counts = column_counts(n, ap.outerIndexPtr(), ap.innerIndexPtr());
+    }
+#endif
     u64 nnz_l = 0, flops = 0;
     for (const long long c : f.counts) {
         nnz_l = sadd(nnz_l, uv(c - 1));
@@ -1795,7 +2220,11 @@ FactorResult factor_steps(const UpperCsc& a, const std::vector<int>* given_order
     result.sizes.nnz_l = nnz_l > static_cast<u64>(LLONG_MAX) ? LLONG_MAX : static_cast<long long>(nnz_l);
     result.sizes.flops = flops;
     record(EscalationStep::Symbolic, seconds_since(t0));
+#if RPCG_REDUCED_ORIGIN
     release(EscalationStep::Symbolic);
+#else
+    if (!bordered) release(EscalationStep::Symbolic);  // the border reads the triangle until its numeric step
+#endif
 
     // Numeric: Eigen's preordered LDL' on ap; the counts compared column by column.
     if (forced(EscalationStep::Numeric)) return stop(EscalationStep::Numeric, "forced");
@@ -1805,11 +2234,42 @@ FactorResult factor_steps(const UpperCsc& a, const std::vector<int>* given_order
         // kept; the analysis' tags, the factorisation's y, pattern and tags transient.
         const u64 kept = sadd(sadd(smul(4, un + 1), smul(12, nnz_l)),
                               sadd(smul(8 + 4 + 4, un), smul(8, smul(un, uv(lanes)))));
-        const u64 transient = smul(8 + 4 + 4 + 4, un);
+        u64 transient = smul(8 + 4 + 4 + 4, un);
+#if !RPCG_REDUCED_ORIGIN
+        if (bordered) {
+            const u64 extra = border_bytes(n - dense, dense);
+            if (fits(kept, sadd(transient, extra))) {
+                transient = sadd(transient, extra);
+            } else {  // Eigen's step needs less
+                bordered = false;
+                t0 = std::chrono::steady_clock::now();
+                border = Border();
+                permute_upper(a, f.new_of_live, ap);
+                record(EscalationStep::Symbolic, seconds_since(t0));
+                release(EscalationStep::Symbolic);
+            }
+        }
+#else
+        static_cast<void>(fits);
+#endif
         if (!admit(EscalationStep::Numeric, kept, transient, flops, result.sizes))
             return stop(EscalationStep::Numeric, "admission");
     }
     t0 = std::chrono::steady_clock::now();
+#if !RPCG_REDUCED_ORIGIN
+    if (bordered) {
+        const char* why = nullptr;
+        const bool counted = border_numeric(a, f.live_of_new, f.new_of_live, border, f.counts, window_threads,
+                                            window_hooks != nullptr ? *window_hooks : Hooks(), f.ldlt, why);
+        border = Border();
+        release(EscalationStep::Symbolic);
+        if (!counted) {
+            record(EscalationStep::Numeric, seconds_since(t0));
+            return stop(EscalationStep::Numeric, why);
+        }
+    } else
+#endif
+    {
     f.ldlt.analyze(ap);
     {
         const int* Lp = f.ldlt.lower_matrix().outerIndexPtr();
@@ -1819,7 +2279,18 @@ FactorResult factor_steps(const UpperCsc& a, const std::vector<int>* given_order
                 return stop(EscalationStep::Numeric, "counts");
             }
     }
+#if RPCG_REDUCED_ORIGIN
+    WindowReport window_report;
+    const bool window_used = origin_scope && f.ldlt.factor_window(ap, result.sizes.dense, lanes, window_threads, *window_hooks, window_report);
+    if (!window_used) f.ldlt.factor(ap);
+    if (origin_scope && request->origin_trace)
+        std::fprintf(stderr, "xhdfe reduced_pcg event=window_ldlt used=%d reason=%s n=%d dense=%d workers=%d fp_serial=%d bytes=%llu reserved=%llu\n",
+            static_cast<int>(window_used), window_report.reason, n, result.sizes.dense, window_report.workers, window_report.fp_serial,
+            static_cast<unsigned long long>(window_report.bytes), static_cast<unsigned long long>(window_report.reserved));
+#else
     f.ldlt.factor(ap);
+#endif
+    }
     const bool success = f.ldlt.info() == Eigen::Success;
     f.ldlt.drop_tree();
     { CholMatrix().swap(ap); }
@@ -1852,12 +2323,14 @@ FactorResult factor_steps(const UpperCsc& a, const std::vector<int>* given_order
     return result;
 }
 
-FactorResult factor_matrix(const UpperCsc& a, const std::vector<int>* live_of_new, std::unique_ptr<Factor>& factor) {
+FactorResult factor_matrix(const UpperCsc& a, const std::vector<int>* live_of_new, std::unique_ptr<Factor>& factor,
+                           const Constants& constants, int threads, const Hooks& hooks) {
     factor.reset(new Factor);
     factor->internals().m = a.n;
     auto admit = [](EscalationStep, u64, u64, u64, const Sizes&) { return true; };
     auto release = [](EscalationStep) {};
-    return factor_steps(a, live_of_new, *factor, admit, release, 1, Constants(), nullptr, nullptr);
+    auto fits = [](u64, u64) { return true; };
+    return factor_steps(a, live_of_new, *factor, admit, release, fits, 1, constants, 0.0, nullptr, nullptr, threads, &hooks);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1875,7 +2348,7 @@ struct BuildContext {
         StepRecord* rec = nullptr;
         for (StepRecord& r : e.steps_)
             if (r.step == step) rec = &r;
-        const u64 total = sadd(sadd(retained, kept), sadd(transient, kSlack));
+        const u64 total = step_bytes(retained, kept, transient);
         if (rec != nullptr)
             rec->admitted = total > static_cast<u64>(std::numeric_limits<std::size_t>::max())
                                 ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(total);
@@ -1915,7 +2388,11 @@ struct BuildContext {
         const u64 uw = uv(W), um = uv(g.m), ulive = uv(shape.live), ul = uv(g.L_op);
         Units& un = e.units_;
         un.iteration = smul(uw, sadd(smul(smul(2, uv(g.nb)), uv(g.C_op)), smul(10, um)));
+#if RPCG_DIRECT_BAND
+        un.paid = req.direct != nullptr ? req.direct_budget : smul(uv(req.paid_passes), un.iteration);
+#else
         un.paid = smul(uv(req.paid_passes), un.iteration);
+#endif
         auto refuse = [&](EscalationStep step, const char* why) {
             e.status_ = Status::Refused;
             e.step_ = step;
@@ -1974,7 +2451,55 @@ struct BuildContext {
         probe_crew.threads = e.team_threads_;
         probe_crew.hooks = e.team_hooks_;
         probe_crew.room = room_after(EscalationStep::Probe, probe_transient);
-        run_probe(g, shape, d, sz, &probe_crew);
+#if RPCG_BAND_ASSEMBLY
+        BandPlan band;
+        if (e.allow_band_
+#if RPCG_LINUX_CYCLIC
+            && req.direct && req.ground_band
+#endif
+            ) {
+            const auto band_t0 = std::chrono::steady_clock::now();
+            try {
+#if RPCG_LINUX_CYCLIC
+                if (!explicit_joint_passes() && req.periodic_prep_geometry == &g && req.periodic_prep_period > 0) {
+                    band = detect_band_prepared(g, shape, probe_kept, e.team_threads_, req.periodic_prep_period,
+                                                e.team_hooks_, req.proof_trace, req.proof_audit);
+                } else
+#elif RPCG_PERIODIC_PREP
+                if (!explicit_joint_passes() && req.periodic_prep_geometry == &g && req.periodic_prep_period > 0 &&
+                    internal::periodic_prep_enabled()) {
+                    band = detect_band_prepared(g, shape, probe_kept, e.team_threads_, req.periodic_prep_period,
+                                                e.team_hooks_, internal::periodic_prep_audit(), internal::periodic_prep_audit());
+                } else
+#endif
+                band = explicit_joint_passes() ? band_declined("override")
+                                               : detect_band(g, shape, probe_kept, e.team_threads_);
+            } catch (const std::bad_alloc&) {
+                band = band_declined("memory");
+            }
+            e.band_report_.reason = band.reason;
+            e.band_report_.q = band.q;
+            e.band_report_.step = band.step;
+            e.band_report_.cycle = band.cycle;
+            e.band_report_.detection_seconds = seconds_since(band_t0);
+        }
+#if RPCG_DIRECT_BAND
+        if (req.direct != nullptr && (band.q == 0 || !band.cycle || band.step == 0))
+            return refuse(EscalationStep::Probe, band.q == 0 ? band.reason : "irregular");
+#if RPCG_GROUNDED_BAND
+        if (req.ground_band && (req.direct == nullptr || !band.cycle || band.step < 1 ||
+                                band.step >= band.q || g.offset[1] % band.step != 0))
+            return refuse(EscalationStep::Probe, "ground_scope");
+        if (req.ground_band) req.direct->ground_attempted = true;
+#endif
+#endif
+        if (band.q != 0) {
+            sz.sum_d = 2 * g.C_op;
+            sz.sum_x = g.C_op;
+            sz.pairs = 2 * static_cast<long long>(band.q) * g.C_op;
+        } else
+#endif
+            run_probe(g, shape, d, sz, &probe_crew);
         e.probe_report_ = probe_crew.report;
         if (req.transpose != nullptr) *req.transpose = probe_crew.transpose;  // package E (E1): to the attempt
         un.probe = sadd(smul(uv(g.C_op), sort_log), sadd(uv(sz.sum_d), uv(sz.sum_x)));
@@ -1996,7 +2521,12 @@ struct BuildContext {
         pattern_crew.threads = e.team_threads_;
         pattern_crew.hooks = e.team_hooks_;
         pattern_crew.room = room_after(EscalationStep::Pattern, smul(4, ulive));
-        const bool fits = run_pattern(g, d, live_of_reduced, shape.live, a, max_t, sort_units, &pattern_crew);
+        ShortPlan short_plan;
+        const bool fits =
+#if RPCG_BAND_ASSEMBLY
+            band.q != 0 ? band_pattern(band, a, max_t, sort_units) :
+#endif
+            run_pattern(g, d, live_of_reduced, shape.live, a, max_t, sort_units, &pattern_crew, &short_plan, &e.constants_);
         e.pattern_report_ = pattern_crew.report;
         for (StepRecord& r : e.steps_)
             if (r.step == EscalationStep::Pattern) r.seconds += seconds_since(t0);
@@ -2009,8 +2539,26 @@ struct BuildContext {
         // Values: work E + sum t_j ceil(log2(t_j + 1)); the triangle's rows and values kept.
         if (req.fail_at == static_cast<int>(EscalationStep::Values)) return fail(EscalationStep::Values, "forced");
         un.values = sadd(uv(sz.pairs), sort_units);
+#if RPCG_GROUNDED_BAND
+        if (req.ground_band) {
+            e.ground_units_ = sadd(smul(2, upper), ulive);
+#if RPCG_KERNEL_RIDGE
+            e.ground_units_ = sadd(e.ground_units_, smul(4, ulive));
+#endif
+            un.values = sadd(un.values, e.ground_units_);
+        }
+#endif
         const u64 values_transient = sadd(smul(8 + 4, ulive), smul(4, uv(max_t)));
-        if (!admit(EscalationStep::Values, smul(12, upper), values_transient, un.values))
+        u64 values_kept = smul(12, upper);
+        u64 values_peak = values_transient;
+        if (g.cw != nullptr) values_peak = sadd(values_peak, smul(16, sadd(sadd(uv(sz.sum_d), uv(sz.sum_x)), ul)));
+#if RPCG_KERNEL_RIDGE
+        if (req.ground_band) {
+            values_kept = sadd(values_kept, kernel_storage_bytes(ulive));
+            values_peak = sadd(values_peak, kernel_stack_bytes(1));
+        }
+#endif
+        if (!admit(EscalationStep::Values, values_kept, values_peak, un.values))
             return refuse(EscalationStep::Values, nullptr);
         // P1 (ENCOMENDA_P1_PORTAS_DO_FATOR.md): one gate, evaluated only once the admission above admitted the step,
         // on the cost still ahead of the factor at the prices of Constants (all zero: no gate), with the guard (as the
@@ -2042,7 +2590,51 @@ struct BuildContext {
             const u64 left = e.available_ > admitted ? static_cast<u64>(e.available_ - admitted) : 0;
             crew.room = sadd(left, values_transient);
         }
-        run_values(g, d, live_of_reduced, f.rho, e.constants_.delta, max_t, a, &crew);
+#if RPCG_BAND_ASSEMBLY
+        std::vector<int> structural_order;
+        if (band.q != 0) {
+#if RPCG_GROUNDED_BAND
+            if (req.ground_band) {
+#if RPCG_KERNEL_RIDGE
+                if (!f.kernel.prepare(g, band, e.constants_.delta)) return refuse(EscalationStep::Values, "kernel_gram");
+#endif
+                grounded_values(g, band, f.rho, a, crew);
+                e.ground_firms_ = band.step;
+            } else
+#endif
+                band_values(g, band, f.rho, e.constants_.delta, a, crew);
+            e.band_report_.assembled = true;
+            e.band_report_.values_team = crew.team;
+            e.band_report_.values_workers = crew.workers;
+            if (band.step != 0) {
+                structural_order = std::move(band.firm_at);
+                for (int j = g.offset[1]; j < g.m; ++j) structural_order.push_back(j);
+                e.band_report_.structural_order = true;
+            }
+            band = BandPlan{};
+            // These counters describe only the general assembly's values pass.
+            crew = ValuesTeam{};
+            crew.team = 0;
+            crew.workers = 0;
+        } else
+#endif
+        {
+            bool skip_numeric = false;
+#if !defined(XHDFE_JOINT_BAND_ASSEMBLY) && !defined(XHDFE_JOINT_TEAM_TEST_HOOKS)
+            // Values and the price gate have already admitted the pass. The
+            // probe is the only reservation released before Order. Keep all
+            // allocations and recourse: a transient failure takes precedence.
+            if (e.cpu_order_forecast_ && e.guard_ && req.fail_at == 0 && g.cw == nullptr &&
+                !short_plan.ready && e.step_observer_ == nullptr && !e.keep_assembly_) {
+                const auto memory = order_memory(ulive, uv(sz.full));
+                const u64 remaining = probe_kept > retained ? 0 : retained - probe_kept;
+                skip_numeric = step_bytes(remaining, memory.kept, memory.transient) > static_cast<u64>(e.available_);
+            }
+#endif
+            run_values(g, d, live_of_reduced, f.rho, e.constants_.delta, max_t, a, &crew, &short_plan, skip_numeric);
+            e.values_numeric_skipped_ = skip_numeric;
+        }
+        short_plan.clear();
         e.values_team_ = crew.team;
         e.values_workers_ = crew.workers;
         e.values_areas_ = crew.areas;
@@ -2055,6 +2647,11 @@ struct BuildContext {
             if (r.step == EscalationStep::Values) r.seconds += seconds_since(t0);
         if (e.keep_assembly_) e.kept_ = a;
 
+        // The guarded general ordering need not exceed the trial's allowance
+        // for its work estimate. Keep the floor for small factors; a guard-off
+        // request or given structural order takes the original path.
+        const double order_work_limit = e.guard_
+            ? std::max(4.0e6, 4.0 * e.constants_.lambda * static_cast<double>(un.paid)) : 0.0;
         // Order, symbolic, numeric and pivots (shared with the unit tests).
         un.order = static_cast<u64>(std::ceil(e.constants_.c_ord * static_cast<double>(sz.full)));
         un.symbolic = sadd(uv(sz.full), smul(4, ulive));
@@ -2085,6 +2682,9 @@ struct BuildContext {
             }
             un.factor = work;
             un.solve = smul(uw, sadd(smul(4, uv(so_far.nnz_l)), smul(6, ulive)));
+#if RPCG_KERNEL_RIDGE
+            if (req.ground_band) un.solve = sadd(un.solve, kernel_solve_units(uw, ulive, uv(e.ground_firms_)));
+#endif
             const long double it = static_cast<long double>(un.iteration);
             const long double sol = static_cast<long double>(un.solve) / static_cast<long double>(e.constants_.kappa);
             const long double step_units = 3.0L * it + sol;
@@ -2096,7 +2696,7 @@ struct BuildContext {
             if (e.guard_) {
                 const long double room = static_cast<long double>(un.paid) - route_base;
                 const long double fit = room >= step_units ? std::floor(room / step_units) : 0.0L;
-                if (fit < static_cast<long double>(n)) n = static_cast<int>(fit);
+                if (fit < (e.constants_.declared_steps ? 1.0L : static_cast<long double>(n))) n = static_cast<int>(fit);
             }
             const bool fits = n >= 1;
             if (fits) {
@@ -2104,11 +2704,20 @@ struct BuildContext {
                 un.route = units_of(route_base + static_cast<long double>(n) * step_units);
             }
             // q_z of the verdict is admitted with the factor.
-            const bool ok = admit(step, sadd(kept, static_cast<u64>(req.recurrence_bytes)), transient, work, &fits);
+            u64 recurrence = static_cast<u64>(req.recurrence_bytes);
+#if RPCG_KERNEL_RIDGE
+            if (req.ground_band) recurrence = sadd(recurrence, kernel_stack_bytes(uw));
+#endif
+            const bool ok = admit(step, sadd(kept, recurrence), transient, work, &fits);
             if (!ok && std::strcmp(e.reason_, "route") == 0) route_refused = true;
             return ok;
         };
         auto release_step = [&](EscalationStep step) {
+#if RPCG_BAND_ASSEMBLY
+            // The input permutation used the original Order transient
+            // reservation. Release it before the Symbolic admission.
+            if (step == EscalationStep::Order) std::vector<int>().swap(structural_order);
+#endif
             if (step == EscalationStep::Symbolic) {
                 // The triangle lives on, permuted, in ap: freed here (factor_steps reads it no more).
                 std::vector<long long>().swap(a.p);
@@ -2118,8 +2727,19 @@ struct BuildContext {
             }
             if (step == EscalationStep::Numeric) release(ap_bytes);  // factor_steps freed ap
         };
+        auto fits_step = [&](u64 kept, u64 transient) {  // the numeric step, with the verdict's q_z (admit_step)
+            return sadd(sadd(retained, sadd(kept, static_cast<u64>(req.recurrence_bytes))), sadd(transient, kSlack)) <=
+                   static_cast<u64>(e.available_);
+        };
         const FactorResult result =
-            factor_steps(a, nullptr, *e.factor_, admit_step, release_step, W, e.constants_, &req, &e.steps_);
+            factor_steps(a,
+#if RPCG_BAND_ASSEMBLY
+                         structural_order.empty() ? nullptr : &structural_order,
+#else
+                         nullptr,
+#endif
+                         *e.factor_, admit_step, release_step, fits_step, W, e.constants_, order_work_limit, &req, &e.steps_,
+                         e.team_threads_, &e.team_hooks_, e.values_numeric_skipped_);
         sz.dense = result.sizes.dense;
         sz.dense_threshold = result.sizes.dense_threshold;
         sz.nnz_l = result.sizes.nnz_l;
@@ -2130,6 +2750,7 @@ struct BuildContext {
             const char* why = result.why;
             if (std::strcmp(why, "admission") == 0) return refuse(result.step, route_refused ? "route" : nullptr);
             if (std::strcmp(why, "limit") == 0) return refuse(result.step, "limit");
+            if (std::strcmp(why, "order_work") == 0) return refuse(result.step, why);
             return fail(result.step, why);
         }
         un.debited = units_of(route_base);  // the construction and the restart's application
@@ -2156,16 +2777,69 @@ FactorEscalation::FactorEscalation(const Constants& constants) : constants_(cons
 FactorEscalation::~FactorEscalation() = default;
 
 bool FactorEscalation::build(const internal::Geometry& g, const EscalationRequest& request) noexcept {
+#if RPCG_DIRECT_BAND
+#if RPCG_GROUNDED_BAND
+    if ((request.ground_band && request.direct == nullptr) ||
+        (status_ == Status::Built && request.ground_band != (ground_firms_ > 0))) {
+        if (request.direct) request.direct->reason = "ground_mode";
+        return false;
+    }
+#endif
+    if (request.direct == nullptr || status_ == Status::Built) return build_impl(g, request);
+    auto& report = *request.direct;
+    if (!request.guard || !allow_band_ || status_ != Status::None || explicit_joint_passes()) {
+        report.reason = "scope_or_override";
+        return false;
+    }
+    try {
+        FactorEscalation provisional(constants_);
+        provisional.allow_band(allow_band_);
+        provisional.set_team(team_threads_, team_hooks_);
+        provisional.keep_assembly(keep_assembly_);
+        provisional.set_step_observer(step_observer_, step_context_);
+        EscalationRequest trial = request;
+        trial.memory_used += sizeof(provisional) + provisional.steps_.capacity() * sizeof(StepRecord);
+        if (!provisional.build_impl(g, trial)) {
+            report.reason = provisional.reason();
+            report.refusal_step = static_cast<int>(provisional.step());
+            report.transient = provisional.status() == Status::Failed &&
+                (std::strcmp(report.reason, "memory") == 0 || std::strcmp(report.reason, "exception") == 0);
+            return false;
+        }
+        *this = std::move(provisional);
+#ifdef XHDFE_TIER_FUSED_GRAM
+        if (request.ground_band && peak_admitted_ <= available_)
+            report.gram_room = available_ - peak_admitted_;
+#endif
+        return true;
+    } catch (const std::bad_alloc&) {
+        report.reason = "memory";
+        report.transient = true;
+        return false;
+    }
+}
+
+bool FactorEscalation::build_impl(const internal::Geometry& g, const EscalationRequest& request) noexcept {
+#endif
     if (status_ == Status::Built) {
         // S1: a later group of the same fit reuses the factor. The construction was paid once; this group is
         // charged its own restart (the application with the verdict's operator pass) and its restarted steps,
         // against its own budget, with the ceiling and the ledger of steps started afresh. Round 02 (Astra): the
         // published ledger follows the group (its paid passes, guard, route and the restart's debit), and a reuse
         // is counted only when admitted.
+#if RPCG_DIRECT_BAND
+        if (request.direct != nullptr && (!request.guard || !band_report_.structural_order)) {
+            request.direct->reason = "reuse_scope";
+            return false;
+        }
+#endif
         debits_ = 0;
         const u64 uw = uv(request.lanes);
         const u64 iteration = smul(uw, sadd(smul(smul(2, uv(g.nb)), uv(g.C_op)), smul(10, uv(g.m))));
-        const u64 solve = smul(uw, sadd(smul(4, uv(sizes_.nnz_l)), smul(6, uv(sizes_.live))));
+        u64 solve = smul(uw, sadd(smul(4, uv(sizes_.nnz_l)), smul(6, uv(sizes_.live))));
+#if RPCG_KERNEL_RIDGE
+        if (request.ground_band) solve = sadd(solve, kernel_solve_units(uw, uv(sizes_.live), uv(ground_firms_)));
+#endif
         const long double it = static_cast<long double>(iteration);
         const long double sol = static_cast<long double>(solve) / static_cast<long double>(constants_.kappa);
         const long double step_units = 3.0L * it + sol;
@@ -2177,21 +2851,33 @@ bool FactorEscalation::build(const internal::Geometry& g, const EscalationReques
         };
         int n = std::min(constants_.step_ceiling, request.steps_left);
         if (request.guard) {
-            const long double room = static_cast<long double>(uv(request.paid_passes)) * it - base;
+            const long double budget =
+#if RPCG_DIRECT_BAND
+                request.direct != nullptr ? static_cast<long double>(request.direct_budget) :
+#endif
+                static_cast<long double>(uv(request.paid_passes)) * it;
+            const long double room = budget - base;
             const long double fit = room >= step_units ? std::floor(room / step_units) : 0.0L;
-            if (fit < static_cast<long double>(n)) n = static_cast<int>(fit);
+            if (fit < (constants_.declared_steps ? 1.0L : static_cast<long double>(n))) n = static_cast<int>(fit);
         }
         guard_ = request.guard;
         paid_passes_ = request.paid_passes;
         ceiling_ = std::max(0, n);
         if (ceiling_ < 1) {
             ++reuse_refusals_;
+#if RPCG_DIRECT_BAND
+            if (request.direct != nullptr) request.direct->reason = "reuse_budget";
+#endif
             units_.route = 0;  // round 03 (Astra): no route admitted for this group (trace)
             return false;
         }
         ++reuses_;
         units_.iteration = iteration;
-        units_.paid = smul(uv(request.paid_passes), iteration);
+        units_.paid =
+#if RPCG_DIRECT_BAND
+            request.direct != nullptr ? request.direct_budget :
+#endif
+            smul(uv(request.paid_passes), iteration);
         units_.route = units_of(base + static_cast<long double>(n) * step_units);
         units_.debited = sadd(units_.debited, units_of(base));  // this group's restart
         return true;

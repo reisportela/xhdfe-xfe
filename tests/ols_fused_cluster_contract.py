@@ -34,6 +34,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from later_switches import LATER  # noqa: E402
+
 
 def data(p, weighted, sort_clusters, seed=20261130):
     import numpy as np
@@ -127,7 +130,7 @@ def child(module, case):
 
 def fit(module, case, env_extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("XHDFE_")}
-    env.update({"XHDFE_GPU_BACKEND": "cpu", "PYTHONDONTWRITEBYTECODE": "1"})
+    env.update({"XHDFE_GPU_BACKEND": "cpu", "PYTHONDONTWRITEBYTECODE": "1", **LATER})
     env.update(env_extra or {})
     done = subprocess.run([sys.executable, "-I", "-B", __file__, "--child", str(module), json.dumps(case)],
                           env=env, capture_output=True, text=True)

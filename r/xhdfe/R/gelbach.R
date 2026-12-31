@@ -321,6 +321,8 @@ xhdfe_gelbach <- function(y, x1, x2_groups = NULL, fes = NULL,
                           sample_info = FALSE,
                           fe_variance_ratio_min = 0.35,
                           weighted_cpu_route = FALSE) {
+  require_numeric(y, "y")
+  check_flags(list(fweights = fweights, gamma0 = gamma0, cov0 = cov0))
   y <- as.numeric(y)
   x1_is_numeric <- if (is.data.frame(x1)) {
     all(vapply(x1, function(z) is.numeric(z) && !is.factor(z), logical(1)))
@@ -510,10 +512,8 @@ xhdfe_gelbach <- function(y, x1, x2_groups = NULL, fes = NULL,
     sizes <- c(sizes, ncol(g))
     X2 <- if (is.null(X2)) g else cbind(X2, g)
   }
-  common_fe_list <- lapply(
-    common_fes, function(ids) .akm_id_codes(ids, "common fe")
-  )
-  added_fe_list <- lapply(fes, function(ids) .akm_id_codes(ids, "fe"))
+  common_fe_list <- lapply(common_fes, .akm_estimation_codes, label = "common fe")
+  added_fe_list <- lapply(fes, .akm_estimation_codes, label = "fe")
   fe_list <- c(common_fe_list, added_fe_list)
   if (!is.null(cluster) && !identical(vce, "cluster")) {
     stop("cluster ids supplied but vce != \"cluster\"", call. = FALSE)
@@ -524,14 +524,11 @@ xhdfe_gelbach <- function(y, x1, x2_groups = NULL, fes = NULL,
   if (!is.null(cluster) && length(cluster) != length(y)) {
     stop("cluster must have the same length as y", call. = FALSE)
   }
-  cl <- if (is.null(cluster)) NULL else .akm_id_codes(cluster, "cluster")
+  cl <- if (is.null(cluster)) NULL else .akm_estimation_codes(cluster, "cluster")
   if (!is.null(cl) && length(unique(cl)) < 2L) {
     stop("vce = \"cluster\" requires at least two clusters", call. = FALSE)
   }
-  if (!is.null(weights) && !is.numeric(weights)) {
-    stop("weights must be a numeric vector", call. = FALSE)
-  }
-  w <- if (is.null(weights)) NULL else as.numeric(weights)
+  w <- if (is.null(weights)) NULL else numeric_weights(weights)
   if (!is.null(w)) {
     if (length(w) != length(y) || any(!is.finite(w)) || any(w <= 0)) {
       stop("weights must be finite, strictly positive and have length n", call. = FALSE)

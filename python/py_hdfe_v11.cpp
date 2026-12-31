@@ -19,6 +19,7 @@
 #include "hdfe/akm_kss.hpp"
 #include "hdfe/ieee_bits.hpp"
 #include "hdfe/hdfe_regressor_v11.hpp"
+#include "../src/ssor_auto_scope.hpp"
 #if defined(XHDFE_SLOPE_AUTO_TEST_HOOKS)
 #include "../src/slope_auto.hpp"  // test builds only
 #endif
@@ -64,6 +65,17 @@ public:
 
     void set_weighted_cpu_route(bool request) noexcept {
         owner_.options_.weighted_cpu_route = request;
+    }
+
+    // Read the public requests before the core resolves the split option.
+    detail::AutomaticSsorRequest automatic_ssor_request() const noexcept {
+        const auto& options = owner_.options_;
+        return options.reduced_pcg == ReducedPcgRequest::Default &&
+               options.reduced_pcg_joint == ReducedPcgRequest::Default &&
+               options.reduced_pcg_split == ReducedPcgRequest::Default &&
+               options.reduced_pcg_runs == ReducedPcgRequest::Default
+                   ? detail::AutomaticSsorRequest::DefaultAlternatives
+                   : detail::AutomaticSsorRequest::Omitted;
     }
 
     void require_probability_inference() const {
@@ -458,6 +470,11 @@ void require_exact_object_ids(const py::array& original, const py::array& conver
     }
 }
 
+// In either byte order. dtype.itemsize() of the bundled pybind11 reads the layout of NumPy 1.
+bool is_uint64_dtype(const py::dtype& dtype) {
+    return dtype.kind() == 'u' && dtype.attr("itemsize").cast<int>() == 8;
+}
+
 Eigen::VectorXi parse_index_vector(const py::handle& obj,
                                   const char* label,
                                   ssize_t expected_n) {
@@ -492,7 +509,7 @@ Eigen::VectorXi parse_index_vector(const py::handle& obj,
         const double* data = arr.data();
         return parse_numeric_labels<double>(expected_n, label, [data](ssize_t i) { return data[i]; });
     }
-    if (dtype.is(py::dtype::of<std::uint64_t>())) {
+    if (is_uint64_dtype(dtype)) {
         auto arr = py::array_t<std::uint64_t, py::array::c_style | py::array::forcecast>(raw);
         const auto* data = arr.data();
         return parse_numeric_labels<std::uint64_t>(expected_n, label, [data](ssize_t i) { return data[i]; });
@@ -535,7 +552,7 @@ Eigen::VectorXi parse_index_matrix_column(const py::array& arr,
             return data[i * stride + col];
         });
     }
-    if (dtype.is(py::dtype::of<std::uint64_t>())) {
+    if (is_uint64_dtype(dtype)) {
         auto values = py::array_t<std::uint64_t, py::array::c_style | py::array::forcecast>(arr);
         const auto* data = values.data();
         const ssize_t stride = arr.shape(1);
@@ -604,6 +621,8 @@ HeterogeneousSlopeTerm parse_slope_term(const py::handle& obj,
         term.values = parse_double_vector(item["values"], "heterogeneous slope values", expected_n);
         term.include_intercept =
             item.contains("include_intercept") ? py::cast<bool>(item["include_intercept"]) : false;
+        term.shares_intercept =
+            item.contains("shares_intercept") ? py::cast<bool>(item["shares_intercept"]) : false;
         return term;
     }
 
@@ -1050,9 +1069,12 @@ Adds reghdfe-style defaults: singleton dropping + DoF adjustments for robust/clu
                      opts.reduced_pcg_joint = reduced_pcg_joint.cast<bool>() ? hdfe::ReducedPcgRequest::On
                                                                             : hdfe::ReducedPcgRequest::Off;
                  }
+#ifdef HDFE_USE_CUDA
+                 opts.reduced_pcg_joint_cuda_auto = opts.reduced_pcg_joint != hdfe::ReducedPcgRequest::Off;
+#endif
                  // 2.37.1: the device PCG controller of the CUDA tier (acts only in builds with the resident Ready
                  // study API) and the tiled normal equations of the OLS moments; None follows the environment
-                 // variables XHDFE_READY_RESIDENT_TEST and XHDFE_ORIGINAL_NORMAL_TILED (else off).
+                 // variables XHDFE_READY_RESIDENT_TEST and XHDFE_ORIGINAL_NORMAL_TILED (else on where eligible).
                  if (!reduced_pcg_device.is_none()) {
                      if (!py::isinstance<py::bool_>(reduced_pcg_device)) {
                          throw py::type_error("reduced_pcg_device must be None, True or False");
@@ -1176,10 +1198,11 @@ XHDFE_REDUCED_PCG_JOINT (0 off, 1 on), else on. True or False override it for th
 
 reduced_pcg_device: the device PCG controller of the CUDA reduced-system tier. It acts only in builds with the
 resident Ready study API (the private Stata plugin); the CMake Python modules ignore it. None (default) follows the
-environment variable XHDFE_READY_RESIDENT_TEST (device on), else off.
+environment variable XHDFE_READY_RESIDENT_TEST (device on, off), else on where the controller's scope holds.
 
-tiled_normal: tiled accumulation of the normal equations of the OLS moments. None (default) follows the
-environment variable XHDFE_ORIGINAL_NORMAL_TILED (1 on), else off.
+tiled_normal: tiled accumulation of the normal equations of the OLS moments, in the final check of a CUDA fit. None
+(default) follows the environment variable XHDFE_ORIGINAL_NORMAL_TILED (1 on, 0 off), else on. The results do not
+depend on it.
 
 slope_cg_accept: in the automatic refinement of a reghdfe-comparable CUDA fit with heterogeneous slopes, when the
 slow-mode stall rule stops a stage's block CG, the iterate it left is accepted if the stage's certificate (the checks
@@ -1352,6 +1375,9 @@ xhdfe/help/xhdfe.md.)pbdoc")
                 const std::vector<HeterogeneousSlopeTerm>* slopes_ptr =
                     slopes_vec ? &(*slopes_vec) : nullptr;
 
+                if (!individual_obj.is_none() && group_obj.is_none()) {
+                    throw std::runtime_error("individual requires group");
+                }
                 std::optional<Eigen::VectorXi> group_vec;
                 if (!group_obj.is_none()) {
                     py::array g_arr = py::array(group_obj);
@@ -1394,6 +1420,7 @@ xhdfe/help/xhdfe.md.)pbdoc")
                 } else {
                     const Eigen::MatrixXd* inst_ptr =
                         instruments_mat ? &(*instruments_mat) : nullptr;
+                    const hdfe::detail::ScopedAutomaticSsor automatic_ssor(attempt.automatic_ssor_request());
                     if ((X_arr.flags() & py::array::f_style) != 0) {
                         Eigen::Map<const Eigen::MatrixXd> X_map(
                             static_cast<const double*>(X_arr.data()), n, X_arr.shape(1));

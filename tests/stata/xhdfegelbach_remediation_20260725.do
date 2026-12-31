@@ -1,7 +1,14 @@
 clear all
 set more off
 set seed 20260725
-adopath ++ "/home/mangelo/Documents/GitHub/xhdfe/stata"
+local STATA_DIR : environment XHDFE_STATA_ADOPATH
+if ("`STATA_DIR'" == "") {
+    display as error "set XHDFE_STATA_ADOPATH to the stata folder of the package under test"
+    exit 198
+}
+adopath ++ "`STATA_DIR'"
+findfile xhdfegelbach.ado
+assert `"`r(fn)'"' == `"`STATA_DIR'/xhdfegelbach.ado"'
 
 * P0-1: weak base denominator is retained numerically but flagged.
 set obs 800

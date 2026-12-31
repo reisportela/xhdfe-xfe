@@ -27,6 +27,16 @@ constexpr double kExactTinyTailMaxDf = 1e6;
 constexpr double kLargeDfInverseTailFloor =
     std::numeric_limits<double>::epsilon() / 2.0;
 
+// The degrees of freedom from which the third-order Cornish-Fisher series serves ordinary tails. With an extended
+// WorkingReal (80-bit x87) the exact incomplete beta keeps the 5e-12 relative contract up to 1e5. Where WorkingReal is
+// binary64 (macOS arm64) it loses that contract from about 4e4, and the inverse then refused valid fits ("Student-t
+// inverse relative-tail postcondition failed": 496 of 30,000 values tried between 40,001 and 99,999 at the 95% level),
+// while the series is already within 1e-12 of the reference from 2e4 (tests/student_t_large_df_contract.cpp).
+template <typename Real>
+constexpr Real asymptotic_min_df() {
+    return std::numeric_limits<Real>::digits > std::numeric_limits<double>::digits ? Real(1e5) : Real(2e4);
+}
+
 template <typename Real>
 inline bool finite_value(Real value) {
     const Real maximum = std::numeric_limits<Real>::max();
@@ -437,11 +447,11 @@ inline Real two_sided_probability_real(Real t_abs, Real df) {
     }
     // Third-order Cornish-Fisher is fast and sufficiently accurate for
     // ordinary inference. In the audited large-parameter transition envelope
-    // [1e5, 1e6], tails below sqrt(DBL_EPSILON) use the exact beta form because
+    // [asymptotic_min_df(), 1e6], tails below sqrt(DBL_EPSILON) use the exact beta form because
     // absolute accuracy no longer controls relative error. Above 1e6 the
     // third-order remainder shrinks rapidly while the exact power series is
     // ill-conditioned, so retain the asymptotic path.
-    if (df >= Real(1e5)) {
+    if (df >= asymptotic_min_df<Real>()) {
         const auto coordinate = asymptotic_normal_coordinate(t_abs, df);
         if (!coordinate.certified) {
             const Real exact = exact_two_sided_probability_real(t_abs, df);
@@ -755,7 +765,7 @@ inline double positive_quantile_from_two_sided_target(Real target, Real df) {
         const Real value = Real(1) / tangent;
         return nearest_double_quantile(value, target, df);
     }
-    if (df >= Real(1e5) &&
+    if (df >= asymptotic_min_df<Real>() &&
         target >= static_cast<Real>(kExactTinyTailThreshold)) {
         const Real z = solve_normal_two_sided(target);
         const Real value = asymptotic_quantile_from_normal(z, df);

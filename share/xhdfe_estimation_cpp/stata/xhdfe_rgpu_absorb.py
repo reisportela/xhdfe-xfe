@@ -5,7 +5,7 @@ CuPy stream and reads those vectors in place. Its only downloads are scalar
 work sizes, completion decisions and the final absorption diagnostics.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import ctypes as ct
 import math
@@ -80,6 +80,7 @@ def _library():
         "make_diagonal": (_PTR, _INT, _INT, _INT, _PTR),
         "solve": (_PTR, _PTR, _INT, _INT, _PTR, _INT, _INT, _PTR, _DOUBLE, _INT, _PTR),
     }
+    signatures["solve_project"] = (*signatures["solve"], _INT)
     for name, parameters in signatures.items():
         function = getattr(library, "xhdfe_rgpu_" + name)
         function.argtypes = [*parameters, _PTR]
@@ -153,12 +154,7 @@ class _CacheEntry:
     geometry: Geometry
 
 
-@dataclass(frozen=True)
-class Prepared:
-    _data: cp.ndarray
-    geometry: Geometry
-    geometry_cache_hit: bool
-
+class _Sample:
     @property
     def keep(self):
         return self.geometry.keep
@@ -166,14 +162,6 @@ class Prepared:
     @property
     def rows(self):
         return self.geometry.rows
-
-    @property
-    def y(self):
-        return self._data[:, 0]
-
-    @property
-    def X(self):
-        return self._data[:, 1:]
 
     @property
     def fe_codes(self):
@@ -203,6 +191,31 @@ class Prepared:
 
 
 @dataclass(frozen=True)
+class Prepared(_Sample):
+    _data: cp.ndarray
+    geometry: Geometry
+    geometry_cache_hit: bool
+    complete: cp.ndarray | None = None
+
+    @property
+    def y(self):
+        return self._data[:, 0]
+
+    @property
+    def X(self):
+        return self._data[:, 1:]
+
+
+@dataclass(frozen=True)
+class _ModelView(_Sample):
+    """Inference inputs with an independently selected response."""
+    y: cp.ndarray
+    X: cp.ndarray
+    geometry: Geometry
+    geometry_cache_hit: bool = True
+
+
+@dataclass(frozen=True)
 class Absorbed:
     within_y: cp.ndarray
     within_X: cp.ndarray
@@ -210,6 +223,7 @@ class Absorbed:
     converged: bool
     certificate: dict
     method: str
+    block: cp.ndarray | None = None
 
 
 def _input(column, dtype, n, device):
@@ -341,7 +355,8 @@ def _make_geometry(keep, rows, fe_columns, cluster, keepsingletons):
 
 
 def prepare(y, x_columns, fe_columns, cluster=None, *, selection=None,
-            keepsingletons=False, geometry_cache=None, cache_key=None, weights=None):
+            keepsingletons=False, geometry_cache=None, cache_key=None, weights=None,
+            retain_complete=False, packed=None):
     """Build the complete-case sample and compact FE/cluster CSR on the GPU.
 
     The cache key binds a snapshot generation and the ordered model
@@ -370,6 +385,7 @@ def prepare(y, x_columns, fe_columns, cluster=None, *, selection=None,
         _input(selection, cp.bool_, n, device)
 
     keep = _complete_cases(required, selection, n)
+    original_cases = keep.copy() if retain_complete and not keepsingletons else None
     geometry = None
     cache_enabled = geometry_cache is not None and cache_key is not None
     if cache_enabled:
@@ -390,16 +406,57 @@ def prepare(y, x_columns, fe_columns, cluster=None, *, selection=None,
             selected = None if selection is None else selection.copy()
             captured = tuple(_gather(column, complete_rows) for column in keys)
         geometry = _make_geometry(keep, complete_rows, fe_columns, cluster, keepsingletons)
-    data = cp.empty((geometry.rows.size, len(data_columns)), dtype=cp.float64, order="F")
-    for j, column in enumerate(data_columns):
-        _call("gather", column, geometry.rows, data[:, j], data.shape[0])
+    if retain_complete and (keepsingletons or not geometry.n_singletons):
+        original_cases = geometry.keep
+    if (packed is not None and geometry.rows.size == n and packed.flags.f_contiguous
+            and packed.shape == (n, len(data_columns))
+            and all(_ptr(packed[:, j]) == _ptr(col) for j, col in enumerate(data_columns))):
+        data = packed
+    else:
+        data = cp.empty((geometry.rows.size, len(data_columns)), dtype=cp.float64, order="F")
+        for j, column in enumerate(data_columns):
+            _call("gather", column, geometry.rows, data[:, j], data.shape[0])
     cp.cuda.get_current_stream().synchronize()
     if cache_enabled and not hit:
         geometry_cache[_CACHE_SLOT] = _CacheEntry(signature, selected, complete, complete_rows, captured, geometry)
-    return Prepared(data, geometry, hit)
+    return Prepared(data, geometry, hit, original_cases)
 
 
-def absorb(prepared, *, tol=1e-8, maxiter=16000, mode="reghdfe-comparable"):
+def _slopes(data, positions):
+    """A contiguous run can be borrowed even when the response moves."""
+    if not positions:
+        return data[:, :0], True
+    first = positions[0]
+    if positions == tuple(range(first, first + len(positions))):
+        return data[:, first:first + len(positions)], True
+    selected = cp.empty((data.shape[0], len(positions)), dtype=cp.float64, order="F")
+    for j, index in enumerate(positions):
+        selected[:, j] = data[:, index]
+    return selected, False
+
+
+def select_projection(prepared, absorbed, positions, required, selection, cluster, cluster_effect):
+    """Apply a certified block only to exactly the same pre-peeling sample."""
+    n = prepared.complete.size
+    cases = _complete_cases(required, selection, n)
+    if not _same_selection(cases, prepared.complete, n):
+        return None
+
+    geometry = prepared.geometry
+    if cluster is not None:
+        group = (geometry.effects[cluster_effect] if cluster_effect is not None
+                 else _encode(cluster, geometry.rows))
+        geometry = replace(geometry, cluster=group)
+
+    y, *slopes = positions
+    raw, within = prepared._data, absorbed.block
+    x, borrowed = _slopes(raw, tuple(slopes))
+    xw, _ = _slopes(within, tuple(slopes))
+    selected = _ModelView(raw[:, y], x, geometry)
+    return selected, replace(absorbed, within_y=within[:, y], within_X=xw), borrowed
+
+
+def absorb(prepared, *, tol=1e-8, maxiter=16000, mode="reghdfe-comparable", project_mode=0):
     """Project the response and regressors, then certify the returned values."""
     if mode != "reghdfe-comparable":
         raise ValueError("rgpu absorption supports the reghdfe-comparable tolerance mode only")
@@ -412,8 +469,12 @@ def absorb(prepared, *, tol=1e-8, maxiter=16000, mode="reghdfe-comparable"):
     result = _Absorption()
     if effects:
         within = cp.empty_like(prepared._data)
-        _call("solve", prepared._data, within, *within.shape, _to_native(effects), len(effects),
-              geometry.eliminated, geometry.schur_diagonal, tol, maxiter, ct.byref(result))
+        args = (prepared._data, within, *within.shape, _to_native(effects), len(effects),
+                geometry.eliminated, geometry.schur_diagonal, tol, maxiter, ct.byref(result))
+        if project_mode:
+            _call("solve_project", *args, project_mode)
+        else:
+            _call("solve", *args)
         method = "rgpu-group-projection" if len(effects) == 1 else "rgpu-schur-pcg"
         if result.input_range_lost:
             raise AbsorptionError("rgpu FP64 scaling lost represented signal in an input column")
@@ -434,4 +495,4 @@ def absorb(prepared, *, tol=1e-8, maxiter=16000, mode="reghdfe-comparable"):
         "refinements": result.refinements,
         "precision_certified": True,
     }
-    return Absorbed(within[:, 0], within[:, 1:], result.iterations, True, certificate, method)
+    return Absorbed(within[:, 0], within[:, 1:], result.iterations, True, certificate, method, within)

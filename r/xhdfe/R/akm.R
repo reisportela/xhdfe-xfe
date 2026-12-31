@@ -22,6 +22,7 @@
   if (any(!is.finite(x))) {
     stop(sprintf("%s contains missing or non-finite ids", label), call. = FALSE)
   }
+  x <- id_values(x)
   # Numeric ids: keep the caller's integer codes when they fit int32; otherwise
   # (e.g. NISS/NIF person codes larger than 2^31, or non-integer labels) compact
   # to dense 1..N codes. The compiled core relabels ids to dense indices
@@ -29,7 +30,13 @@
   if (all(x == floor(x)) && max(abs(x)) <= .Machine$integer.max) {
     return(as.integer(x))
   }
-  as.integer(factor(x))
+  match(x, sort(unique(x)))
+}
+
+# Keep the raw encoding helper independent of the estimation domain.
+.akm_estimation_codes <- function(x, label) {
+  check_ids(x, label)
+  .akm_id_codes(x, label)
 }
 
 #' Largest leave-one-out connected set (KSS)
@@ -79,14 +86,14 @@ xhdfe_akm_leave_out_set <- function(worker, firm, fweights = NULL,
          call. = FALSE)
   }
   if (!is.null(fweights)) {
-    fweights <- as.numeric(fweights)
+    fweights <- numeric_weights(fweights)
     if (length(fweights) != length(worker)) {
       stop("fweights must have the same length as worker", call. = FALSE)
     }
   }
   .xhdfe_cpp_akm_leave_out_set_opts(
-    .akm_id_codes(worker, "worker"),
-    .akm_id_codes(firm, "firm"),
+    .akm_estimation_codes(worker, "worker"),
+    .akm_estimation_codes(firm, "firm"),
     fweights,
     as.integer(num_threads),
     isTRUE(gpu),
@@ -255,6 +262,16 @@ xhdfe_akm_kss <- function(y, worker, firm, X = NULL,
       num_threads != floor(num_threads)) {
     stop("num_threads must be one nonnegative integer", call. = FALSE)
   }
+  require_numeric(y, "y")
+  if (!is.null(X)) require_numeric(X, "X")
+  check_flags(list(prune = prune, compute_se = compute_se, eigen_diagnostics = eigen_diagnostics,
+                   se_sigma_lowess = se_sigma_lowess, gpu = gpu, verbose = verbose))
+  if (compute_se || eigen_diagnostics) {
+    se_nsim <- integer_arg(se_nsim, "se_nsim", minimum = 0L)
+  }
+  if (eigen_diagnostics) {
+    eig_trace_nsim <- integer_arg(eig_trace_nsim, "eig_trace_nsim", minimum = 0L)
+  }
   y <- as.numeric(y)
   if (length(worker) != length(y) || length(firm) != length(y)) {
     stop("y, worker and firm must have the same length", call. = FALSE)
@@ -295,14 +312,14 @@ xhdfe_akm_kss <- function(y, worker, firm, X = NULL,
                gpu = isTRUE(gpu),
                verbose = as.integer(isTRUE(verbose)))
   if (!is.null(fweights)) {
-    fweights <- as.numeric(fweights)
+    fweights <- numeric_weights(fweights)
     if (length(fweights) != length(y)) {
       stop("fweights must have the same length as y", call. = FALSE)
     }
   }
   out <- .xhdfe_cpp_akm_kss(y,
-                            .akm_id_codes(worker, "worker"),
-                            .akm_id_codes(firm, "firm"),
+                            .akm_estimation_codes(worker, "worker"),
+                            .akm_estimation_codes(firm, "firm"),
                             X, opts, fweights)
   if (!identical(out$sigma_centering, sigma_centering)) {
     stop("the loaded backend does not confirm sigma_centering; rebuild the matching package",

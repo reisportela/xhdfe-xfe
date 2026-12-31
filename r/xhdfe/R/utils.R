@@ -118,13 +118,105 @@ parse_fe_term <- function(term) {
   }
 }
 
+# Numeric ids are compared by value, including classed doubles whose
+# mtfrm() method can otherwise coalesce distinct values as text.
+id_values <- function(x) {
+  if (is.double(x) && is.object(x) && is.numeric(x) &&
+      !inherits(x, c("integer64", "Date", "POSIXt", "difftime"))) unclass(x) else x
+}
+
+# Interactions are evaluated before subset and complete-case selection.
+# Carry invalid component positions until the estimation rows are known.
+invalid_ids <- function(x) {
+  if (is.factor(x)) return(attr(x, "xhdfe_invalid_ids", exact = TRUE))
+  if (!is.numeric(x)) return(NULL)
+  x <- id_values(x)
+  bad <- x < 0
+  if (!inherits(x, "integer64")) bad <- bad | is.infinite(x)
+  bad[is.na(bad)] <- FALSE
+  if (any(bad)) bad else NULL
+}
+
+check_ids <- function(x, label) {
+  if (any(invalid_ids(x))) {
+    stop(label, ": numeric identifiers must be finite and nonnegative", call. = FALSE)
+  }
+}
+
+sample_ids <- function(x, rows, label) {
+  # Subsetting a factor can discard custom attributes.
+  bad <- attr(x, "xhdfe_invalid_ids", exact = TRUE)
+  if (length(bad) && any(bad[rows])) {
+    stop(label, ": invalid numeric identifier in an interaction", call. = FALSE)
+  }
+  to_ids(x[rows], label)
+}
+
+# Match doubles by value before formatting their level labels. As in factor(),
+# NA is missing but NaN has a level labelled "NaN".
+fe_interaction_levels <- function(x) {
+  x <- id_values(x)
+  if (is.double(x) && !is.object(x)) {
+    values <- sort(unique(x), na.last = TRUE)
+    labels <- as.character(values)
+    keep <- !is.na(labels)
+    return(list(codes = match(x, values[keep]), labels = labels[keep]))
+  }
+  x <- as.factor(x)[, drop = TRUE]
+  list(codes = as.integer(x), labels = levels(x))
+}
+
+# Match interaction(drop = TRUE, lex.order = TRUE), grouping observed pairs
+# by their codes. Neither rounded labels nor embedded dots define equality.
+fe_interaction <- function(left, right) {
+  left <- fe_interaction_levels(left)
+  right <- fe_interaction_levels(right)
+  a <- left$codes
+  b <- right$codes
+  if (length(a) != length(b)) {
+    n <- if (length(a) && length(b)) max(length(a), length(b)) else 0L
+    if (n && n %% min(length(a), length(b)) != 0L) {
+      warning("longer object length is not a multiple of shorter object length")
+    }
+    a <- rep_len(a, n)
+    b <- rep_len(b, n)
+  }
+  rows <- order(a, b, na.last = NA, method = "radix")
+  codes <- rep.int(NA_integer_, length(a))
+  labels <- character()
+  if (length(rows)) {
+    a <- a[rows]
+    b <- b[rows]
+    first <- c(TRUE, a[-1L] != a[-length(a)] | b[-1L] != b[-length(b)])
+    codes[rows] <- cumsum(first)
+    labels <- paste(left$labels[a[first]], right$labels[b[first]], sep = ".")
+  }
+  structure(codes, levels = make.unique(labels, sep = "#"), class = "factor")
+}
+
 # Evaluate an FE expression in `data`; `a^b` combines ids.
-eval_fe_expr <- function(expr, data, env) {
+eval_fe_expr <- function(expr, data, env, estimation = FALSE) {
   expr <- unwrap_fe_parentheses(expr)
   if (is.call(expr) && identical(expr[[1L]], as.name("^"))) {
-    left <- eval_fe_expr(expr[[2L]], data, env)
-    right <- eval_fe_expr(expr[[3L]], data, env)
-    return(interaction(left, right, drop = TRUE, lex.order = TRUE))
+    left <- eval_fe_expr(expr[[2L]], data, env, estimation)
+    right <- eval_fe_expr(expr[[3L]], data, env, estimation)
+    result <- fe_interaction(left, right)
+    if (estimation) {
+      n <- length(result)
+      # factor() can give NaN a level. The sample filter needs an NA instead.
+      if (anyNA(left) || anyNA(right)) {
+        result[rep_len(is.na(left), n) | rep_len(is.na(right), n)] <- NA
+      }
+      a <- invalid_ids(left)
+      b <- invalid_ids(right)
+      if (length(a) || length(b)) {
+        bad <- rep.int(FALSE, n)
+        if (length(a)) bad <- bad | rep_len(a, n)
+        if (length(b)) bad <- bad | rep_len(b, n)
+        attr(result, "xhdfe_invalid_ids") <- bad
+      }
+    }
+    return(result)
   }
   eval(expr, data, env)
 }
@@ -165,13 +257,15 @@ to_ids <- function(x, label = "id") {
                  label),
          "not drop NAs -- use xhdfe() or filter beforehand", call. = FALSE)
   }
+  check_ids(x, label)
   if (is.factor(x)) {
     return(as.integer(x))
   }
   if (is.integer(x)) {
-    return(x)
+    return(if (identical(class(x), "AsIs")) unclass(x) else x)
   }
   if (is.numeric(x)) {
+    x <- id_values(x)
     r <- range(x, na.rm = TRUE)
     if (all(x == trunc(x), na.rm = TRUE) &&
         r[1L] >= -.Machine$integer.max && r[2L] <= .Machine$integer.max) {
@@ -195,7 +289,7 @@ normalize_cluster_spec <- function(cluster, data, env) {
     if (!is.null(cenv)) env <- cenv
     expr <- cluster[[length(cluster)]]
     terms <- split_plus_terms(expr)
-    out <- lapply(terms, function(tm) eval_fe_expr(tm, data, env))
+    out <- lapply(terms, function(tm) eval_fe_expr(tm, data, env, estimation = TRUE))
     names(out) <- vapply(terms, deparse1, "")
     return(out)
   }
@@ -286,4 +380,47 @@ sym_ginv <- function(V) {
   inv <- ev$vectors[, keep, drop = FALSE] %*%
     (t(ev$vectors[, keep, drop = FALSE]) / ev$values[keep])
   list(inv = inv, rank = sum(keep))
+}
+
+# TRUE and FALSE are 1 and 0. The codes of a factor are not its values.
+require_numeric <- function(value, label) {
+  valid <- function(x) is.numeric(x) || is.logical(x)
+  ok <- if (is.data.frame(value)) all(vapply(value, valid, logical(1))) else valid(value)
+  if (!ok) stop(label, " must be numeric", call. = FALSE)
+}
+
+numeric_weights <- function(x) {
+  if (!is.numeric(x) || is.factor(x)) {
+    stop("weights must be a numeric vector", call. = FALSE)
+  }
+  converted <- as.numeric(x)
+  if (inherits(x, "integer64")) {
+    present <- !is.na(x)
+    if (any(as.character(x[present]) != sprintf("%.0f", converted[present]))) {
+      stop("integer64 weights must be exactly representable in double precision", call. = FALSE)
+    }
+  }
+  converted
+}
+
+check_flags <- function(flags) {
+  for (name in names(flags)) {
+    x <- flags[[name]]
+    if (is.null(x) && name == "keep_singletons") next
+    if (!is.logical(x) || !is.null(dim(x)) || length(x) != 1L || is.na(x)) {
+      stop(name, " must be TRUE or FALSE", call. = FALSE)
+    }
+  }
+}
+
+integer_arg <- function(x, name, minimum = 1L, maximum = .Machine$integer.max,
+                        vector = FALSE) {
+  if (inherits(x, "integer64")) x <- as.numeric(x)
+  if (is.numeric(x) && is.object(x)) x <- unclass(x)
+  if (!is.numeric(x) || !length(x) || (!vector && length(x) != 1L) ||
+      !is.null(dim(x)) || any(!is.finite(x)) ||
+      any(x < minimum | x > maximum | x != floor(x))) {
+    stop(name, " must contain integers from ", minimum, " to ", maximum, call. = FALSE)
+  }
+  as.integer(x)
 }

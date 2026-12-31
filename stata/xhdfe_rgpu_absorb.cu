@@ -473,6 +473,15 @@ __global__ void certificate(const Scale* scales, const Totals* totals, const dou
     *result = summary;
 }
 
+// Used only when the caller requests a word-for-word comparison.
+__global__ void check_action(const double* x, const double* y, int m, int* different) {
+    const std::size_t offset = std::size_t(blockIdx.y) * m;
+    RGPU_GRID_LOOP(i, m) {
+        if (__double_as_longlong(x[offset+i]) != __double_as_longlong(y[offset+i]))
+            atomicExch(different, 1);
+    }
+}
+
 struct Solver {
     const RgpuGroups* effects;
     int count;
@@ -499,6 +508,8 @@ struct Solver {
     int* active;
     RgpuAbsorption* device_report;
     cudaStream_t stream;
+    int project_mode;
+    double* reference;
 
     cudaError_t known_scale(const double* raw) const {
         RGPU_TRY(reduce(n, q, RawMaximum{raw, n}, reductions, partial, stream, Maximum{}));
@@ -560,7 +571,25 @@ struct Solver {
         while (moving && iterations < maxiter) {
             ++iterations;
             RGPU_TRY(potential(search));
-            RGPU_TRY(transpose(work, action, true));
+            if (project_mode && count == 3) {
+                if (reference) RGPU_TRY(transpose(work, reference, true));
+                // potential() will regenerate work before the next step or verification.
+                // Subtract in the same precision, once per row instead of once per gather.
+                project_rows<<<dim3(blocks(n), q), threads, 0, stream>>>(work, n, effects[eliminated], means);
+                RGPU_TRY(cudaGetLastError());
+                RGPU_TRY(transpose(work, action, false));
+                if (reference) {
+                    // The loop has already read 'active'; update_state resets it below.
+                    RGPU_TRY(cudaMemsetAsync(active, 0, sizeof(int), stream));
+                    check_action<<<grid, threads, 0, stream>>>(action, reference, m, active);
+                    RGPU_TRY(cudaGetLastError());
+                    int different = 0;
+                    RGPU_TRY(read_scalar(active, &different, stream));
+                    if (different) return cudaErrorInvalidValue;
+                }
+            } else {
+                RGPU_TRY(transpose(work, action, true));
+            }
             RGPU_TRY(reduce(m, q, Dot{search, action, m}, reductions, partial, stream));
             pcg_step<<<1, q, 0, stream>>>(states, partial);
             RGPU_TRY(cudaGetLastError());
@@ -648,10 +677,10 @@ extern "C" int xhdfe_rgpu_make_diagonal(const RgpuGroups* effects, int count, in
     return cudaSuccess;
 }
 
-extern "C" int xhdfe_rgpu_solve(const double* original, double* within, int n, int cols,
+static int solve_columns(const double* original, double* within, int n, int cols,
                                const RgpuGroups* effects, int count, int eliminated,
                                const double* diagonal, double tol, int maxiter, RgpuAbsorption* result,
-                               cudaStream_t stream) {
+                               int project_mode, cudaStream_t stream) {
     try {
         *result = {};
         result->certified = 1;
@@ -679,6 +708,8 @@ extern "C" int xhdfe_rgpu_solve(const double* original, double* within, int n, i
         RGPU_TRY(work.allocate(std::size_t(n) * cap));
         RGPU_TRY(means.allocate(std::size_t(a.levels) * cap));
         if (tile_count) RGPU_TRY(tiles.allocate(std::size_t(tile_count) * cap));
+        Buffer<double> reference(stream);
+        if (project_mode == 2 && count == 3 && m) RGPU_TRY(reference.allocate(std::size_t(m) * cap));
         RGPU_TRY(scales.allocate(cap));
         RGPU_TRY(reductions.allocate(max_parts * cap));
         RGPU_TRY(effect_totals.allocate(cap));
@@ -705,7 +736,7 @@ extern "C" int xhdfe_rgpu_solve(const double* original, double* within, int n, i
             const Solver solver{effects, count, eliminated, n, m, q, diagonal, device_retained.data,
                 work.data, means.data, tiles.data, solution.data, search.data, residual.data, action.data,
                 scales.data, states.data, reductions.data, effect_totals.data, all_totals.data,
-                partial.data, within_squares.data, active.data, report.data, stream};
+                partial.data, within_squares.data, active.data, report.data, stream, project_mode, reference.data};
             const auto start = std::size_t(col) * n;
             RGPU_TRY(solver.initialise(original + start, within + start));
             int iterations = 0;
@@ -737,4 +768,19 @@ extern "C" int xhdfe_rgpu_solve(const double* original, double* within, int n, i
     } catch (const std::bad_alloc&) {
         return cudaErrorMemoryAllocation;
     }
+}
+
+extern "C" int xhdfe_rgpu_solve(const double* original, double* within, int n, int cols,
+                               const RgpuGroups* effects, int count, int eliminated,
+                               const double* diagonal, double tol, int maxiter, RgpuAbsorption* result,
+                               cudaStream_t stream) {
+    return solve_columns(original, within, n, cols, effects, count, eliminated, diagonal, tol, maxiter, result, 0, stream);
+}
+
+extern "C" int xhdfe_rgpu_solve_project(const double* original, double* within, int n, int cols,
+                                       const RgpuGroups* effects, int count, int eliminated,
+                                       const double* diagonal, double tol, int maxiter, RgpuAbsorption* result,
+                                       int project_mode, cudaStream_t stream) {
+    if (count != 3 || (project_mode != 1 && project_mode != 2)) return cudaErrorInvalidValue;
+    return solve_columns(original, within, n, cols, effects, count, eliminated, diagonal, tol, maxiter, result, project_mode, stream);
 }

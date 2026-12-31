@@ -128,8 +128,19 @@ foreach mode in xhdfe-fast reghdfe-comparable {
     drop saved held_saved iv_sample
     display "ABSORB_INTERACTION_IV_PASS `backend' `mode'"
 }
-* This change does not reinterpret unsupported continuous-factor products.
-capture noisily xhdfe y x1 x2, absorb(a#b#c.x1) numthreads(1)
+* A continuous factor after an interaction is one slope for each of its cells, as in
+* reghdfe (since 24 December 2026; absorb_terms_contract.do has the other terms).
+quietly reghdfe y x2, absorb(a#b#c.x1) vce(robust) tolerance(1e-12)
+scalar slope_b = _b[x2]
+scalar slope_se = _se[x2]
+scalar slope_n = e(N)
+scalar slope_df_a = e(df_a)
+quietly xhdfe y x2, absorb(a#b#c.x1) vce(robust) numthreads(1) tolerance(1e-12)
+assert abs(_b[x2]-slope_b) < 1e-9*max(1,abs(slope_b)) & abs(_se[x2]/slope_se-1) < 1e-7
+assert e(N) == slope_n & e(df_a) == slope_df_a
+* The levels of one term with the slopes of another in a single term are refused.
+ereturn clear
+capture noisily xhdfe y x1 x2, absorb(a##b#c.x1) numthreads(1)
 assert _rc == 198
 assert "`e(cmd)'" == ""
 display "ABSORB_INTERACTION_CONTRACT_PASS `backend'"

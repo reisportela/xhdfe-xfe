@@ -20,6 +20,11 @@ OlsResult run_ols_cluster_with_response_origin(const Eigen::VectorXd& y,
     double n_effective, bool num_threads_explicit, ParallelWorkObserver* observer,
     ClusterPasses* passes);
 
+OlsResult run_ols_dkraay_wide(const Eigen::VectorXd& y,
+    const Eigen::Ref<const Eigen::MatrixXd>& X, const Eigen::VectorXd* weights,
+    const Eigen::VectorXi& time, double tss, double within_tss, double n_effective,
+    ParallelWorkObserver* observer, DkraayInfluences& influences);
+
 OlsResult precise_classical_reference(const Eigen::VectorXd& y,
     const Eigen::Ref<const Eigen::MatrixXd>& X,const Eigen::VectorXd* weights,
     bool frequency,ParallelWorkObserver* observer);

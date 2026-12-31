@@ -24,7 +24,7 @@ leg() {
   local vars=()
   while [ "$1" != "--" ]; do vars+=("$1"); shift; done
   shift
-  "${clean[@]}" "${vars[@]}" "$STATA" -q -b do reduced_pcg_session_switch.do "$@" 2> "trace_${name}.txt"
+  "${clean[@]}" ${vars[@]+"${vars[@]}"} "$STATA" -q -b do reduced_pcg_session_switch.do "$@" 2> "trace_${name}.txt"
   mv reduced_pcg_session_switch.log "log_${name}.log"
   if grep -q "^SWITCH_PASS" "log_${name}.log"; then
     echo "PASS $name"
@@ -61,15 +61,15 @@ n=$(grep -c "event=final status=accepted" trace_envoff.txt || true)
 m=$(finals trace_envoff.txt)
 if [ "$n" -ne 2 ] || [ "$m" -ne 2 ]; then echo "FAIL envoff trace: $n accepted of $m final lines"; status=1; fi
 # first0: with the global at 0, the first fit and its auxiliary fits print nothing (the
-# auxiliary fits keep the recorded reducedpcg(off)); the second IV fit (reducedpcg(on),
-# ineligible by iv) prints its own line, and its two auxiliary fits (ffirst) enter the tier:
-# package T (16dec2026), the rule of 2.42.0 (5f3d632db; xhdfe.sthlp: "Auxiliary first-stage
-# fits keep the relevant recorded choices"), where they followed the global before. estat
-# firststage reuses the stored e(first): no fit, no line.
+# auxiliary fits keep the recorded reducedpcg(off)); the second IV fit (reducedpcg(on))
+# enters the tier (since 23dec2026: tests/comparable_full_scope_contract.py), and so do its
+# two auxiliary fits (ffirst): package T (16dec2026), the rule of 2.42.0 (5f3d632db;
+# xhdfe.sthlp: "Auxiliary first-stage fits keep the relevant recorded choices"), where they
+# followed the global before. estat firststage reuses the stored e(first): no fit, no line.
 n=$(grep -c "event=final status=ineligible reason=iv" trace_first0.txt || true)
 a=$(grep -c "event=final status=accepted" trace_first0.txt || true)
 m=$(finals trace_first0.txt)
-if [ "$n" -ne 1 ] || [ "$a" -ne 2 ] || [ "$m" -ne 3 ]; then
+if [ "$n" -ne 0 ] || [ "$a" -ne 3 ] || [ "$m" -ne 3 ]; then
   echo "FAIL first0 trace: $n iv and $a accepted lines of $m final lines"; status=1
 fi
 # firstdefault: the auxiliary fits enter the tier (positive control).

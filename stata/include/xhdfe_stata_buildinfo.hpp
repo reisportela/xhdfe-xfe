@@ -4,6 +4,11 @@
 
 namespace xhdfe_stata {
 
+// The revision the ados ask for before a call. Raise it here and in the five ados (tests/test_pre_release_text_contract.py
+// compares them) whenever a correction in the plugin changes what a fit returns. A plugin of an earlier revision left in
+// the folder, or still loaded in the session, is then refused instead of answering under the new ado's version.
+inline constexpr const char* kPluginRevision = "20261231";
+
 // These are caller locals (the SPI uses a leading underscore to select a
 // local). Only the explicit buildinfo task writes them.
 inline ST_retcode save_buildinfo(const char* role) {
@@ -62,6 +67,7 @@ inline ST_retcode save_buildinfo(const char* role) {
         {"_xhdfe_buildinfo_openmp", openmp},
         {"_xhdfe_buildinfo_compiler", compiler},
         {"_xhdfe_buildinfo_version", version},
+        {"_xhdfe_buildinfo_revision", kPluginRevision},
     };
     for (const auto& field : fields) {
         const ST_retcode rc = SF_macro_save(

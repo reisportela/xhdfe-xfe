@@ -6,8 +6,8 @@
 # mixed leg the ado's profile lines appear in the stages with compatibility(environment) and in no other; the stale
 # leg runs this package's xfepout.ado with the xfepout.plugin of the older package and must be refused (r(498)).
 # The cache key (package H, A1, 16 December 2026): across versions, the older package writes an entry and this one, by
-# default, reads it with abscachemode(auto) in another session, and the reverse: the writer's bits (cf) and the entry
-# not rewritten (SHA-256 and mtime); then tests/stata/part1/xfepout-cache.do in a session without XHDFE_* variables,
+# default, reads it with abscachemode(auto) in another session, and the reverse, with the method named (since 2.44.0 an
+# automatic call has a key of its own): the writer's bits (cf) and the entry not rewritten (SHA-256 and mtime); then tests/stata/part1/xfepout-cache.do in a session without XHDFE_* variables,
 # where its compatibility leg runs (XFEPOUT_CACHE_COMPATIBILITY_PASS).
 # negative-control: the first argument is the older package too: the mixed and the stale legs must then fail.
 # usage: xfepout_environment_contract.sh <package stata dir> <older package stata dir> <new scratch dir>
@@ -79,7 +79,7 @@ for stage in 2 3 5; do
   grep -q "^PROFILE stage=$stage lines=0$" "$OUT/profile.txt" && fail "stage $stage (environment): no profile line"
 done
 grep -h '^XEC_ROUTE' "$OUT/log_mixed.txt"
-grep -q 'does not support compatibility()' "$OUT/log_stale.txt" || fail "stale: no reason for the refusal"
+grep -Eq 'does not support compatibility\(\)|are not of the same revision' "$OUT/log_stale.txt" || fail "stale: no reason for the refusal"
 # The cache key (package H, A1). leg2 <folder> <package> <do-file leg> <fourth argument>: no variable of its own.
 leg2() {
   local name=$1 pkg=$2 which=$3 extra=$4 dir="$OUT/$1" log

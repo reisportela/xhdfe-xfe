@@ -30,7 +30,9 @@ while (strlen(`"`adopath'"') > 1 & substr(`"`adopath'"', -1, 1) == "/") {
 }
 macro drop XHDFE_REDUCED_PCG
 local leg_settings : environment SF_SETTINGS
-global XHDFE_OPTSETTINGS `"`leg_settings'"'
+* The settings that turn off the changes after 2.43.0, in a package that has them (24dec2026: later_switches.sh).
+local later_settings : environment XH_LATER_SETTINGS
+global XHDFE_OPTSETTINGS `"`leg_settings' `later_settings'"'
 display as text `"shared_fe_coding_contract settings: $XHDFE_OPTSETTINGS"'
 
 * One effect: its levels u = 0..levels-1 on equal shares of the rows, in a fresh
@@ -198,6 +200,7 @@ else if ("`mode'" == "compare") {
         quietly drop if substr(name, 1, 4) == "opt_" & kind != "scalar"
     }
     merge 1:1 tag kind name i j using `b'
+    run ../later_additions.do
     list tag kind name i j if _merge != 3, noobs abbreviate(24)
     assert _merge == 3
     generate byte same = (value == value_b | (missing(value) & missing(value_b))) & text == text_b
