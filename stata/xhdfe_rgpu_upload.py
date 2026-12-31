@@ -1,6 +1,6 @@
 """Private, transactional Stata frame snapshots for xhdfeupload."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import perf_counter
 
 import numpy as np
@@ -24,6 +24,7 @@ class _Upload:
 
 
 _session = None
+_candidate = None
 # Keep the buffers and pool alive until the transfer stream confirms completion.
 _pending_transfer = None
 
@@ -40,7 +41,21 @@ def origin():
 
 def clear():
     """Drop the owned arrays, pool and geometry cache."""
+    discard()
     _publish(None)
+
+
+def discard():
+    global _candidate
+    _candidate = None
+
+
+def publish():
+    """Commit only after the Stata command has delivered the report and r()."""
+    if _candidate is None:
+        raise ModelError(498, "No certified CUDA preparation is available for publication.")
+    _publish(_candidate)
+    discard()
 
 
 def _publish(upload):
@@ -113,6 +128,53 @@ def _unavailable(reason, message):
     return None
 
 
+def _prepare(cp, upload, names):
+    global _pending_transfer
+    from xhdfe_rgpu_bridge import PreparedProjection, projection_signature
+
+    absorption = _sibling("xhdfe_rgpu_absorb")
+    snapshot = upload.snapshot
+    values, pool = snapshot.values, snapshot.pool
+    fes = tuple(Macro.getLocal("absorb").split())
+    tolerance = float(Macro.getLocal("tolerance"))
+    maxiter = int(Macro.getLocal("maxiter"))
+    mode = int(len(fes) == 3 and Macro.getLocal("rt_rgpu_project_once") == "on")
+    indices = tuple(snapshot.names.index(name) for name in names)
+    first = indices[0]
+    packed = values[first:first + len(indices)].T if indices == tuple(range(first, first + len(indices))) else None
+    columns = tuple(values[j] for j in indices)
+    effects = tuple(values[snapshot.names.index(name)] for name in fes)
+    types = tuple(Data.getVarType(Data.getVarIndex(name)) for name in snapshot.names)
+    start = perf_counter()
+    with values.device, cp.cuda.using_allocator(pool.malloc):
+        stream = cp.cuda.get_current_stream()
+        _pending_transfer = (stream, upload, pool)
+        try:
+            prepared = absorption.prepare(
+                columns[0], columns[1:], effects, keepsingletons=bool(Macro.getLocal("keepsingletons")),
+                retain_complete=True, packed=packed)
+            if prepared.n_obs < 2:
+                raise ModelError(2001, "Insufficient observations for a resident CUDA projection.")
+            solve_start = perf_counter()
+            absorbed = absorption.absorb(prepared, tol=tolerance, maxiter=maxiter, project_mode=mode)
+            if not (absorbed.converged and absorbed.certificate["precision_certified"]):
+                raise ModelError(430, "Resident CUDA preparation failed its precision check.")
+        except absorption.EmptySampleError as exc:
+            raise ModelError(2000, str(exc)) from exc
+        except absorption.ConvergenceError as exc:
+            raise ModelError(430, str(exc)) from exc
+        finally:
+            stream.synchronize()
+            _pending_transfer = None
+        pool.free_all_blocks()
+    stop = perf_counter()
+    signature = projection_signature(values, fes, mode, tolerance, maxiter)
+    copy_bytes = 0 if prepared._data is packed else prepared._data.nbytes
+    anchor = PreparedProjection(names, types, signature, prepared, absorbed, copy_bytes,
+                                stop - start, stop - solve_start)
+    return replace(upload, snapshot=replace(snapshot, projection=anchor))
+
+
 def _readiness():
     try:
         import cupy as cp
@@ -145,6 +207,28 @@ def _readiness():
 
 def _return_ready(upload):
     snapshot = upload.snapshot
+    anchor = getattr(snapshot, "projection", None)
+    if anchor is not None:
+        prepared, absorbed = anchor.prepared, anchor.absorbed
+        for key, value in {
+            "prepared": 1,
+            "projection_cols": len(anchor.names),
+            "projection_bytes": anchor.nbytes,
+            "project_copy_bytes": anchor.copy_bytes,
+            "project_N": prepared.n_obs,
+            "project_N_full": prepared.n_obs + prepared.n_singletons,
+            "project_singletons": prepared.n_singletons,
+            "project_iterations": absorbed.iterations,
+            "project_certified": int(absorbed.certificate["precision_certified"]),
+            "project_rel": absorbed.certificate["abs_residual_rel"],
+            "project_seconds": anchor.seconds,
+            "project_absorb_s": anchor.absorb_seconds,
+            "project_once_used": int(anchor.signature[-1] == 1 and absorbed.iterations > 0),
+            "project_method": absorbed.method,
+            "project_names": " ".join(anchor.names),
+            "project_absorb": " ".join(anchor.signature[3]),
+        }.items():
+            Macro.setLocal("upload_" + key, str(value))
     for key, value in {
         "N": snapshot.host.shape[1],
         "columns": len(snapshot.names),
@@ -167,6 +251,7 @@ def _return_ready(upload):
 
 def manage():
     """Entry point for the r-class Stata command."""
+    global _candidate
     names = tuple(Macro.getLocal("varlist").split())
     if not names:
         if Macro.getLocal("clear"):
@@ -189,8 +274,14 @@ def manage():
     cp, device_name = runtime
     try:
         upload = _capture(cp, names, device_name, Macro.getLocal("upload_program"), n)
+        project = tuple(Macro.getLocal("project").split())
+        if project:
+            upload = _prepare(cp, upload, project)
         _return_ready(upload)
-        _publish(upload)
+        if project:
+            _candidate = upload
+        else:
+            _publish(upload)
     except (BreakError, KeyboardInterrupt):
         Macro.setLocal("upload_rc", "1")
     except MemoryError as exc:

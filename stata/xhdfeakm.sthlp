@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.10.0  17dec2026}{...}
+{* *! version 1.10.3  31dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xhdfeconnected" "help xhdfeconnected"}{...}
 {vieweralsosee "xhdfegelbach" "help xhdfegelbach"}{...}
@@ -31,7 +31,7 @@
 {syntab:Leverages (Pii, Bii)}
 {synopt :{opt lev:erages(method)}}{cmd:auto} (default), {cmd:exact}, or {cmd:jla}{p_end}
 {synopt :{opt draws(#)}}JLA random projections (default 200){p_end}
-{synopt :{opt seed(#)}}seed for the JLA draws (default 20260705){p_end}
+{synopt :{opt seed(#)}}integer seed for the JLA draws (default 20260705){p_end}
 {synopt :{opt exactmax:rows(#)}}row cap for {cmd:auto} to pick the exact path (default 10000){p_end}
 
 {syntab:Inference}
@@ -56,7 +56,9 @@
 {synoptline}
 {p2colreset}{...}
 {p 4 6 2}{cmd:fweight}s are allowed for the match-level point decomposition.
-Each frequency represents literal replication. For {opt se}, {opt ci} or
+Each frequency represents literal replication. The weight expression is
+evaluated once on the rows selected by {it:if} and {it:in}, before further
+sample restrictions. For {opt se}, {opt ci} or
 {opt leaveoutlevel(obs)}, expand the data first. {cmd:r(n_obs_input)},
 {cmd:r(n_obs_connected)} and {cmd:r(n_obs)} are the sums of the weights
 over their respective samples.{p_end}
@@ -123,9 +125,9 @@ familiar reghdfe workflow, and use pytwoway for the structural models outside
 {dlgtab:Model}
 
 {phang}{opth worker(varname)} and {opth firm(varname)} are the two
-high-dimensional numeric identifiers. Both are {bf:required}. Codes outside
-the signed 32-bit range, and non-integer numeric labels, are compacted
-internally without changing the worker-firm graph or results.
+high-dimensional numeric identifiers. Both are {bf:required}. Negative codes,
+codes above 2147483647 and non-integer labels are grouped by their exact stored
+values. Distinct labels remain distinct even when very close to an integer.
 
 {phang}{opth controls(varlist)} lists covariates that are partialled out at the
 person-year level with the xhdfe absorber (Frisch-Waugh-Lovell) before the
@@ -133,7 +135,12 @@ two-way machinery runs; their coefficients are returned in {cmd:r(b)}.
 Factor-variable notation is allowed, so {cmd:controls(i.year)} works directly
 (base level omitted, as with manual dummies) instead of expanding the dummies by
 hand; {cmd:i.}, {cmd:c.}, interactions and a chosen base ({cmd:ib#.}) are all
-supported.
+supported. The columns of {cmd:r(b)} are those that Stata lists for {cmd:controls()} on the
+rows used by the decomposition. A level found only in other rows, for whatever reason they
+were left out, has no column, unless it is the base and was asked for by number
+({cmd:ib1.}). The coefficients keep the normalisation that the effects and the variance
+components used: when the base has no rows, one of the levels used is marked as omitted, and
+{helpb reghdfe} on the rows used can take another one. The differences between levels agree.
 
 {pstd}If a control is collinear with the absorbed effects or another control,
 its coefficient is set to zero under the reduced-model convention and
@@ -168,7 +175,9 @@ approximation above it. {cmd:exact} and {cmd:jla} force either path.
 
 {phang}{opt draws(#)} sets the number of JLA random projections (default 200,
 the LeaveOutTwoWay default). {opt seed(#)} makes the random streams
-deterministic. Thread/backend reductions preserve the estimator and FP64
+deterministic. The seed must be an integer from zero up to, but excluding,
+2^64 in double precision. An invalid seed gives error r(198).
+Thread/backend reductions preserve the estimator and FP64
 tolerance but can differ at the last-ulp level.
 
 {phang}{opt exactmaxrows(#)} sets the inclusive cap for the exact path
@@ -180,7 +189,7 @@ With frequency weights it counts their sum.
 {phang}{opt se} under the default centring computes component standard errors by KSS leave-out inference
 (person-year block leave-out with a binned nonparametric sigma-tilde fit and a
 simulated quadratic term). {opt sensim(#)} sets the number of simulation draws
-for the quadratic part (default 1000).
+for the quadratic part (default 1000, minimum 2).
 
 {phang}{opt ci} under the default centring adds weak-identification diagnostics and the Andrews-Mikusheva
 q=1 confidence intervals for each component (the LeaveOutTwoWay
@@ -188,8 +197,10 @@ q=1 confidence intervals for each component (the LeaveOutTwoWay
 sum of squared eigenvalues, the weak-Lindeberg condition, gamma-squared, the
 F statistic, the curvature-adjusted point estimate {it:theta_1}, the AM
 confidence bounds and the curvature. Implies {opt se}. {opt eigtracensim(#)}
-sets the Hutchinson draws for tr(Atilde^2) (default 100, the oracle
-default).
+sets the Hutchinson draws for tr(Atilde^2) (default 100, minimum 1).
+With the default centring, a count below the minimum gives error r(198)
+when the corresponding simulation is requested. Worker projection under
+{cmd:sigmacentering(personyear)} uses neither count.
 
 {pstd}{bf:Default convention (public issue #18).} Under {cmd:leaveoutlevel(match)},
 KSS-corrected variance components depend on outcome shifts when matches have unequal length: adding a
@@ -323,7 +334,11 @@ diagnostics. Output only: results are identical with or without it.
 {it:stub}{cmd:_psi} (observation-level worker and firm effects on the leave-out
 sample; {it:psi} normalized to a zero person-year mean) and
 {it:stub}{cmd:_keep} (1 for rows in the leave-out sample). {opt replace}
-overwrites existing such variables.
+replaces variables with those exact names together, once all three outputs
+are ready. Without {opt replace}, an existing variable with any of those
+names gives error r(110). An output used as an input, including in
+{opt controls()}, {it:if} or the weight expression, or as the time or panel
+variable, gives error r(198) with {opt replace}.
 
 
 {title:Stored results}

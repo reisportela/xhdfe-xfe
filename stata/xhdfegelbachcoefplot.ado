@@ -1,4 +1,4 @@
-*! version 1.0.0  17dec2026
+*! version 1.0.1  31dec2026
 *! Identity-preserving waterfall plot for the most recent Gelbach result.
 
 program define xhdfegelbachcoefplot
@@ -10,6 +10,16 @@ program define xhdfegelbachcoefplot
         di as err "xhdfegelbachcoefplot must immediately follow xhdfegelbach or xhdfegelbachbootstrap"
         exit 301
     }
+    capture confirm matrix r(bootstrap_delta_ci)
+    local has_bootstrap = (_rc == 0)
+    if (!`has_bootstrap' & r(converged) != 1) {
+        di as err "xhdfegelbachcoefplot requires a converged Gelbach decomposition"
+        exit 430
+    }
+    if (`has_bootstrap' & (missing(r(reps_valid)) | r(reps_valid) < 2)) {
+        di as err "xhdfegelbachcoefplot requires valid Gelbach bootstrap results"
+        exit 301
+    }
     matrix `D' = r(delta)
     matrix `TOT' = r(total)
     matrix `BBASE' = r(b_base)
@@ -17,17 +27,24 @@ program define xhdfegelbachcoefplot
     local groups "`r(groups)'"
     local x1_names "`r(x1_names)'"
     local focal_names "`r(focal_names)'"
+    local G : word count `groups'
+    local p : word count `x1_names'
+    if (colsof(`D') != `G' | rowsof(`D') != `p' + 1 | ///
+        rowsof(`TOT') != `p' + 1 | colsof(`TOT') != 2 | ///
+        rowsof(`BBASE') != 1 | colsof(`BBASE') != `p' | ///
+        rowsof(`BFULL') != 1 | colsof(`BFULL') != `p') {
+        di as err "xhdfegelbachcoefplot requires consistent Gelbach result matrices"
+        exit 301
+    }
 
     syntax [, FOCAL(string) KEEP(string asis) DROP(string asis) EXACT ///
         LABELS(string) NOANNOTATE NOOTHER ///
-        TITLE(string asis) NOTES(string asis) NAME(name) ///
+        TITLE(string) NOTES(string) NAME(name) ///
         SAVING(string asis) REPLACE NODRAW ]
 
     local saving : subinstr local saving `"""' "", all
     local keep : subinstr local keep `"""' "", all
     local drop : subinstr local drop `"""' "", all
-    local title : subinstr local title `"""' "", all
-    local notes : subinstr local notes `"""' "", all
     if ("`focal'" == "") {
         local focal : word 1 of `focal_names'
     }
@@ -39,8 +56,8 @@ program define xhdfegelbachcoefplot
         exit 198
     }
 
-    foreach group of local groups {
-        local xgel_label_`group' "`group'"
+    forvalues g = 1/`G' {
+        local xgel_label_`g' : word `g' of `groups'
     }
     if (`"`labels'"' != "") {
         tokenize `"`labels'"', parse(":")
@@ -55,7 +72,12 @@ program define xhdfegelbachcoefplot
                     di as err "labels() entries must be existing_group = display label"
                     exit 198
                 }
-                local xgel_label_`__label_group' `"`__label_value'"'
+                if ("`labelled_`__known''" != "") {
+                    di as err "labels() entries must be unique"
+                    exit 198
+                }
+                local labelled_`__known' 1
+                local xgel_label_`__known' `"`__label_value'"'
             }
             macro shift
         }
@@ -65,18 +87,21 @@ program define xhdfegelbachcoefplot
     local omitted
     foreach group of local groups {
         local keep_group 1
+        // Keep the historical regular expression engine for ASCII names.
+        local match regexm
+        if (strlen("`group'") != ustrlen("`group'")) local match ustrregexm
         if (`"`keep'"' != "") {
             if ("`exact'" != "") {
                 local keep_group : list posof "`group'" in keep
             }
-            else local keep_group = regexm("`group'", `"`keep'"')
+            else local keep_group = `match'("`group'", `"`keep'"')
         }
         if (`keep_group' & `"`drop'"' != "") {
             if ("`exact'" != "") {
                 local dropped : list posof "`group'" in drop
                 if (`dropped') local keep_group 0
             }
-            else if (regexm("`group'", `"`drop'"')) local keep_group 0
+            else if (`match'("`group'", `"`drop'"')) local keep_group 0
         }
         if (`keep_group') local selected "`selected' `group'"
         else local omitted "`omitted' `group'"
@@ -130,7 +155,7 @@ program define xhdfegelbachcoefplot
             quietly replace negative_low = `low' in `position'
             quietly replace negative_high = `high' in `position'
         }
-        local display_label `"`xgel_label_`group''"'
+        local display_label `"`xgel_label_`g''"'
         quietly replace step_label = `"`display_label'"' in `position'
         quietly replace connector = `ending' in `position'
         quietly replace annotation_y = (`current' + `ending') / 2 ///
@@ -177,7 +202,9 @@ program define xhdfegelbachcoefplot
     if (`"`title'"' == "") ///
         local title `"Gelbach decomposition of `focal'"'
     if (`"`notes'"' == "") {
-        local notes "Movement = base - full. Filtered components are aggregated as Other so the waterfall remains an accounting identity."
+        if ("`noother'" != "" & "`omitted'" != "") ///
+            local notes "Movement = base - full. Filtered components are omitted. The displayed contributions may not sum to the movement."
+        else local notes "Movement = base - full. Filtered components are aggregated as Other so the waterfall remains an accounting identity."
     }
     local graph_options ///
         `"xlabel(`xlabel', angle(35) labsize(small)) xtitle("") ytitle("Coefficient: `focal'") title(`"`title'"') note(`"`notes'"', size(vsmall)) legend(order(1 "Base/full" 2 "Positive contribution" 3 "Negative contribution" 4 "Other (filtered)"))"'

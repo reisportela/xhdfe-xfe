@@ -1,4 +1,4 @@
-*! version 1.1.0  17dec2026
+*! version 1.1.1  31dec2026
 *! Full pairs/cluster-pairs bootstrap for xhdfegelbach point functionals.
 
 program define xhdfegelbachbootstrap, rclass sortpreserve
@@ -11,7 +11,7 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
           threads(integer 0) GPU VERBose FOCAL(varlist numeric) ///
           CONNected(string) CONNectivityfes(varlist numeric min=2 max=2) ///
           BOOTCLuster(varname numeric) REPS(integer 999) SEED(integer 0) ///
-          MINValid(integer 0) BOOTCI(string) Level(cilevel) ///
+          MINValid(string asis) BOOTCI(string) Level(cilevel) ///
           REQUIREGPU SHARETOL(real 1e-12) WEIGHTEDCPUROUTE(string) COMPATibility(string) ]
 
     // Package I (2.43.0): the mode of xhdfegelbach, passed to the point estimate and to every replicate.
@@ -50,8 +50,25 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
         di as err "seed() must be nonnegative"
         exit 198
     }
-    if (`minvalid' == 0) local minvalid = ceil(0.9 * `reps')
-    if (`minvalid' < 2 | `minvalid' > `reps') {
+    // syntax treats empty parentheses like omission. Inspect only top-level
+    // options, without parsing the sample again or matching text inside quotes.
+    if (`"`minvalid'"' == "" & strpos(lower(`"`0'"'), "minv")) {
+        _parse comma model opts : 0
+        while (`"`opts'"' != "") {
+            gettoken opt opts : opts, parse(" ,") bind
+            if (regexm(lower(`"`opt'"'), "^minv(a(l(i(d)?)?)?)?(\(\))?$")) {
+                di as err "minvalid() requires a number"
+                exit 198
+            }
+        }
+    }
+    if (`"`minvalid'"' == "") local minvalid = ceil(0.9 * `reps')
+    capture confirm number `minvalid'
+    if (_rc) {
+        di as err "minvalid() must be an integer"
+        exit 198
+    }
+    if (`minvalid' != floor(`minvalid') | `minvalid' < 2 | `minvalid' > `reps') {
         di as err "minvalid() must lie between 2 and reps()"
         exit 198
     }
@@ -96,6 +113,11 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
     * Recover the x2 varlist for one common retained sample.
     local x2vars
     if ("`x2groups'" != "") {
+        if (ustrregexm("`x2groups'", "^\s*:|:\s*$|:\s*:")) {
+            di as err "x2groups() cannot contain empty blocks"
+            exit 198
+        }
+        local expanded
         tokenize "`x2groups'", parse(":")
         while ("`1'" != "") {
             if ("`1'" != ":") {
@@ -107,22 +129,35 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
                     exit 198
                 }
                 unab __gvars : `__gvars'
+                // Freeze caller columns before marking adds temporary variables.
+                local __gvars : list __gvars - _sortindex
+                if ("`__gvars'" == "") {
+                    di as err "x2groups() block `__gname' contains no input variables"
+                    exit 198
+                }
+                confirm numeric variable `__gvars'
                 local x2vars "`x2vars' `__gvars'"
+                if ("`expanded'" != "") local expanded "`expanded' : "
+                local expanded "`expanded'`__gname'=`__gvars'"
             }
             macro shift
         }
+        local x2groups "`expanded'"
     }
 
-    marksample touse
-    markout `touse' `y' `x1' `x2vars' `commonfes' `fes' ///
-        `cluster' `bootcluster'
     tempvar boot_weight point_retained
     local point_weight
     if ("`weight'" != "") {
-        quietly gen double `boot_weight' = `exp' if `touse'
-        markout `touse' `boot_weight'
+        tempvar selected touse
+        mark `selected' `if' `in'
+        quietly gen double `boot_weight' = `exp' if `selected'
+        mark `touse' if `selected' [aweight=`boot_weight']
+        drop `selected'
         local point_weight "[aweight=`boot_weight']"
     }
+    else marksample touse
+    markout `touse' `y' `x1' `x2vars' `commonfes' `fes' ///
+        `cluster' `bootcluster'
     quietly count if `touse'
     if (r(N) == 0) error 2000
 
@@ -267,16 +302,21 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
             exit 198
         }
     }
+    // Keep cleanup protected even when a draw or its refit is interrupted.
     local rngstate "`c(rngstate)'"
-    set seed `seed'
+    local preserved 0
+    nobreak {
+    capture noisily break {
     preserve
+    local preserved 1
+    set seed `seed'
     quietly keep if `point_retained' == 1
     tempfile __xgel_boot_base
-    quietly save `__xgel_boot_base'
+    quietly save `"`__xgel_boot_base'"'
     local valid 0
     tempname REPD REPT REPB REPF
     forvalues b = 1/`reps' {
-        quietly use `__xgel_boot_base', clear
+        quietly use `"`__xgel_boot_base'"', clear
         if ("`method'" == "pairs") {
             capture quietly bsample
         }
@@ -284,12 +324,14 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
             capture quietly bsample, cluster(`bootcluster')
         }
         local rc = _rc
+        if (`rc' == 1) error 1
         matrix `LEDGER'[`b', 2] = `rc'
         matrix `LEDGER'[`b', 3] = _N
         if (`rc' == 0) {
             capture quietly xhdfegelbach `y' `point_weight', ///
                 `replicate_options'
             local rc = _rc
+            if (`rc' == 1) error 1
         }
         if (`rc' == 0 & r(converged) != 1) local rc 430
         if (`rc' == 0 & "`requiregpu'" != "" & ///
@@ -335,9 +377,6 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
         }
         else matrix `LEDGER'[`b', 1] = 0
     }
-    restore
-    quietly set rngstate `rngstate'
-
     local gpu_all_valid 0
     if ("`gpu'" != "") {
         local gpu_all_valid 1
@@ -351,7 +390,7 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
     if (`valid' < `minvalid') {
         di as err "Gelbach bootstrap failed closed: `valid'/`reps' valid replications, fewer than minvalid(`minvalid')"
         di as err "Inspect failure return codes by rerunning with a lower temporary minvalid() only for diagnosis."
-        exit 498
+        error 498
     }
     if (`valid' < `reps') {
         di as err "warning: retained `valid'/`reps' valid replications; inspect r(bootstrap_ledger)"
@@ -438,7 +477,7 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
     return local ci_method "`bootci'"
     return local interval_status ///
         "resampling_based_not_a_nonregularity_cure"
-    return local version "1.1.0 17dec2026"
+    return local version "1.1.1 31dec2026"
     return local compatibility "`compatibility'"
     return local rng "Stata_rng_reproducible_seed"
     return local point_vce "`point_vce'"
@@ -478,6 +517,15 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
     return matrix base_cov = `POINTBASECOV'
     return matrix total_cov = `POINTTCOV'
     return matrix cov = `POINTCOV'
+    }
+    local rc = _rc
+    quietly set rngstate `rngstate'
+    if (`preserved') restore
+    if (`rc') {
+        return clear
+        exit `rc'
+    }
+    }
 end
 
 capture mata: mata drop xgel_boot_q_20260728()
@@ -520,7 +568,7 @@ void xgel_boot_ci_20260728(
         values = select(draws[, column], draws[, column] :< .)
         n = rows(values)
         output[4, column] = n
-        if (n == 0 | point[column] >= .) continue
+        if (n < 2 | point[column] >= .) continue
         qlow = xgel_boot_q_20260728(
             values, alpha / 2)
         qhigh = xgel_boot_q_20260728(
@@ -533,10 +581,8 @@ void xgel_boot_ci_20260728(
             output[1, column] = 2 * point[column] - qhigh
             output[2, column] = 2 * point[column] - qlow
         }
-        if (n > 1) {
-            output[3, column] =
-                sqrt(sum((values :- mean(values)):^2) / (n - 1))
-        }
+        output[3, column] =
+            sqrt(sum((values :- mean(values)):^2) / (n - 1))
     }
     st_matrix(output_name, output)
 }

@@ -1,4 +1,4 @@
-*! version 2.43.0 17dec2026
+*! version 2.47.0 31dec2026
 program define _xhdfe_optsettings
     version 16.0
     args fit_settings query
@@ -17,7 +17,8 @@ program define _xhdfe_optsettings
         reduced_pcg reduced_pcg_cuda reduced_pcg_joint reduced_pcg_joint_cuda reduced_pcg_split ///
         reduced_pcg_runs ready_resident_test original_normal_tiled cuda_slope_cg_accept slope_solver ///
         reduced_pcg_apply_fine parallel_read_pretouch experiment_slope_schur ///
-        experiment_slope_network experiment_slope_direct
+        experiment_slope_network experiment_slope_direct rgpu_projection_cache rgpu_project_once ///
+        rcpu_structure rcpu_projection rcpu_subsets
     if ("`query'" == "firststage") {
         mata: _xhdfe_runtime_prepare(1)
         mata: _xhdfe_runtime_views()
@@ -75,35 +76,50 @@ string matrix _xhdfe_runtime_registry()
         "auto_rows_per_thread", "integer:1 2147483647" \
         "auto_team_coordination", "switch" \
         "auto_team_registry_dir", "path" \
+        "certificate_compact", "switch" \
         "certificate_team", "switch" \
         "certify", "switch" \
         "cg_bail_factor", "greater:1" \
         "cg_iter_cap", "integer:1 2147483647" \
         "cg_slow_mode_continue", "switch" \
+        "cluster_columns", "switch" \
+        "cluster_fixed_sum", "switch" \
         "cluster_shared_passes", "switch" \
+        "cluster_view", "switch" \
         "collinearity_fixed", "switch" \
+        "comparable_full_scope", "switch" \
         "cuda_auto_comparable_accuracy_ladder", "switch" \
         "cuda_auto_comparable_accuracy_retry", "switch" \
         "cuda_auto_forward_accuracy_repair", "switch" )
     spec = spec \ (
         "cuda_exact_tree", "switch" \
+        "cuda_finish", "switch" \
         "cuda_forward_probe", "switch" \
         "cuda_forward_probe_sweeps", "integer:1 64" \
         "cuda_guard_cg_bail", "switch" \
         "cuda_reghdfe_cg", "switch" \
         "cuda_slope_cg_accept", "switch" \
+        "cuda_slope_slow_refine", "switch" \
         "cuda_tail_handover", "mode:off adaptive auto force 0" \
+        "cuda_warmup", "switch" \
         "dof_observed_prefix", "switch" \
         "experiment_network_csr_owner", "switch" \
         "experiment_network_scores", "switch" \
+        "experiment_panel", "switch" \
+        "experiment_panel_audit", "switch" \
+        "experiment_periodic_proof", "switch" \
         "experiment_slope_direct", "switch" \
         "experiment_slope_network", "switch" \
         "experiment_slope_schur", "switch" \
         "experiment_slope_trace", "switch" \
         "fe_normalize", "mode:component components reghdfe mean mean_only" \
+        "fe_read_facts", "mode:off on verify" \
         "fe_structure_cache", "path" \
         "fe_structure_mode", "mode:off auto read write" \
+        "filter_runs", "switch" \
+        "fit_stats_beside", "switch" \
         "fit_stats_chunked", "switch" \
+        "fused_passes", "switch" \
         "fused_read", "switch" \
         "gate_krylov", "switch" )
     spec = spec \ (
@@ -117,6 +133,8 @@ string matrix _xhdfe_runtime_registry()
         "gpu_cg_nmax", "integer:1 2147483647" \
         "gpu_cg_probe_cap", "integer:1 2147483647" \
         "gpu_mixed_reghdfe_crit", "switch" \
+        "gram_reuse_narrow", "switch" \
+        "hc_columns", "switch" \
         "huge_pages", "switch" \
         "krylov_probe", "integer:1 2147483647" \
         "mixed_fuse_slopes", "switch" \
@@ -168,9 +186,11 @@ string matrix _xhdfe_runtime_registry()
         "packed_max_cols", "integer:1 2147483647" \
         "packed_polish", "switch" \
         "parallel_read", "switch" \
+        "parallel_read_dynamic", "switch" \
         "parallel_read_min_values", "integer:0 9007199254740991" )
     spec = spec \ (
         "parallel_read_pretouch", "switch" \
+        "parallel_read_twice", "switch" \
         "profile_cpu", "switch" \
         "profile_cuda", "switch" \
         "profile_savefe", "switch" \
@@ -181,29 +201,49 @@ string matrix _xhdfe_runtime_registry()
         "reduced_pcg_companion", "switch" \
         "reduced_pcg_cuda", "switch" \
         "reduced_pcg_cuda_replacement", "switch" \
+        "reduced_pcg_fixed_loops", "switch" \
+        "reduced_pcg_full_diagonal", "switch" \
         "reduced_pcg_joint", "switch" \
+        "reduced_pcg_joint_blocks", "switch" \
         "reduced_pcg_joint_cuda", "switch" \
+        "reduced_pcg_joint_null", "switch" \
         "reduced_pcg_joint_pattern_parallel", "switch" \
         "reduced_pcg_joint_probe_parallel", "switch" \
         "reduced_pcg_joint_values_parallel", "switch" \
+        "reduced_pcg_narrow", "switch" \
         "reduced_pcg_prefetch", "integer:0 4096" \
+        "reduced_pcg_rhs_groups", "switch" \
         "reduced_pcg_runs", "switch" \
         "reduced_pcg_split", "switch" \
+        "reduced_pcg_ssor_setup", "switch" \
         "reduced_pcg_trace", "integer:0 2" \
+        "reduced_pcg_weights", "switch" \
+        "rcpu_structure", "switch" \
+        "rcpu_projection", "switch" \
+        "rcpu_subsets", "switch" \
+        "rgpu_project_once", "mode:off on verify" \
+        "rgpu_projection_cache", "switch" \
         "reghdfe_cg", "switch" \
-        "rehdfe_cg", "switch" )
+        "rehdfe_cg", "switch" \
+        "residuals_move", "switch" \
+        "retained_fe_codes", "mode:off on verify" )
     spec = spec \ (
         "savefe_accurate_projection", "switch" \
+        "savefe_projection_first", "switch" \
         "schwarz", "switch" \
         "schwarz_max_local", "integer:1 2147483647" \
         "schwarz_mswitch", "nonnegative" \
         "schwarz_nmin", "integer:1 2147483647" \
         "schwarz_ridge", "nonnegative" \
         "shared_fe_coding", "switch" \
+        "singleton_counts_fused", "switch" \
+        "singleton_rank", "switch" \
+        "singleton_waves_team", "switch" \
         "slope_absorbed_input_scale", "switch" \
         "slope_cg_accept", "switch" \
         "slope_solver", "mode:off schur network direct auto" \
         "slope_team_indexers", "switch" \
+        "slow_sweep_retry", "switch" \
         "sortpreserve", "switch" \
         "sparse_rank", "switch" \
         "stata_legacy_residual_refine", "switch" \
@@ -214,6 +254,8 @@ string matrix _xhdfe_runtime_registry()
         "uncap_large_n", "switch" \
         "use_krylov", "switch" )
     spec = spec \ (
+        "weighted_sweep_finish", "switch" \
+        "wide_id_code_in_read", "switch" \
         "wide_id_read", "switch" )
     return(spec)
 }
@@ -377,6 +419,34 @@ void _xhdfe_runtime_prepare(| real scalar snapshot)
         mode = fit[1,2]
         entries = select(fit, (fit[.,1] :!= "snapshot") :& (fit[.,1] :!= "reduced_pcg_joint_cuda"))
         if (mode == "stata" & any(entries[.,3] :== "3")) _xhdfe_runtime_bad("invalid first-stage snapshot origin")
+        // Ignore environmental origins for switches controlled only by Stata.
+        entries = select(entries, (entries[.,1] :!= "rcpu_structure") :& (entries[.,1] :!= "rcpu_projection") :&
+                         (entries[.,1] :!= "rcpu_subsets"))
+        entries = select(entries, (entries[.,1] :!= "rgpu_project_once") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "rgpu_projection_cache") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "experiment_panel") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "experiment_panel_audit") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "experiment_periodic_proof") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "certificate_compact") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "gram_reuse_narrow") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "fit_stats_beside") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "cluster_columns") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "cluster_fixed_sum") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "hc_columns") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "cluster_view") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "filter_runs") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "residuals_move") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "retained_fe_codes") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "singleton_counts_fused") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "singleton_rank") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "singleton_waves_team") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "reduced_pcg_full_diagonal") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "reduced_pcg_rhs_groups") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "reduced_pcg_ssor_setup") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "parallel_read_dynamic") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "wide_id_code_in_read") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "fe_read_facts") :| (entries[.,3] :!= "3"))
+        entries = select(entries, (entries[.,1] :!= "cuda_warmup") :| (entries[.,3] :!= "3"))
     }
     else {
         registry = registry \ ("compatibility", "mode:stata environment") \ ("session", "mode:inherit ignore")
@@ -406,10 +476,34 @@ void _xhdfe_runtime_prepare(| real scalar snapshot)
     st_local("rt_mode", mode)
     st_local("rt_payload", payload)
     if (mode == "environment" & !snapshot) {
-        // reduced_pcg_joint_cuda and reduced_pcg_runs exist only as Stata settings.
+        // These controls are set only by the fit or session in Stata.
         env_keys = select(registry[.,1], (registry[.,1] :!= "compatibility") :&
+                          (registry[.,1] :!= "rcpu_structure") :& (registry[.,1] :!= "rcpu_projection") :&
+                          (registry[.,1] :!= "rcpu_subsets") :&
+                          (registry[.,1] :!= "rgpu_project_once") :&
+                          (registry[.,1] :!= "rgpu_projection_cache") :&
+                          (registry[.,1] :!= "experiment_panel") :&
+                          (registry[.,1] :!= "experiment_panel_audit") :&
+                          (registry[.,1] :!= "experiment_periodic_proof") :&
+                          (registry[.,1] :!= "certificate_compact") :&
                           (registry[.,1] :!= "session") :& (registry[.,1] :!= "reduced_pcg_joint_cuda") :&
-                          (registry[.,1] :!= "reduced_pcg_runs"))
+                          (registry[.,1] :!= "reduced_pcg_runs") :& (registry[.,1] :!= "gram_reuse_narrow") :&
+                          (registry[.,1] :!= "fit_stats_beside") :& (registry[.,1] :!= "cluster_fixed_sum") :&
+                          (registry[.,1] :!= "cluster_columns") :&
+                          (registry[.,1] :!= "hc_columns") :&
+                          (registry[.,1] :!= "cluster_view") :&
+                          (registry[.,1] :!= "filter_runs") :&
+                          (registry[.,1] :!= "residuals_move") :& (registry[.,1] :!= "reduced_pcg_full_diagonal") :&
+                          (registry[.,1] :!= "retained_fe_codes") :&
+                          (registry[.,1] :!= "singleton_counts_fused") :&
+                          (registry[.,1] :!= "singleton_rank") :&
+                          (registry[.,1] :!= "singleton_waves_team") :&
+                          (registry[.,1] :!= "parallel_read_dynamic") :&
+                          (registry[.,1] :!= "wide_id_code_in_read") :&
+                          (registry[.,1] :!= "fe_read_facts") :&
+                          (registry[.,1] :!= "cuda_warmup") :&
+                          (registry[.,1] :!= "reduced_pcg_ssor_setup") :&
+                          (registry[.,1] :!= "reduced_pcg_rhs_groups"))
         for (i = 1; i <= rows(entries); i++) env_keys = select(env_keys, env_keys :!= entries[i,1])
         st_local("rt_environment_keys", invtokens(strupper(env_keys')))
     }
@@ -464,7 +558,7 @@ void _xhdfe_runtime_views()
         // the original fit's named caches or mobility profile. The CUDA joint
         // factor is limited to the primary ordinary fit.
         if (!any(tokens("mobility_profile mobility_mode absorption_cache absorption_cache_mode fe_structure_cache " +
-                       "fe_structure_mode reduced_pcg_joint_cuda") :== key)) {
+                       "fe_structure_mode reduced_pcg_joint_cuda rcpu_structure rcpu_projection rcpu_subsets") :== key)) {
             snapshot_value = value
             if (key == "mlsmr_skip_pair_dims" & origin != "3" & value == "") snapshot_value = "none"
             if (key == "reduced_pcg_apply_fine" & origin == "3" & regexm(value, "^0+$")) snapshot_value = "1"

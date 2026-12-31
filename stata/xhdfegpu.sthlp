@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 2.43.0  17dec2026}{...}
+{* *! version 2.47.0  31dec2026}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xfepout" "help xfepout"}{...}
 {title:Title}
@@ -85,7 +85,9 @@ check {cmd:e(gpu_used)} equals one and {cmd:e(gpu_status)} equals {cmd:used}.
 {title:Status}
 
 {pstd}
-Specify {opt status} on its own. {cmd:xhdfegpu, status} reports the plugin paths that the current ado search
+Specify {opt status} on its own. Any {opt arch()} option, including
+{cmd:arch(0)}, gives error r(198) with {opt status}.
+{cmd:xhdfegpu, status} reports the plugin paths that the current ado search
 would use. When a plugin is already bound in this Stata session, its build
 metadata comes from that module. The bound path and the path on disk may refer
 to different builds after an installation. The values
@@ -112,6 +114,15 @@ After a successful install, {cmd:xhdfegpu} returns {cmd:r(gpu_ready)} equal to
 one and the macros {cmd:r(plugin)}, {cmd:r(xfepout_plugin)}, {cmd:r(arch)},
 {cmd:r(cputarget)}, {cmd:r(backup)}, and {cmd:r(workdir)}. An absent companion
 has an empty plugin path.
+
+{pstd}
+The command reports success only after the helper exits normally and returns
+a complete receipt. The CPU target and CUDA architecture must match any
+explicit requests, and the plugin paths must identify the active destinations.
+A missing or inconsistent receipt or an unconfirmed exit gives error
+{cmd:r(198)}. The helper's reported errors {cmd:r(601)} and {cmd:r(603)}
+retain their codes. If the helper stopped after replacing files, use a new
+session and {cmd:xhdfegpu, status} to inspect the installed builds.
 
 {pstd}
 The returned {cmd:r(arch)} includes the {cmd:sm_} prefix. {cmd:r(backup)}

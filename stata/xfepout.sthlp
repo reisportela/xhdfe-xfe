@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.15.0 17dec2026}{...}
+{* *! version 1.16.2 31dec2026}{...}
 {vieweralsosee "hdfe" "help hdfe"}{...}
 {vieweralsosee "reghdfe" "help reghdfe"}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
@@ -61,10 +61,14 @@
 {p_end}
 {p 4 6 2}The version query clears the current {cmd:e()} results and stores
 the version string in {cmd:e(version)}. A new partial-out call also clears
-previous estimates before validating the specification.{p_end}
+previous estimates. Its {cmd:if} condition may still use them, as in {cmd:if e(sample)}: they are
+cleared once the sample is marked. A command that fails leaves {cmd:e()} empty.{p_end}
 
 {p 4 6 2}{bf:Important:} {it:varlist} must contain existing numeric variables (no factor-variable or time-series operators in the varlist).{p_end}
 {p 4 6 2}{opt absorb(absvars)} is required.{p_end}
+{p 4 6 2}A value may be written in quotes, as in {cmd:absorb("id year")} or {cmd:clustervars("firm")}, and is read as without
+them. A quotation mark inside a word, as in {cmd:absorb("id"#"year")}, and quotes around a number are errors. Earlier versions
+refused {cmd:absorb()} in quotes and, without a message, ignored {cmd:clustervars()} and {cmd:dofadjustments()}.{p_end}
 {p 4 6 2}Specify exactly one of {cmd:clear} or {cmd:generate()}. {cmd:sample()} is only allowed with
 {cmd:generate()}, while {cmd:keepvars()} and {cmd:keepids} are only allowed with {cmd:clear}.{p_end}
 {p 4 6 2}A command that fails after it started, for any reason and also after Break, leaves no estimates and
@@ -143,16 +147,24 @@ turns on symmetric sweeps; {it:kac} and {it:cim} only steer method choice when
 {it:mlsmr} (aliases {it:modified-lsmr}, {it:modified_lsmr}, {it:within},
 {it:within-additive}, {it:within_additive}); and {it:auto-mlsmr}
 (aliases {it:auto_mlsmr}, {it:mlsmr-auto}, {it:mlsmr_auto}).{p_end}
-{pmore}The default is {it:symmetric-gauss-seidel}. Explicit {it:lsmr} and {it:mlsmr}
-requests are CPU-only.{p_end}
-{pmore}For partial-out with analytic weights and two or three fixed effects,
-the implicit method or {cmd:absorptionmethod(auto)} can retry if the initial
-sweep projection fails its precision check. This automatic retry requires that
-{cmd:transform()} and {cmd:symmetricsweep} be omitted. It uses MLSMR on CPU or
-device LSMR on CUDA and shares the original
-{cmd:maxiter()} budget. {cmd:e(method_used)} reports the accepted method.{p_end}
-{pmore}{cmd:xfepout} never enters the reduced-system tier of {help xhdfe##reduced_pcg:xhdfe}: the absorption
-runs the route selected here, whatever {cmd:XHDFE_REDUCED_PCG} is set to.{p_end}
+{pmore}Without this option, or with {it:auto}, the backend chooses the method as {helpb xhdfe} does, provided that
+{cmd:transform()} and {cmd:symmetricsweep} are omitted. With two or more fixed effects the
+{help xhdfe##reduced_pcg:reduced-system tier} runs first, on the CPU or, without weights, {cmd:groupvar()} or cache
+files and with at most five fixed effects, on CUDA. When it declines,
+sweeps run, symmetric Gauss-Seidel (or Gauss-Seidel when {it:auto} is named and there are three or more fixed effects),
+and for a {cmd:tolerance()} of at most 1e-8 they end by
+the rule of the {help xhdfe##auto_retry:retry}: MLSMR on the CPU, or LSMR on CUDA (after the tier, in a weighted call with
+at most five fixed effects), solves the original data again when the
+sweeps stop with a relative residual above 1e-11 or pass 200 iterations, or, on CUDA, when the weights are more than
+65,536 times apart, within the same {cmd:maxiter()} budget. At any tolerance
+MLSMR also serves the rows of small weight that the sweeps leave unsolved, and runs from the start, on the CPU,
+when the largest weight is more than 65,536 times the smallest. {cmd:e(method_used)} reports the accepted method and
+{cmd:e(auto_retry_status)} what became of the sweeps.{p_end}
+{pmore}Before 2.44.0 of the package, {cmd:xfepout} returned the result of the sweeps, and on weakly connected data the
+regression on its variables could be more than 1e-8 in a coefficient, or 1e-7 in relative terms in a standard error,
+away from {cmd:xhdfe}. Setting {cmd:XHDFE_PARTIAL_OUT_FINISH=0} before Stata starts restores that route in calls with
+{cmd:compatibility(environment)}.{p_end}
+{pmore}Explicit {it:lsmr} and {it:mlsmr} requests are CPU-only.{p_end}
 {phang}{opt symmetricsweep} force forward/backward sweeps per iteration.{p_end}
 {phang}{opt jacobirelaxation(#)} Jacobi relaxation parameter (default 0, which uses 2/(J+1), where J is the
 number of FE dimensions; values above 1 are capped at 1, and negative values are refused).{p_end}
@@ -196,6 +208,10 @@ plugin or changing its {cmd:adopath} entry; {cmd:discard} does not unload the
 plugin.{p_end}
 
 {dlgtab:Cache and Profile}
+
+{pstd}
+Option aliases are expanded only at the top level. Text inside an argument,
+such as {cmd:"cache a(1).bin"}, keeps its original spelling.{p_end}
 {phang}{opt mobilityprofile} write/update a mobility profile at the path supplied by
 {cmd:mobfile()} or, if no path is supplied, at {cmd:xfepout_mobility_profile.txt}.{p_end}
 {phang}{opt mobfile(path)} mobility profile path; enables profile auto mode at that path.
@@ -217,6 +233,7 @@ Reuse requires matching input, FE structure, weights and solver contract.
 Version-6 entries written by a fit with saved effects have a distinct
 signature. A version-5 entry is eligible only where its solver signature
 or recorded CPU refinement identifies a writer without captured effects.
+An entry written before 2.44.0 of the package by a call that names no method is not read.
 {it:read} leaves the file untouched, {it:write} writes a fresh certified
 result, and {it:auto} reads valid entries and can replace misses.
 CUDA absorption skips reads from this cache.{p_end}
@@ -237,8 +254,10 @@ written, {cmd:xfepout} displays a note; the results are not affected.{p_end}
 {phang}{opt dofadjustments(list)} reghdfe-style DoF adjustments (tokens include {it:all},
 {it:none}, {it:firstpair}/{it:first}, {it:pairwise}/{it:pair}, {it:clusters}/{it:cluster},
 {it:continuous}/{it:cont}). {cmd:dof()} is accepted as an alias.{p_end}
-{phang}{opt groupvar(newvar)} save the first mobility-group id (connected component;
-1-based) as a new variable when the backend computes the relevant mobility structure.{p_end}
+{phang}{opt groupvar(newvar)} saves the connected component of each observation in the graph of the first
+two absorbed effects. The components are numbered from 1, as in {helpb xhdfe} and {helpb reghdfe}; {cmd:xfepout}
+through 1.15.0 ({cmd:xhdfe} package 2.45.0) numbered them from 2. With a single effect the new variable is entirely missing.
+{cmd:dofadjustments()} has to include {cmd:all}, the default, {cmd:firstpair} or {cmd:pairwise}.{p_end}
 
 {dlgtab:Compatibility}
 {phang}{opt compat:ibility(stata|environment)} says where the settings of the call come from. With
@@ -249,6 +268,8 @@ to 1.14.10. The two can alternate within a session. An {cmd:xfepout.plugin} of a
 loaded after the package was replaced, is refused with error r(498): restart Stata.{p_end}
 {phang}{opt maxiterations(#)} alias for {opt maxiter(#)}.{p_end}
 {phang}{opt iterate(#)}, {opt iterations(#)}, and {opt iter(#)} are aliases for {opt maxiter(#)}.{p_end}
+{pmore}A single dot, as in {cmd:iterate( . )}, sets the budget to 1,000,000,000 iterations.
+A space between the option name and its opening parenthesis is allowed.{p_end}
 {phang}{opt a(...)}/{opt abs(...)} are aliases for {opt absorb(...)}; {opt groupv()} is an alias
 for {opt groupvar()}.{p_end}
 {phang}{opt nowarn} suppress singleton warning messages; transformation is unchanged.{p_end}
@@ -304,17 +325,24 @@ result, 9 certified CPU restart after a CUDA attempt{p_end}
 {synopt:{cmd:e(cuda_tail_code)}}CUDA completion: 0 none, 1 device LSMR, 2 CPU MLSMR from CUDA-transformed data,
 3 CPU MLSMR restarted from the original data (see {help xhdfe##opt_gpu:backend selection}){p_end}
 {synopt:{cmd:e(method_used)}}method code: 0 auto, 1 Gauss-Seidel, 2 symmetric Gauss-Seidel,
-3 Jacobi, 4 Schwarz/CG, 5 LSMR, 6 MLSMR, 7 Auto-MLSMR, 9 Krylov-PCG
+3 Jacobi, 4 Schwarz/CG, 5 LSMR, 6 MLSMR, 7 Auto-MLSMR, 8 the reduced-system tier, 9 Krylov-PCG
 (a profile-selected route). Internal direct methods can report the chosen sweep code. Codes 5 and 6 are
 reported when the LSMR or MLSMR absorber produced the projection. On the CPU an {it:auto-mlsmr} request
 reports 1, the Gauss-Seidel sweep it runs; 7 comes only from an absorption-cache record of an earlier
 version.{p_end}
+{synopt:{cmd:e(auto_retry_status_code)}}0 no sweep, or none that the retry serves, 1 below trigger, 2 retry used,
+3 retry failed and the sweep returned, 4 the sweep left early and retry used; its label is the macro
+{cmd:e(auto_retry_status)}{p_end}
+{synopt:{cmd:e(auto_retry_primary_iterations)}}iterations of the sweep before the retry{p_end}
+{synopt:{cmd:e(auto_retry_iterations)}}iterations of the retry{p_end}
 
 {synoptset 24 tabbed}{...}
 {p2col 5 24 28 2: Macros}{p_end}
 {synopt:{cmd:e(absvars)}}canonical FE specification used by {cmd:absorb()}{p_end}
 {synopt:{cmd:e(extended_absvars)}}alias of {cmd:e(absvars)}{p_end}
 {synopt:{cmd:e(absorption_method)}}reported absorption method label; see {cmd:e(method_used)}{p_end}
+{synopt:{cmd:e(auto_retry_status)}}label of {cmd:e(auto_retry_status_code)}: {cmd:ineligible}, {cmd:below_trigger},
+{cmd:used}, {cmd:failed}, or {cmd:left_early}{p_end}
 {synopt:{cmd:e(gpu_backend_requested)}}explicit backend request, or {cmd:cuda} after a CPU restart following a CUDA attempt{p_end}
 {synopt:{cmd:e(gpu_backend)}}effective backend after an explicit request or a CPU restart following a CUDA attempt{p_end}
 {synopt:{cmd:e(gpu_status)}}GPU status label: {cmd:not_requested}, {cmd:used},
