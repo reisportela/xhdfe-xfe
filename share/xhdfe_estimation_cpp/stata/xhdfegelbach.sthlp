@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.7.3  31dec2026}{...}
+{* *! version 1.7.3  02jan2027}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xhdfeakm" "help xhdfeakm"}{...}
 {vieweralsosee "xhdfegelbachbootstrap" "help xhdfegelbachbootstrap"}{...}
@@ -12,8 +12,8 @@
 {p2colreset}{...}
 
 {pstd}
-{bf:Version 1.7.3 (31dec2026), distributed with shared package}
-{bf:2.47.0.20261231.} The shared package includes common HDFE, selectable connectivity
+{bf:Version 1.7.3 (02jan2027), distributed with shared package}
+{bf:2.48.0.20270102.} The shared package includes common HDFE, selectable connectivity
 diagnostics, retained-sample provenance, conservative inference gates, and the
 bootstrap/table/waterfall companion commands.{p_end}
 

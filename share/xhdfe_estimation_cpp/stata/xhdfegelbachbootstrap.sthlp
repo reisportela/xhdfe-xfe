@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.1.1  31dec2026}{...}
+{* *! version 1.1.1  02jan2027}{...}
 {vieweralsosee "xhdfegelbach" "help xhdfegelbach"}{...}
 {vieweralsosee "xhdfegelbachetable" "help xhdfegelbachetable"}{...}
 {vieweralsosee "xhdfegelbachcoefplot" "help xhdfegelbachcoefplot"}{...}
@@ -9,7 +9,7 @@
 {p2col :{cmd:xhdfegelbachbootstrap} {hline 2}}Full-refit pairs bootstrap for Gelbach coefficient-movement accounting{p_end}
 {p2colreset}{...}
 
-{pstd}{bf:Version 1.1.1 (31dec2026), distributed with xhdfegelbach 1.7.3.}{p_end}
+{pstd}{bf:Version 1.1.1 (02jan2027), distributed with xhdfegelbach 1.7.3.}{p_end}
 
 
 {title:Syntax}

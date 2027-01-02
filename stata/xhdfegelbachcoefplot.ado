@@ -1,4 +1,4 @@
-*! version 1.0.1  31dec2026
+*! version 1.0.1  02jan2027
 *! Identity-preserving waterfall plot for the most recent Gelbach result.
 
 program define xhdfegelbachcoefplot

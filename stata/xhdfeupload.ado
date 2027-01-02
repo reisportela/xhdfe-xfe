@@ -1,4 +1,4 @@
-*! version 2.47.0 31dec2026
+*! version 2.48.0 02jan2027
 program define xhdfeupload, rclass
     version 16.0
     syntax [varlist(numeric default=none)] [, CLEAR STATUS RAM VRAM OPTSETTINGS(string asis) ///
@@ -65,6 +65,12 @@ program define xhdfeupload, rclass
     if ("`ram'" != "") {
         quietly findfile xhdfe.ado
         local path = substr("`r(fn)'", 1, strlen("`r(fn)'")-9) + "xhdfe.plugin"
+        // Stata's plugin loader does not expand the default Unix PLUS prefix.
+        // Use the same path for the binding guard and xhdfe itself.
+        if (substr(`"`path'"', 1, 2) == "~/") {
+            local home : env HOME
+            if (`"`home'"' != "") local path = `"`home'"' + substr(`"`path'"', 2, .)
+        }
         if ("$XHDFE_PLUGIN_PATH_INTERNAL" != "" & "$XHDFE_PLUGIN_PATH_INTERNAL" != "`path'") {
             di as err "xhdfeupload: restart Stata before switching plugins"
             exit 498

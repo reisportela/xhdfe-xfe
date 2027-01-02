@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 2.47.0 31dec2026}{...}
+{* *! version 2.48.0 02jan2027}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xfepout" "help xfepout"}{...}
 {title:xhdfe examples with public data}

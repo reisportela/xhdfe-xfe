@@ -1,4 +1,4 @@
-*! version 2.47.0 31dec2026
+*! version 2.48.0 02jan2027
 program xhdfe_estat, rclass
     version `=cond(c(version)<14, c(version), 13)'
     if ("`e(cmd)'" != "xhdfe") {

@@ -1,4 +1,4 @@
-*! version 1.4.3  31dec2026
+*! version 1.4.3  02jan2027
 *! Leave-one-out connected set (KSS / LeaveOutTwoWay semantics) as a
 *! standalone sample-preparation utility on the xhdfe backend: largest
 *! connected component (firm count), iterative removal of articulation
@@ -164,15 +164,15 @@ program define _xhdfeconnected_run, rclass sortpreserve
     }
     // The ado and its plugin go together: a plugin of an earlier revision can return numbers that this ado would report as
     // its own. A session keeps the plugin it loaded first, even after the file is replaced and discard.
-    if (!`plugin_bind_rc' | `"$XHDFE_PLUGIN_REVISION_INTERNAL"' != `"20261231 `plugin_path'"') {
+    if (!`plugin_bind_rc' | `"$XHDFE_PLUGIN_REVISION_INTERNAL"' != `"20270102 `plugin_path'"') {
         local xhdfe_buildinfo_revision
         capture plugin call `plugin_prog', "task=buildinfo"
-        if (_rc | "`xhdfe_buildinfo_revision'" != "20261231") {
+        if (_rc | "`xhdfe_buildinfo_revision'" != "20270102") {
             di as err "xhdfeconnected: xhdfe.plugin and xhdfeconnected.ado are not of the same revision"
             di as err "xhdfeconnected: restart Stata; if this message returns, install xhdfe again or rebuild the plugin"
             exit 498
         }
-        global XHDFE_PLUGIN_REVISION_INTERNAL `"20261231 `plugin_path'"'
+        global XHDFE_PLUGIN_REVISION_INTERNAL `"20270102 `plugin_path'"'
     }
 
     tempvar keepvar

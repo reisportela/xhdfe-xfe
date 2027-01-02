@@ -53,6 +53,8 @@ class NativeBinding:
             raise RuntimeError("The native sample binding path cannot be quoted in Stata.")
         self.path = path
         self.program = program
+        if abi == 2:
+            self.label = "native-fp64-v2"
         self.native = _extension(path, module, abi)
 
     @contextmanager
@@ -190,9 +192,20 @@ def compare_frame(binding, host, indices, names, program, requested):
 def native_binding(host, program):
     if sys.implementation.name != "cpython" or sys.version_info < (3, 11) or not host.flags.c_contiguous:
         return None
-    if not _BINARY.exists():
+    if _BINARY.exists():
+        return NativeBinding(_BINARY.resolve(strict=True), program)
+    if not _CAPTURE_BINARY.is_file():
         return None
-    return NativeBinding(_BINARY.resolve(strict=True), program)
+    # ABI-2 exports the serial comparison and marker writer as well as the
+    # parallel reader. Keep its serial handle distinct from the team handle.
+    try:
+        binding = NativeBinding(_CAPTURE_BINARY.resolve(strict=True), program + "_s2",
+                                module=_CAPTURE_MODULE, abi=2)
+    except (FileNotFoundError, ImportError, IncompatibleBinding):
+        return None
+    if not all(callable(getattr(binding.native, name, None)) for name in ("compare", "write")):
+        return None
+    return binding
 
 
 def capture_frame(names, host, program):

@@ -1,5 +1,31 @@
 # OpenMP release checklist
 
+## 2.48.0.20270102 gates
+
+The [validation record](../docs/releases/VALIDATION_2.48.0.20270102.md)
+describes the Linux tests of the resident installer. Check the versioned
+builds and record the workflow runs and SHA-256 digests for the exact
+artefacts before signing off the following items.
+
+- [ ] Verify revision 20270102, package metadata and production source
+  parity. Check both plugin identities and rejection of an older plugin.
+- [ ] Exercise the local Linux OpenMP plugins with active workers, an
+  analytical reference and a large CPU fit. Confirm CUDA use on H100.
+- [ ] Check Python and R CPU and CUDA builds against the reference.
+  Record convergence, observed workers and numerical agreement.
+- [ ] Check preflight and version-tag builds for portable Linux CPU and
+  CUDA, Windows and both macOS slices. Verify OpenMP linkage, native
+  worker probes, Windows loading and macOS serial controls.
+- [ ] Compare the draft's Python and R packages, runtime libraries, source
+  archives, Stata descriptors and installer files with the build records.
+  Check the omission of the optional resident binaries from the site.
+- [ ] Run the exact draft Linux plugins in licensed Stata/MP on CPU and
+  H100. Check coefficients, inference, workers, CUDA use and revision.
+  Record separately any missing licensed Windows or macOS runs.
+- [ ] Verify a clean Stata installation, an upgrade, companion commands
+  and examples. Compare public assets and site files with the validated
+  draft after publication.
+
 ## 2.47.0.20261231 gates
 
 The [validation record](../docs/releases/VALIDATION_2.47.0.20261231.md)

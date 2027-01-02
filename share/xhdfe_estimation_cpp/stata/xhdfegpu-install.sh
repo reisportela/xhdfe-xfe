@@ -82,10 +82,15 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 mapfile -t request < "$1"
-(( ${#request[@]} == 14 )) || die 'incomplete installation request'
+(( ${#request[@]} == 14 || ${#request[@]} == 15 )) || die 'incomplete installation request'
 target=${request[0]}; arch=${request[1]}; source=${request[2]}; zip=${request[3]}; url=${request[4]}
 xado=${request[5]}; xplugin=${request[6]}; fado=${request[7]}; fplugin=${request[8]}
 smoke=${request[9]}; stata=${request[10]}; tmpdir=${request[11]}; keep=${request[12]}
+resident_python=${request[14]:-}
+if (( ${#request[@]} == 15 )); then
+    [[ -n "$resident_python" && -x "$resident_python" && "$resident_python" == /* &&
+        -z "$target$fado$fplugin${request[13]}" && "$arch" == 90 ]] || die 'invalid resident request'
+fi
 # The final field is the legacy force option; all validation remains mandatory.
 case "$target" in
     portable|native) ;;
@@ -174,6 +179,82 @@ if [[ -n "$xver" ]]; then
     date=${xver#* }
     dated=$(LC_ALL=C date -d "${date:0:2} ${date:2:3} ${date:5:4}" +%Y%m%d)
     [[ "$version" == "${xver%% *}.$dated" ]] || die "CMake source version differs from installed xhdfe '$xver'"
+fi
+
+install_resident() {
+    local dir=${destinations[0]%/*} library=xhdfe_rgpu_absorb_sm90_v2.so binding=xhdfe_rgpu_binding_abi2.plugin
+    local name slot
+    local -a published=()
+    local -a helpers=("$library" "$binding")
+    [[ $(uname -m) == x86_64 ]] || die 'resident requires Linux x86-64'
+    # Validate exactly the code that the installed front end will use.
+    for name in xhdfeupload.ado _xhdfe_optsettings.ado _xhdfe_rgpu_load.ado xhdfe_rgpu.ado \
+                xhdfe_rgpu_post.ado xhdfe_rgpu_loader.py xhdfe_rgpu_bridge.py xhdfe_rgpu_upload.py \
+                xhdfe_rgpu_select.py xhdfe_rgpu_binding.py xhdfe_rgpu_absorb.py xhdfe_rgpu_inference.py \
+                xhdfe_rgpu_inference.cu; do
+        regular "$source/stata/$name" || die "missing resident source: $name"
+        cp -- "$source/stata/$name" "$staging/$name"
+    done
+    cmp -s "$source/stata/xhdfe.ado" "$staging/xhdfe.ado" || die 'installed xhdfe differs from the source archive'
+    cp -- "${destinations[0]}" "$staging/xhdfe.plugin"
+    for name in "${helpers[@]}"; do
+        [[ ! -e "$dir/$name" && ! -L "$dir/$name" ]] || die "resident helper already exists: $dir/$name"
+    done
+    for name in tools/build-rgpu-absorb.sh tools/build-rgpu-binding.sh tools/_deps/stplugin.h \
+                src/xhdfe_rgpu_binding.cpp xhdfe_rgpu_geometry.cu xhdfe_rgpu_absorb.cu xhdfe_rgpu_absorb.cuh; do
+        regular "$source/stata/$name" || die "missing resident build input: $name"
+        mkdir -p -- "$build/stata/$(dirname -- "$name")"
+        cp -- "$source/stata/$name" "$build/stata/$name"
+    done
+    XHDFE_RGPU_NVCC="${NVCC:-nvcc}" bash "$build/stata/tools/build-rgpu-absorb.sh" "$staging/$library"
+    bash "$build/stata/tools/build-rgpu-binding.sh" "$staging/$binding" "$resident_python"
+    for name in "${helpers[@]}"; do
+        regular "$staging/$name" && [[ -s "$staging/$name" ]] || die "missing build result: $name"
+    done
+    cp -- "$smoke" "$staging/smoke.do"
+    printf '* Isolated resident validation.\n' > "$staging/profile.do"
+    mkdir -- "$work/tmp"
+    (
+        cd -- "$staging"
+        STATATMP="$work/tmp" TMPDIR="$work/tmp" CUPY_CACHE_DIR="$work/tmp/cupy" \
+        CUDA_CACHE_PATH="$work/tmp/driver" PYTHONDONTWRITEBYTECODE=1 \
+        XHDFEGPU_PYTHON="$resident_python" "$stata" -q -b do smoke.do resident
+    ) > "$work/stata.log" 2>&1 || die "resident validation failed: $work/stata.log"
+    grep -Fxq 'XHDFEGPU_RESIDENT_VALIDATED' "$staging/smoke.log" &&
+        ! grep -Eq '^r\([0-9]+\);' "$staging/smoke.log" || die "resident validation failed: $staging/smoke.log"
+    lock_destinations "$dir"
+    [[ $(identity "${destinations[0]}") == "${before[0]}" && $(sha "${frontends[0]}") == "${ado_before[0]}" ]] ||
+        die 'installed xhdfe changed during the build'
+    stata_error=603
+    slot=$(mktemp -d -- "$dir/.xhdfegpu-resident.XXXXXXXX")
+    for name in "${helpers[@]}"; do
+        cp -- "$staging/$name" "$slot/$name"
+        cmp -s "$slot/$name" "$staging/$name" || die "staging changed: $name"
+    done
+    # Hard links publish complete files without ever replacing a destination.
+    # Only undo links that still point to this transaction's own inode.
+    for name in "${helpers[@]}"; do
+        if ! ln -T -- "$slot/$name" "$dir/$name"; then
+            for name in "${published[@]}"; do
+                if [[ "$dir/$name" -ef "$slot/$name" ]]; then unlink "$dir/$name"; fi
+            done
+            die 'resident destination changed during installation'
+        fi
+        published+=("$name")
+    done
+    for name in "${helpers[@]}"; do unlink "$slot/$name"; done
+    rmdir "$slot"
+    work_return=$work
+    if [[ -z "$keep" ]]; then
+        rm -rf -- "$work"
+        work_return=
+    fi
+    printf '%s\n' 0 resident 90 "$dir/$library" "$dir/$binding" '' "$work_return" > "$receipt"
+}
+
+if [[ -n "$resident_python" ]]; then
+    install_resident
+    exit
 fi
 
 # Copy just the offline Linux build inputs. No checkout outputs or old plugins enter the build.

@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 2.47.0 31dec2026}{...}
+{* *! version 2.48.0 02jan2027}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {title:xhdfeupload}
 
@@ -195,8 +195,9 @@ to use the new state on the GPU. With a compatible CUDA environment,
 The resident build requires Stata 16 or later on Linux x86-64, an SM90 CUDA device, Stata's Python
 integration, NumPy, CuPy with its CUDA libraries, and the SM90 absorption library
 {cmd:xhdfe_rgpu_absorb_sm90_v2.so} beside {cmd:xhdfeupload.ado}. The public release supplies the source of
-that library, not the binary: build it from the source archive with
-{cmd:stata/tools/build-rgpu-absorb.sh}. Without this
+that library, not the binary. Use {cmd:xhdfegpu, resident} to build the library
+and native reader from the matching source archive, then start a fresh Stata
+session. See {help xhdfegpu} for requirements. Without this
 environment, {cmd:xhdfeupload} reports CPU and the same do-file continues with
 ordinary {cmd:xhdfe} fits. A capture
 failure returns an error and preserves any previous snapshot. Both snapshots
@@ -220,7 +221,8 @@ For a capture, {cmd:optsettings("parallel_read(off)")} and
 {cmd:optsettings(parallel_read(off))} are equivalent. The command accepts
 {cmd:optsettings()} only with a variable list. Inspection and {cmd:clear}
 reject the option and leave the session settings alone.
-The parallel reader requires the matching ABI-2 binding. After a successful
+The parallel reader requires the matching ABI-2 binding. This binding also
+supports native comparison and sample posting on its own. After a successful
 upload, {cmd:display r(capture_threads)} reports the number of
 workers that actually read observations.
 

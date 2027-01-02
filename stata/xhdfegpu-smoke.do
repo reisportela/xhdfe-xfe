@@ -1,6 +1,47 @@
 * Validation in a fresh session before the installer changes either alias.
 version 16.0
 set more off
+args mode
+if "`mode'" == "resident" {
+    local interpreter : env XHDFEGPU_PYTHON
+    assert "`interpreter'" != ""
+    local stage "`c(pwd)'"
+    adopath ++ "`stage'"
+    python set exec "`interpreter'"
+    if c(MP) set processors `=min(4, c(processors_max))'
+    set seed 44310
+    quietly set obs 65536
+    quietly gen long worker = floor((_n-1)/8)
+    quietly gen int firm = floor(128*runiform())
+    quietly gen byte year = mod(_n,8)
+    quietly gen double x = rnormal()
+    quietly gen double z = rnormal()
+    quietly gen double y = x + z + worker/8192 + firm/16 + year + rnormal()
+    quietly replace y = . in 1
+    local design absorb(worker firm year) vce(cluster worker)
+    quietly xhdfe y x z, `design' gpubackend(cpu) numthreads(2) absorptioncachemode(off)
+    assert e(converged)==1 & e(precision_certified)==1 & e(threads_used)==2
+    matrix b0 = e(b)
+    matrix V0 = e(V)
+    quietly gen byte selected = e(sample)
+    quietly xhdfeupload y x z worker firm year, vram absorb(worker firm year) project(y x z) ///
+        optsettings(parallel_read(on) rgpu_project_once(on))
+    assert r(gpu_ready)==1 & r(prepared)==1 & r(project_certified)==1 & "`r(upload_reader)'"=="native"
+    local readers = r(capture_threads)
+    forvalues i=1/2 {
+        quietly xhdfe y x z, `design' rgpu gpubackend(cuda) ///
+            optsettings(parallel_read(on) rgpu_project_once(on) rgpu_projection_cache(on))
+        assert e(gpu_used)==1 & "`e(gpu_backend)'"=="cuda" & "`e(gpu_status)'"=="used"
+        assert e(converged)==1 & e(precision_certified)==1 & e(rgpu_prepared_hit)==1 & e(iterations)==0
+        assert "`e(rgpu_sample_binding)'"=="native-fp64-v2" & e(rgpu_sample_compare_readers)==`readers'
+        assert e(sample)==selected & mreldif(e(b),b0)<1e-9
+        mata: v=st_matrix("V0"); se=sqrt(diagonal(v)); assert(max(abs(st_matrix("e(V)")-v):/(se*se'))<1e-8)
+        tempname shift
+    }
+    quietly xhdfeupload, vram clear
+    display "XHDFEGPU_RESIDENT_VALIDATED"
+    exit
+}
 local stage : env XHDFEGPU_STAGE
 local target : env XHDFEGPU_CPU
 local arch : env XHDFEGPU_SM

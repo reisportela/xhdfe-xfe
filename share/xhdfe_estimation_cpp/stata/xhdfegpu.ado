@@ -1,9 +1,9 @@
-*! version 2.47.0  31dec2026
+*! version 2.48.0  02jan2027
 *! Build and install the CUDA plugins, or report the build metadata.
 program define xhdfegpu, rclass
     version 14.0
     syntax [, STATUS CPUTARGET(string) ZIP(string) SOURCE(string) ARCH(string asis) ///
-              KEEP FORCE URL(string)]
+              KEEP FORCE URL(string) RESIDENT]
 
     local cputarget = lower(strtrim(`"`cputarget'"'))
     if (!inlist(`"`cputarget'"', "", "portable", "native")) {
@@ -23,7 +23,7 @@ program define xhdfegpu, rclass
         }
     }
     if ("`status'" != "") {
-        if (`"`arch'"' != "" | "`keep'`force'`cputarget'" != "" | ///
+        if (`"`arch'"' != "" | "`keep'`force'`cputarget'`resident'" != "" | ///
             `"`zip'`source'`url'"' != "") {
             di as err "status must be specified on its own"
             exit 198
@@ -55,6 +55,19 @@ program define xhdfegpu, rclass
         exit 198
     }
     local arch = `arch'
+    if ("`resident'" != "") {
+        if ("`cputarget'`force'" != "" | !inlist(`arch', 0, 90)) {
+            di as err "resident builds the SM90 helpers only and does not accept cputarget() or force"
+            exit 198
+        }
+        quietly python query
+        local python `"`r(execpath)'"'
+        if (`"`python'"' == "") {
+            di as err "resident requires a configured Stata Python interpreter"
+            exit 198
+        }
+        local arch 90
+    }
     if ("`c(os)'" != "Unix") {
         di as err "xhdfegpu installs CUDA plugins on Linux only"
         exit 198
@@ -70,6 +83,10 @@ program define xhdfegpu, rclass
     _xhdfegpu_target xfepout
     local fado `"`r(ado)'"'
     local fplugin `"`r(plugin)'"'
+    if ("`resident'" != "") {
+        local fado
+        local fplugin
+    }
     if (`"`fplugin'"' != "" & !fileexists(`"`fplugin'"')) {
         di as err "xfepout.plugin not found alongside the active xfepout.ado"
         exit 601
@@ -93,7 +110,7 @@ program define xhdfegpu, rclass
     local tmpdir "`c(tmpdir)'"
     tempfile request receipt completed
     tempname spec result
-    foreach field in source zip url xado xplugin fado fplugin smoke stata tmpdir {
+    foreach field in source zip url xado xplugin fado fplugin smoke stata tmpdir python {
         if (strpos(`"``field''"', char(10)) | strpos(`"``field''"', char(13))) {
             di as err "a path or URL contains a line break"
             exit 198
@@ -103,9 +120,15 @@ program define xhdfegpu, rclass
     foreach field in cputarget arch source zip url xado xplugin fado fplugin smoke stata tmpdir keep force {
         file write `spec' `"``field''"' _n
     }
+    if ("`resident'" != "") file write `spec' `"`python'"' _n
     file close `spec'
 
     * The shell receives only filenames. The request fields are literal data.
+    if ("`resident'" != "") {
+        local folder = substr(`"`xplugin'"', 1, strlen(`"`xplugin'"')-12)
+        local xplugin `"`folder'xhdfe_rgpu_absorb_sm90_v2.so"'
+        local fplugin `"`folder'xhdfe_rgpu_binding_abi2.plugin"'
+    }
     foreach field in helper request receipt completed xplugin fplugin {
         local q_`field' = char(39) + subinstr(`"``field''"', char(39), ///
             char(39) + char(34) + char(39) + char(34) + char(39), .) + char(39)
@@ -156,7 +179,10 @@ program define xhdfegpu, rclass
     if (!r(eof)) local complete 0
     file close `result'
 
-    if (!inlist(`"`target'"', "portable", "native") | ///
+    if ("`resident'" != "") {
+        if ("`target'" != "resident" | "`backup'" != "") local complete 0
+    }
+    else if (!inlist(`"`target'"', "portable", "native") | ///
         ("`cputarget'" != "" & `"`target'"' != "`cputarget'")) local complete 0
     if (!regexm(`"`sm'"', "^[1-9][0-9][0-9]?$") | real(`"`sm'"') < 75 | ///
         (`arch' != 0 & real(`"`sm'"') != `arch')) local complete 0
@@ -171,6 +197,16 @@ program define xhdfegpu, rclass
         exit 198
     }
 
+    if ("`resident'" != "") {
+        di as txt "Resident absorption library: " as res `"`installed_xhdfe'"'
+        di as txt "Native capture and comparison: " as res `"`installed_xfepout'"'
+        di as txt "Open a new Stata session before using xhdfeupload."
+        return local absorption `"`installed_xhdfe'"'
+        return local binding `"`installed_xfepout'"'
+        return local workdir `"`workdir'"'
+        return scalar gpu_ready = 1
+        exit
+    }
     di as txt "xhdfe.plugin (CPU `target', CUDA sm_`sm'): " as res `"`installed_xhdfe'"'
     if (`"`installed_xfepout'"' != "") {
         di as txt "xfepout.plugin (CPU `target', CUDA sm_`sm'): " as res `"`installed_xfepout'"'

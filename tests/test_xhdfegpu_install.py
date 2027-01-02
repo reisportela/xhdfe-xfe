@@ -109,6 +109,39 @@ class InstallerProtocolTests(unittest.TestCase):
     def trace(self):
         return [line.split("|") for line in self.log.read_text().splitlines()]
 
+    def test_resident_install_checks_both_files_before_publishing(self):
+        helpers = ("xhdfe_rgpu_absorb_sm90_v2.so", "xhdfe_rgpu_binding_abi2.plugin")
+        for name in ("xhdfeupload.ado", "_xhdfe_optsettings.ado", "_xhdfe_rgpu_load.ado",
+                     "xhdfe_rgpu.ado", "xhdfe_rgpu_post.ado", "xhdfe_rgpu_loader.py",
+                     "xhdfe_rgpu_bridge.py", "xhdfe_rgpu_upload.py", "xhdfe_rgpu_select.py",
+                     "xhdfe_rgpu_binding.py", "xhdfe_rgpu_absorb.py", "xhdfe_rgpu_inference.py",
+                     "xhdfe_rgpu_inference.cu", "xhdfe_rgpu_geometry.cu", "xhdfe_rgpu_absorb.cu",
+                     "xhdfe_rgpu_absorb.cuh", "src/xhdfe_rgpu_binding.cpp"):
+            (self.source / "stata" / name).write_text("fixture\n")
+        for name in ("build-rgpu-absorb.sh", "build-rgpu-binding.sh"):
+            (self.source / "stata" / "tools" / name).write_text('printf "built" > "$1"\n')
+        self.fake_stata.write_text(
+            '#!/bin/sh\n[ "$5" = resident ] && [ -x "$XHDFEGPU_PYTHON" ] || exit 1\n'
+            'printf "XHDFEGPU_RESIDENT_VALIDATED\\n" > smoke.log\n'
+            'if [ "${FAIL_SMOKE:-}" = 1 ]; then printf "r(9);\\n" >> smoke.log; fi\n'
+        )
+        args = self.request_lines("", both=False) + [sys.executable]
+        self.request.write_text("\n".join(args) + "\n")
+
+        def invoke(**flags):
+            return subprocess.run(["bash", str(INSTALLER), str(self.request), str(self.receipt)],
+                                  cwd=self.root, env=self.env | flags, capture_output=True, text=True, timeout=20)
+
+        self.assertNotEqual(invoke(FAIL_SMOKE="1").returncode, 0)
+        self.assertFalse(any((self.destination / name).exists() for name in helpers))
+        result = invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.receipt.read_text().splitlines()[1:3], ["resident", "90"])
+        for name in helpers:
+            self.assertEqual((self.destination / name).read_bytes(), b"built")
+        self.assertNotEqual(invoke().returncode, 0)
+        self.assertEqual({name: self.plugins()[name] for name in self.original}, self.original)
+
     def test_invalid_cpu_target_and_architecture_preserve_destination(self):
         cases = (("invalid", "90", "cputarget() must be portable or native"),
                  ("portable", "74", "no usable CUDA architecture"))

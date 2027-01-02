@@ -1,6 +1,6 @@
 # xhdfe Gelbach decomposition help
 
-Package version: xhdfe 2.47.0.20261231 (`xhdfegelbach` 1.7.3). This version
+Package version: xhdfe 2.48.0.20270102 (`xhdfegelbach` 1.7.3). This version
 includes the bootstrap, table and waterfall interfaces documented below.
 Inspect the installed package version with `python -m xhdfe --version`.
 

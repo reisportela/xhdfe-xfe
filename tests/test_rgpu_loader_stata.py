@@ -159,6 +159,24 @@ class ResidentLoaderDefaultPlusTests(unittest.TestCase):
         for path in (upload, rgpu):
             self.assertTrue(path.startswith("~/ado/plus/"), f"findfile did not return a ~ path: {path!r}")
 
+    def test_ram_uses_the_absolute_plugin_path(self):
+        plugin = ROOT / "stata" / "xhdfe.plugin"
+        if not plugin.is_file():
+            self.skipTest("requires the matching Linux xhdfe plugin")
+        installed = self.home / "ado" / "plus" / "x" / "xhdfe.plugin"
+        shutil.copyfile(plugin, installed)
+        log = self.run_stata(
+            "ram",
+            "sysuse auto, clear\n"
+            "xhdfeupload price weight length foreign, ram absorb(foreign) project(price weight length) numthreads(2)\n"
+            "assert r(prepared)==1 & r(project_certified)==1\n"
+            "xhdfe price weight, absorb(foreign) rcpu numthreads(2) optsettings(rcpu_subsets(on))\n"
+            "assert e(rcpu_prepared_hit)==1 & e(iterations)==0\n"
+            f'assert "$XHDFE_PLUGIN_PATH_INTERNAL"=="{installed}"\n'
+            "xhdfeupload, ram clear\n"
+        )
+        self.assertNotRegex(log, r"(?m)^r\(\d+\);")
+
     def test_explicit_rgpu_reaches_the_bridge(self):
         self.require_numpy()
         log = self.run_stata(

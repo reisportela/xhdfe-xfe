@@ -1,6 +1,6 @@
 # xhdfe examples with public data
 
-Package documentation version: 2.47.0.20261231.
+Package documentation version: 2.48.0.20270102.
 
 Run each block independently. The formula examples require the `formula`
 extra. The Grunfeld blocks use the public statsmodels edition.

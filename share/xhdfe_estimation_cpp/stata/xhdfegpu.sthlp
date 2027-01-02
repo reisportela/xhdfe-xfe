@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 2.47.0  31dec2026}{...}
+{* *! version 2.48.0  02jan2027}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {vieweralsosee "xfepout" "help xfepout"}{...}
 {title:Title}
@@ -12,6 +12,7 @@
 
 {p 8 17 2}{cmd:xhdfegpu} [{cmd:,} {it:build_options}]{p_end}
 {p 8 17 2}{cmd:xhdfegpu, status}{p_end}
+{p 8 17 2}{cmd:xhdfegpu, resident} [{opt source(dirname)} {opt zip(filename)} {opt url(string)} {opt keep}]{p_end}
 
 {synoptset 25 tabbed}{...}
 {synopthdr :build_options}
@@ -23,7 +24,21 @@
 {synopt :{opt url(string)}}override the default source archive URL{p_end}
 {synopt :{opt keep}}keep the private build directory{p_end}
 {synopt :{opt force}}accepted for compatibility{p_end}
+{synopt :{opt resident}}build the SM90 absorption library and native reader for VRAM{p_end}
 {synoptline}
+
+{title:Resident upload on Linux x86-64}
+
+{pstd}
+Use {cmd:xhdfegpu, resident} on an SM90 GPU such as the H100. This separate
+operation uses the configured Stata Python interpreter and requires CPython
+3.11 or later with development headers, NumPy, CuPy, CUDA libraries, nvcc
+and a C++ compiler with OpenMP. It requires Stata/MP with at least two
+available processors. For an offline build, use {cmd:zip()} with the matching
+source archive. The installer tests the library and the ABI-2 binding with
+synthetic data before creating both files beside {cmd:xhdfe.ado}. It refuses
+existing helper files and preserves the conventional plugins. Start a fresh
+Stata session, then see {help xhdfeupload} for a VRAM example.
 
 {title:Installation and CPU target}
 
@@ -102,6 +117,7 @@ the build. An actual fit verifies that a GPU is available and used.
 {title:Examples}
 
 {phang2}{cmd:. xhdfegpu, status}{p_end}
+{phang2}{cmd:. xhdfegpu, resident zip("/path/to/xhdfe-src.zip")}{p_end}
 {phang2}{cmd:. xhdfegpu}{p_end}
 {phang2}{cmd:. xhdfegpu, cputarget(native) arch(90)}{p_end}
 {phang2}{cmd:. xhdfegpu, zip("/path with spaces/xhdfe-src.zip") cputarget(portable)}{p_end}
@@ -110,7 +126,12 @@ the build. An actual fit verifies that a GPU is available and used.
 {title:Stored results}
 
 {pstd}
-After a successful install, {cmd:xhdfegpu} returns {cmd:r(gpu_ready)} equal to
+With {opt resident}, a successful install returns {cmd:r(gpu_ready)} equal to
+one, {cmd:r(absorption)} and {cmd:r(binding)} with the installed paths and
+{cmd:r(workdir)} when the build directory was kept.{p_end}
+
+{pstd}
+After a conventional install, {cmd:xhdfegpu} returns {cmd:r(gpu_ready)} equal to
 one and the macros {cmd:r(plugin)}, {cmd:r(xfepout_plugin)}, {cmd:r(arch)},
 {cmd:r(cputarget)}, {cmd:r(backup)}, and {cmd:r(workdir)}. An absent companion
 has an empty plugin path.

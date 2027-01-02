@@ -100,11 +100,9 @@ foreach team in 2 4 16 {
     display "XHDFE_CAPTURE_TEAM `team' PASS"
 }
 
-python: os.environ["XHDFE_PARALLEL_READ"] = "0"
-quietly xhdfeupload `mixed'
+quietly xhdfeupload `mixed', optsettings(parallel_read(off))
 assert r(capture_threads) == 1 & "`r(upload_reader)'" == "native"
 python: np.testing.assert_array_equal(snapshot_bits(), serial)
-python: del os.environ["XHDFE_PARALLEL_READ"]
 quietly datasignature
 assert "`r(datasignature)'" == "`unlinked_signature'"
 

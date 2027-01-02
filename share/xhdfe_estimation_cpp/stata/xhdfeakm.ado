@@ -1,4 +1,4 @@
-*! version 1.10.3  31dec2026
+*! version 1.10.3  02jan2027
 *! AKM estimation + leave-out (KSS) variance decomposition on the xhdfe backend.
 *! Default numerical semantics follow Saggio's LeaveOutTwoWay (Kline-Saggio-Soelvsten 2020);
 *! identical compiled core as the Python py_hdfe_v11.akm_kss and R xhdfe_akm_kss.
@@ -303,15 +303,15 @@ program define xhdfeakm, rclass sortpreserve
     }
     // The ado and its plugin go together: a plugin of an earlier revision can return numbers that this ado would report as
     // its own. A session keeps the plugin it loaded first, even after the file is replaced and discard.
-    if (!`plugin_bind_rc' | `"$XHDFE_PLUGIN_REVISION_INTERNAL"' != `"20261231 `plugin_path'"') {
+    if (!`plugin_bind_rc' | `"$XHDFE_PLUGIN_REVISION_INTERNAL"' != `"20270102 `plugin_path'"') {
         local xhdfe_buildinfo_revision
         capture plugin call `plugin_prog', "task=buildinfo"
-        if (_rc | "`xhdfe_buildinfo_revision'" != "20261231") {
+        if (_rc | "`xhdfe_buildinfo_revision'" != "20270102") {
             di as err "xhdfeakm: xhdfe.plugin and xhdfeakm.ado are not of the same revision"
             di as err "xhdfeakm: restart Stata; if this message returns, install xhdfe again or rebuild the plugin"
             exit 498
         }
-        global XHDFE_PLUGIN_REVISION_INTERNAL `"20261231 `plugin_path'"'
+        global XHDFE_PLUGIN_REVISION_INTERNAL `"20270102 `plugin_path'"'
     }
 
     local fw_var ""

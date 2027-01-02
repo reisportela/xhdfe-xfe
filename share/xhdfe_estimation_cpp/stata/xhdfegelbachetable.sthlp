@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.0.1  31dec2026}{...}
+{* *! version 1.0.1  02jan2027}{...}
 {vieweralsosee "xhdfegelbach" "help xhdfegelbach"}{...}
 {vieweralsosee "xhdfegelbachbootstrap" "help xhdfegelbachbootstrap"}{...}
 {vieweralsosee "xhdfegelbachcoefplot" "help xhdfegelbachcoefplot"}{...}
@@ -9,7 +9,7 @@
 {p2col :{cmd:xhdfegelbachetable} {hline 2}}Multi-panel Gelbach tables{p_end}
 {p2colreset}{...}
 
-{pstd}{bf:Version 1.0.1 (31dec2026), distributed with xhdfegelbach 1.7.3.}{p_end}
+{pstd}{bf:Version 1.0.1 (02jan2027), distributed with xhdfegelbach 1.7.3.}{p_end}
 
 
 {title:Syntax}

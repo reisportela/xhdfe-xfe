@@ -1,4 +1,4 @@
-*! version 2.47.0 31dec2026
+*! version 2.48.0 02jan2027
 program define _xhdfe_optsettings
     version 16.0
     args fit_settings query

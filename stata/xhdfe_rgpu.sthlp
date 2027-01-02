@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 2.47.0 31dec2026}{...}
+{* *! version 2.48.0 02jan2027}{...}
 {vieweralsosee "xhdfeupload" "help xhdfeupload"}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
 {title:xhdfe, rgpu}
@@ -37,9 +37,9 @@ Both require positive values. See {help xhdfeupload} for the Stata 16 or later,
 Linux x86-64, Python and CUDA requirements.{p_end}
 
 {pstd}{cmd:optsettings(parallel_read(off))} requests serial verification of
-the live frame. Native comparison requires ABI-1. Parallel comparison requires
-compatible ABI-1 and ABI-2 bindings, a qualified host and supported platform,
-and a request for more than one reader. ABI-2 can capture a frame in parallel.
+the live frame. Either native binding can compare the frame and write the
+sample marker. Parallel comparison requires ABI-2, a qualified host and
+a request for more than one reader. ABI-2 can capture a frame in parallel.
 The later comparison has its own admission checks. The resident fit reports
 its scope and observed reader count. Its
 configuration and other requested settings remain available in
@@ -111,7 +111,8 @@ table replay outside the timer. {cmd:e(rgpu_fit_seconds)} covers model
 preparation, absorption, inference, synchronisation and final aggregate readback.
 {cmd:e(rgpu_sample_binding)} records {cmd:native-fp64-v1} when the ABI-1 sample
 binding is active, including parallel comparison through ABI-2.
-With ABI-1 absent, serial Stata Python verification reports {cmd:sfi-fp64}.
+With ABI-2 alone the binding reports {cmd:native-fp64-v2}.
+Without a compatible binding, serial Stata Python verification reports {cmd:sfi-fp64}.
 An explicit {cmd:rgpu nosample} fit reports {cmd:none}.
 {cmd:e(rgpu_sample_seconds)} sums frame comparison, automatic
 qualifier evaluation when applicable, mask readback, and marker writing.
@@ -120,7 +121,7 @@ The comparison, mask, and write components are
 {cmd:e(rgpu_sample_write_seconds)}.
 {cmd:e(rgpu_sample_compare_readers)} counts the readers that actually compared
 the frame with the snapshot. It is 0 when comparison is skipped and 1 for
-serial verification through either ABI-1 or Stata's Python interface.
+serial verification through a native binding or Stata's Python interface.
 Parallel verification applies the same exact check.
 {cmd:e(rgpu_sample_read_bytes)} counts the compared Stata values in FP64 units.
 {cmd:e(rgpu_sample_check_d2h_bytes)} and {cmd:e(rgpu_sample_mask_bytes)} count

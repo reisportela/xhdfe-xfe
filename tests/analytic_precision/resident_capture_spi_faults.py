@@ -4,7 +4,6 @@ from ctypes import CDLL, c_char_p, c_int, c_void_p
 from importlib.util import module_from_spec, spec_from_file_location
 from itertools import count
 from pathlib import Path
-import os
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -75,8 +74,8 @@ def main():
                         0x7ff8000000000001, 0x7ff0000000000000], dtype=np.uint64)
     np.testing.assert_array_equal(reference[:, :5], np.tile(special, (len(names), 1)))
 
-    def capture(expected):
-        assert binding.capture_frame_parallel(names, host, program, 4) == expected
+    def capture(expected, requested=4):
+        assert binding.capture_frame_parallel(names, host, program, requested) == expected
         assert not shim.called_from_worker()
         np.testing.assert_array_equal(host.view(np.uint64), reference)
 
@@ -103,6 +102,18 @@ def main():
     indices = tuple(range(len(names)))
     size = rows * len(names) * 8
     serial = binding.NativeBinding(plugin_path, program, module=binding._CAPTURE_MODULE, abi=2)
+    # A release installation may have only the ABI-2 binary. Exercise the
+    # same authenticated comparison, including the serial fallback.
+    legacy = binding._BINARY
+    binding._BINARY = package / "missing_abi1.plugin"
+    try:
+        standalone = binding.native_binding(host, program)
+        assert standalone.label == "native-fp64-v2"
+        assert standalone.program != program + "_c2"
+        assert binding.compare_frame(standalone, host, indices, names, program, 4) == (0, size, 4)
+        assert binding.compare_frame(standalone, host, indices, names, program, 1) == (0, size, 1)
+    finally:
+        binding._BINARY = legacy
 
     def compare(expected, requested=4):
         got = binding.compare_frame(serial, host, indices, names, program, requested)
@@ -308,9 +319,9 @@ def main():
     assert got == ("RuntimeError", binding._UNAUTHENTICATED) and dropped, (got, dropped)
     compare((0, size, 4))
 
-    os.environ["XHDFE_PARALLEL_READ"] = "0"
-    capture((1, False))
-    compare((0, size, 1))
+    # Stata supplies the reader limit explicitly, including for parallel_read(off).
+    capture((1, False), requested=1)
+    compare((0, size, 1), requested=1)
     print("XHDFE_CAPTURE_NATIVE_FAULTS_PASS")
 
 

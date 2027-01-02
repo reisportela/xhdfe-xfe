@@ -2,21 +2,20 @@
 
 **Linear regression with high-dimensional fixed effects in Stata, Python and R on one C++ core.**
 
-`Version 2.47.0` · `License: MIT` · `Stata + Python + R` · `Optional CUDA GPU`
+`Version 2.48.0` · `License: MIT` · `Stata + Python + R` · `Optional CUDA GPU`
 
-**31 December 2026.** Stata can prepare a block of columns once for several
-regressions with the same fixed effects. The experimental RAM route uses the
-CPU plugin. The VRAM route requires a separate build of the SM90 library on
-Linux. See the [Stata help](stata/xhdfeupload.sthlp) and the
-[build instructions](stata/README.md).
+**2 January 2027.** Stata now resolves the default Unix PLUS path for RAM
+preparation. On Linux with an SM90 GPU, `xhdfegpu, resident` builds and tests
+the VRAM library and native reader in a separate step. See the [Stata help](stata/xhdfeupload.sthlp)
+and the [build instructions](stata/README.md).
 
 [Installation and examples](#choose-your-language) ·
 [Performance tuning](#performance-tuning) ·
 [Benchmarks](#benchmarks) ·
 [Stata runtime settings](#stata-runtime-settings) ·
 [Working paper](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=7271338) ·
-[Release notes](docs/releases/RELEASE_NOTES_2.47.0.20261231.md) ·
-[2.47.0 validation](docs/releases/VALIDATION_2.47.0.20261231.md) ·
+[Release notes](docs/releases/RELEASE_NOTES_2.48.0.20270102.md) ·
+[2.48.0 validation](docs/releases/VALIDATION_2.48.0.20270102.md) ·
 [2.43.0 release notes](docs/releases/RELEASE_NOTES_2.43.0.20261217.md) ·
 [2.43.0 validation](docs/releases/VALIDATION_2.43.0.20261217.md)
 
@@ -61,7 +60,7 @@ in Python, or `packageVersion("xhdfe")` in R.
 `xhdfe` focuses on linear OLS and 2SLS. These packages provide options for
 other estimators, inference or execution workflows.
 
-| Package | Capabilities outside xhdfe 2.47.0 | Documentation |
+| Package | Capabilities outside xhdfe 2.48.0 | Documentation |
 | --- | --- | --- |
 | `reghdfe` 6.14.1 and the Stata ecosystem | `reghdfe, parallel(#)` runs separate Stata processes using `parallel`. `ivreghdfe` 1.1.4 provides LIML and two-step GMM with absorbed effects. `ppmlhdfe` provides Poisson PML with separation checks. | [reghdfe help](https://scorreia.com/help/reghdfe.html) · [ivreghdfe](https://github.com/sergiocorreia/ivreghdfe#comparison-with-other-commands) · [ppmlhdfe help](https://scorreia.com/help/ppmlhdfe.html) |
 | Johannes F. Schmieder's `fereg` 0.6.8 (Stata) | `feppml` for Poisson PML, `memory(low)` and `poolsize(#)` for low-memory work blocks, and explicit combinatorial multigrid (CMG) preconditioning. `solver(cg, reduce(eliminate) precondition(cmg))` is an experimental route for two categorical intercept effects. | [Tagged README](https://github.com/johannes-schmieder/fereg/blob/v0.6.8/README.md) |
@@ -243,18 +242,19 @@ Use `rgpu` to request the resident route explicitly.
 
 This experimental route requires Linux x86-64, a CUDA `sm_90` device and
 Stata's Python integration with NumPy, CuPy and matching CUDA libraries.
-Build `xhdfe_rgpu_absorb_sm90_v2.so` from the source archive with
-`stata/tools/build-rgpu-absorb.sh` and place it beside `xhdfeupload.ado`.
+In Stata/MP, run `xhdfegpu, resident` to build and validate the SM90
+absorption library and ABI-2 reader from the matching source archive.
+Start a fresh session before using `xhdfeupload`.
 The source archive supplies the library source. The online installer omits
 this library and the optional ABI-1 and ABI-2 bindings. If the resident
 environment is unavailable, the upload reports the reason and continues
 with CPU estimation.
 
-The optional ABI-1 sample binding provides native serial frame comparison
-and marker writing. With ABI-1 absent, Stata's Python interface performs
-the same exact check and writes the marker. ABI-2 supports optional parallel
-capture. Native parallel comparison needs both bindings and a qualified
-host. `stata/tools/build-rgpu-binding.sh` produces the ABI-2 binary.
+The ABI-2 binding provides native frame comparison and marker writing.
+It supports parallel capture and comparison on a qualified host. ABI-1
+remains supported. Without a compatible binding, Stata's Python interface
+performs the same exact check and writes the marker. The separate build
+script `stata/tools/build-rgpu-binding.sh` produces the ABI-2 binary.
 Read `e(rgpu_sample_compare_readers)` to see how many readers compared
 the active frame. Automatic `nosample` still validates that frame.
 Explicit `rgpu nosample` can fit the frozen snapshot without validating it.
@@ -1187,7 +1187,7 @@ If you use `xhdfe` in academic work, please cite it (see
 [`CITATION.cff`](CITATION.cff)):
 
 > Portela, Miguel, and Tiago Tavares. 2026. *xhdfe: High-dimensional fixed
-> effects regression via a C++ backend.* Version 2.47.0.
+> effects regression via a C++ backend.* Version 2.48.0.
 > https://github.com/reisportela/xhdfe-xfe
 
 > Portela, Miguel, and Tiago Tavares. *xhdfe: Fast High-Dimensional

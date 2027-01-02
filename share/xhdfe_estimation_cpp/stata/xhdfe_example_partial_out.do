@@ -1,4 +1,4 @@
-*! xhdfe example 2.47.0 31dec2026
+*! xhdfe example 2.48.0 02jan2027
 * Requires Stata 16 or later, xhdfe and xfepout. SSC xhdfe includes both.
 * auto ships with Stata. The do-file runs offline and replaces data in memory.
 

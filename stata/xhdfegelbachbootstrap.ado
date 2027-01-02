@@ -1,4 +1,4 @@
-*! version 1.1.1  31dec2026
+*! version 1.1.1  02jan2027
 *! Full pairs/cluster-pairs bootstrap for xhdfegelbach point functionals.
 
 program define xhdfegelbachbootstrap, rclass sortpreserve
@@ -477,7 +477,7 @@ program define xhdfegelbachbootstrap, rclass sortpreserve
     return local ci_method "`bootci'"
     return local interval_status ///
         "resampling_based_not_a_nonregularity_cure"
-    return local version "1.1.1 31dec2026"
+    return local version "1.1.1 02jan2027"
     return local compatibility "`compatibility'"
     return local rng "Stata_rng_reproducible_seed"
     return local point_vce "`point_vce'"

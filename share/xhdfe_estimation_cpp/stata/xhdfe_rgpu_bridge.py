@@ -54,7 +54,7 @@ _witness = None
 _CHUNK = 131_072
 _HERE = Path(__file__).resolve().parent
 _STATA_DIR = globals().get("_RGPU_STATA_DIR", _HERE)
-_VERSION = "2.47.0.20261231"
+_VERSION = "2.48.0.20270102"
 
 
 def _module(name, origin, stata_dir=None):

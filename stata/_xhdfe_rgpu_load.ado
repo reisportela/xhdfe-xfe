@@ -1,4 +1,4 @@
-*! version 2.47.0 31dec2026
+*! version 2.48.0 02jan2027
 program define _xhdfe_rgpu_load
     version 16.0
     quietly findfile xhdfe_rgpu.ado

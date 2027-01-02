@@ -102,7 +102,10 @@ For a more detailed local build checklist, see `BUILD_CUDA.md` in this folder.
 Stata frame. With `ram`, the CPU snapshot uses the ordinary `xhdfe` plugin and
 needs neither Python nor CUDA. See `help xhdfeupload` for a preparation example.
 
-For VRAM on Linux x86-64 with CUDA SM90, Stata's Python environment needs
+For VRAM on Linux x86-64 with CUDA SM90, use `xhdfegpu, resident` in Stata/MP.
+The installer builds both helpers from the matching source archive, tests them
+in a fresh session and refuses to replace existing files. Start a fresh Stata
+session after installation. Stata's Python environment needs
 NumPy, CuPy and the CUDA libraries used by CuPy. The SM90 library,
 `xhdfe_rgpu_absorb_sm90_v2.so`, is not among the release binaries, and the
 command looks for it beside `xhdfeupload.ado`. From this directory, the
@@ -118,8 +121,9 @@ The resident library and both optional native bindings are absent from the
 online installer. The capture script builds ABI-2 with CPython 3.11 or later
 and OpenMP. It uses the Python executable given to the script, or `python3`
 by default. The Stata Python interface can capture and check the columns
-without the bindings. Native comparison needs ABI-1 and parallel comparison
-needs both bindings on a supported host. The capture script supplies ABI-2 only.
+without the bindings. ABI-2 alone provides native comparison and marker
+writing, with parallel capture and comparison on a qualified host. Existing
+ABI-1 installations retain their serial comparison and marker writer.
 
 ## Install / use in Stata
 

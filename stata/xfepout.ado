@@ -1,4 +1,4 @@
-*! version 1.16.2 31dec2026
+*! version 1.16.2 02jan2027
 program define xfepout, eclass sortpreserve
     version 16.0
 
@@ -720,15 +720,15 @@ program define _xfepout_estimate, eclass
     }
     // The ado and its plugin go together: a plugin of an earlier revision can return numbers that this ado would report as
     // its own. A session keeps the plugin it loaded first, even after the file is replaced and discard.
-    if (!`plugin_bind_rc' | `"$XFEPOUT_PLUGIN_REVISION_INTERNAL"' != `"20261231 `plugin_path'"') {
+    if (!`plugin_bind_rc' | `"$XFEPOUT_PLUGIN_REVISION_INTERNAL"' != `"20270102 `plugin_path'"') {
         local xhdfe_buildinfo_revision
         capture plugin call `plugin_prog', "task=buildinfo"
-        if (_rc | "`xhdfe_buildinfo_revision'" != "20261231") {
+        if (_rc | "`xhdfe_buildinfo_revision'" != "20270102") {
             di as err "xfepout: xfepout.plugin and xfepout.ado are not of the same revision"
             di as err "xfepout: restart Stata; if this message returns, install xhdfe again or rebuild the plugin"
             exit 498
         }
-        global XFEPOUT_PLUGIN_REVISION_INTERNAL `"20261231 `plugin_path'"'
+        global XFEPOUT_PLUGIN_REVISION_INTERNAL `"20270102 `plugin_path'"'
     }
 
     // Encode absorb() and clustervars() IDs only when needed.
@@ -1281,7 +1281,7 @@ end
 
 program define _xfepout_package_version, rclass
     version 16.0
-    return local package_version "1.16.2 31dec2026"
+    return local package_version "1.16.2 02jan2027"
 end
 
 capture mata drop _xfepout_reads_results()

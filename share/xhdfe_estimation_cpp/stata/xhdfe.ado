@@ -1,4 +1,4 @@
-*! version 2.47.0 31dec2026
+*! version 2.48.0 02jan2027
 program define xhdfe, eclass
     version 16.0
 
@@ -319,7 +319,7 @@ end
 
 program define _xhdfe_package_version, rclass
     version 16.0
-    return local package_version "2.47.0 31dec2026"
+    return local package_version "2.48.0 02jan2027"
 end
 
 program define _xhdfe_estimate, eclass
@@ -2077,15 +2077,15 @@ program define _xhdfe_estimate, eclass
     global XHDFE_PLUGIN_PATH_INTERNAL "`plugin_path'"
     // The ado and its plugin go together: a plugin of an earlier revision can return numbers that this ado would report as
     // its own. A session keeps the plugin it loaded first, even after the file is replaced and discard.
-    if (!`plugin_bind_rc' | `"$XHDFE_PLUGIN_REVISION_INTERNAL"' != `"20261231 `plugin_path'"') {
+    if (!`plugin_bind_rc' | `"$XHDFE_PLUGIN_REVISION_INTERNAL"' != `"20270102 `plugin_path'"') {
         local xhdfe_buildinfo_revision
         capture plugin call `plugin_prog', "task=buildinfo"
-        if (_rc | "`xhdfe_buildinfo_revision'" != "20261231") {
+        if (_rc | "`xhdfe_buildinfo_revision'" != "20270102") {
             di as err "xhdfe: xhdfe.plugin and xhdfe.ado are not of the same revision"
             di as err "xhdfe: restart Stata; if this message returns, install xhdfe again or rebuild the plugin"
             exit 498
         }
-        global XHDFE_PLUGIN_REVISION_INTERNAL `"20261231 `plugin_path'"'
+        global XHDFE_PLUGIN_REVISION_INTERNAL `"20270102 `plugin_path'"'
     }
 
     // Each output name enters xhdfe_created_vars (see xhdfe) once it is known to be

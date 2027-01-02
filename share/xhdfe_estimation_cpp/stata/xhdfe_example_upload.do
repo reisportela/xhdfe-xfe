@@ -1,4 +1,4 @@
-*! xhdfe example 2.47.0 31dec2026
+*! xhdfe example 2.48.0 02jan2027
 * Requires Stata 16 or later and the xhdfe package on the ado-path.
 * auto ships with Stata. This do-file replaces the data in memory.
 version 16.0

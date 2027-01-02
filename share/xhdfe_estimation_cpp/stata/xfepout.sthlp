@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 1.16.2 31dec2026}{...}
+{* *! version 1.16.2 02jan2027}{...}
 {vieweralsosee "hdfe" "help hdfe"}{...}
 {vieweralsosee "reghdfe" "help reghdfe"}{...}
 {vieweralsosee "xhdfe" "help xhdfe"}{...}
